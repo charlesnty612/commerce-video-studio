@@ -467,6 +467,13 @@ export async function start(context) {
         });
         return sendJson(res, 200, result);
       }
+      if (action === 'carousel-cards') {
+        const result = await pipeline.generateCarouselCards(projectId, {
+          count: body.count,
+          theme: body.theme,
+        });
+        return sendJson(res, 200, result);
+      }
       if (action === 'clone-winner') {
         const result = await pipeline.cloneWinnerProject(projectId, {
           variantTag: body.variantTag || '',
@@ -533,6 +540,17 @@ export async function start(context) {
       const body = await readJsonBody(req);
       const result = await pipeline.regenerateSingleShot(projectId, shotId, { tier: body.tier });
       return sendJson(res, 200, { job: result.job, project: result.project });
+    }
+
+    const platformCopyMatch = /^\/api\/projects\/([A-Za-z0-9_-]+)\/platform-copy$/.exec(path);
+    if (platformCopyMatch && req.method === 'GET') {
+      const result = await pipeline.getPlatformCopyPack(platformCopyMatch[1]);
+      return sendJson(res, 200, result);
+    }
+
+    if (path === '/api/analytics/summary' && req.method === 'GET') {
+      const result = await pipeline.getAnalyticsSummary();
+      return sendJson(res, 200, result);
     }
 
     const bundleMatch = /^\/api\/projects\/([A-Za-z0-9_-]+)\/export-bundle$/.exec(path);
