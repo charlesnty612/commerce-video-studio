@@ -988,15 +988,24 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       }
     }
 
-    if (!skipBgm && project.includeBgm !== false && scene.bgmMood) {
-      try {
-        await updateJobProgress(jobId, 52, '正在生成免版权电商背景音乐...');
-        bgmMedia = await matrix.generateMusic({
-          prompt: scene.bgmMood,
-          projectId: project.id,
-        });
-      } catch (err) {
-        context.logger?.warn?.('bgm_optional_skip', { message: err?.message });
+    if (!skipBgm && project.includeBgm !== false) {
+      const customBgmId = project.postProduction?.customBgmMedia?.id;
+      if (customBgmId) {
+        const customMeta = await mediaStore.getMeta(customBgmId).catch(() => null);
+        if (customMeta) {
+          bgmMedia = { id: customMeta.id, url: customMeta.url };
+        }
+      }
+      if (!bgmMedia && scene.bgmMood) {
+        try {
+          await updateJobProgress(jobId, 52, '正在生成免版权电商背景音乐...');
+          bgmMedia = await matrix.generateMusic({
+            prompt: scene.bgmMood,
+            projectId: project.id,
+          });
+        } catch (err) {
+          context.logger?.warn?.('bgm_optional_skip', { message: err?.message });
+        }
       }
     }
 
@@ -1041,8 +1050,9 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     };
   }
 
-  async function renderProjectThumbnail(project, videoFilePath) {
+  async function renderProjectThumbnail(project, videoFilePath, { timestampSec = null } = {}) {
     const cfg = normalizePostProduction(project?.postProduction);
+    const effectiveTs = timestampSec !== null && timestampSec !== undefined ? timestampSec : cfg.coverTimestamp;
     const dims = RATIO_DIMENSIONS[project?.ratio || '9:16'] ?? RATIO_DIMENSIONS['9:16'];
     const tempThumb = join(mediaStore.mediaDirPath(), `thumb_${randomUUID().slice(0, 8)}.jpg`);
     let coverAssPath = null;
@@ -1061,9 +1071,10 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
           outputPath: tempThumb,
           assPath: coverAssPath,
           ratio: project?.ratio || '9:16',
+          timestampSec: effectiveTs,
         });
       } else {
-        await ffmpeg.extractThumbnail(videoFilePath, tempThumb);
+        await ffmpeg.extractThumbnail(videoFilePath, tempThumb, effectiveTs);
       }
       return await mediaStore.saveFromLocalPath(tempThumb, {
         filename: `${project?.productName || 'cover'}.jpg`,
@@ -1087,17 +1098,21 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     let finalVideo = rawVideoMeta;
     const ffStatus = await ffmpeg.checkAvailable();
     const postCfg = normalizePostProduction(project?.postProduction);
-    const needsVisualPost = !skipVisualPost && (postCfg.subtitlesEnabled || postCfg.badgeEnabled);
+    const wmMeta = !skipVisualPost && postCfg.watermarkMedia?.id
+      ? await mediaStore.getMeta(postCfg.watermarkMedia.id).catch(() => null)
+      : null;
+    const needsVisualPost = !skipVisualPost && (postCfg.subtitlesEnabled || postCfg.badgeEnabled || Boolean(wmMeta));
     const rawMeta = await mediaStore.getMeta(rawVideoMeta.id);
 
     if (ffStatus.available && rawMeta && (voiceMedia || bgmMedia || needsVisualPost)) {
       await updateJobProgress(
         job.id,
         85,
-        needsVisualPost ? '正在烧录动态字幕、卖点角标并合成配音音乐...' : '正在用本地 FFmpeg 合成口播配音与背景音乐...',
+        needsVisualPost ? '正在烧录动态字幕、品牌水印角标并合成配音音乐...' : '正在用本地 FFmpeg 合成口播配音与背景音乐...',
       );
       const voiceMeta = voiceMedia ? await mediaStore.getMeta(voiceMedia.id) : null;
-      const bgmMeta = bgmMedia ? await mediaStore.getMeta(bgmMedia.id) : null;
+      const effectiveBgmId = bgmMedia?.id || (project.includeBgm !== false ? postCfg.customBgmMedia?.id : null);
+      const bgmMeta = effectiveBgmId ? await mediaStore.getMeta(effectiveBgmId) : null;
       let post = { cfg: postCfg, assPath: null, cleanup: async () => {} };
       if (needsVisualPost) {
         const rawProbe = await ffmpeg.probe(rawMeta.filePath).catch(() => ({ width: 0, height: 0, duration: 0 }));
@@ -1119,6 +1134,9 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
           bgmDucking: post.cfg.bgmDucking,
           voiceSpeed: post.cfg.voiceSpeed,
           normalizeLoudness: post.cfg.normalizeLoudness,
+          watermarkPath: wmMeta?.filePath ?? null,
+          watermarkPosition: post.cfg.watermarkPosition,
+          watermarkOpacity: post.cfg.watermarkOpacity,
         });
         finalVideo = await mediaStore.saveFromLocalPath(tempOut, {
           filename: `${project.productName || '带货成片'}.mp4`,
@@ -1257,11 +1275,14 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     }
     if (!clipPaths.length) throw new Error('没有可用的分镜视频素材，无法拼接成片');
 
-    const [caps, probes, voiceMeta, bgmMeta] = await Promise.all([
+    const customBgmId = project.includeBgm !== false ? project.postProduction?.customBgmMedia?.id : null;
+    const wmId = project.postProduction?.watermarkMedia?.id || null;
+    const [caps, probes, voiceMeta, bgmMeta, wmMeta] = await Promise.all([
       ffmpeg.checkCapabilities(),
       Promise.all(clipPaths.map((p) => ffmpeg.probe(p).catch(() => ({ duration: 0 })))),
       job.voiceMediaId ? mediaStore.getMeta(job.voiceMediaId) : Promise.resolve(null),
-      job.bgmMediaId ? mediaStore.getMeta(job.bgmMediaId) : Promise.resolve(null),
+      (customBgmId || job.bgmMediaId) ? mediaStore.getMeta(customBgmId || job.bgmMediaId) : Promise.resolve(null),
+      wmId ? mediaStore.getMeta(wmId) : Promise.resolve(null),
     ]);
     const effectiveDurations = shotDurations.map((sec, idx) => {
       const actual = Number(probes[idx]?.duration) || 0;
@@ -1323,8 +1344,11 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
         transition: post.cfg.transition,
         transitionDuration: post.cfg.transitionDuration,
         bgmDucking: post.cfg.bgmDucking,
-          voiceSpeed: post.cfg.voiceSpeed,
-          normalizeLoudness: post.cfg.normalizeLoudness,
+        voiceSpeed: post.cfg.voiceSpeed,
+        normalizeLoudness: post.cfg.normalizeLoudness,
+        watermarkPath: wmMeta?.filePath ?? null,
+        watermarkPosition: post.cfg.watermarkPosition,
+        watermarkOpacity: post.cfg.watermarkOpacity,
       });
       finalVideo = await mediaStore.saveFromLocalPath(tempOut, {
         filename: `${filenamePrefix || project.productName || '带货成片'}.mp4`,
@@ -1410,6 +1434,9 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
           bgmDucking: post.cfg.bgmDucking,
           voiceSpeed: post.cfg.voiceSpeed,
           normalizeLoudness: post.cfg.normalizeLoudness,
+          watermarkPath: post.cfg.watermarkMedia?.id ? (await mediaStore.getMeta(post.cfg.watermarkMedia.id))?.filePath ?? null : null,
+          watermarkPosition: post.cfg.watermarkPosition,
+          watermarkOpacity: post.cfg.watermarkOpacity,
         });
         finalVideo = await mediaStore.saveFromLocalPath(tempOut, {
           filename: `${project.productName || '实拍带货'}.mp4`,
@@ -2574,6 +2601,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     rerenderPostProduction: deliveryHandlers.rerenderPostProduction,
     transcodeProjectRatio: deliveryHandlers.transcodeProjectRatio,
     exportDeliveryBundle: deliveryHandlers.exportDeliveryBundle,
+    extractCustomCoverFrame: deliveryHandlers.extractCustomCoverFrame,
     runProjectQc: deliveryHandlers.runProjectQc,
     pollPendingJobsOnce,
     restore,
