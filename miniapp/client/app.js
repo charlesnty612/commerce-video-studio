@@ -10,6 +10,8 @@ const state = {
   projects: [],
   jobs: [],
   batches: [],
+  ipAvatarStyles: [],
+  ipStudio: { open: false, sourcePhotos: [], voiceSample: null, candidates: [], selectedIndex: 0, styleId: 'studio_founder', name: '', personaNotes: '' },
   tiers: [],
   postProductionOptions: null,
   capabilities: null,
@@ -1010,6 +1012,54 @@ function renderStep1(container, proj) {
             </div>
           </div>
 
+          <div class="field" style="background:rgba(255,90,54,0.06);padding:12px;border-radius:12px;border:1px solid rgba(255,90,54,0.18);">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+              <label style="margin:0;">🧑‍🎤 本人数字人 IP 口播（H3 Image 网感优化）</label>
+              <button class="btn btn-soft btn-sm" id="toggleIpStudioBtn" type="button">${state.ipStudio.open ? '收起工坊' : '✨ 创建/管理我的数字人 IP'}</button>
+            </div>
+            ${proj.ipAvatar?.avatarMedia?.url ? `
+              <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px;">
+                <img src="${esc(proj.ipAvatar.avatarMedia.url)}" alt="" style="width:44px;height:58px;object-fit:cover;border-radius:8px;border:1px solid rgba(0,0,0,0.1);" />
+                <div style="font-size:12px;line-height:1.5;">
+                  <div><strong>已绑定 IP：${esc(proj.ipAvatar.name || '我的数字人')}</strong>（${esc(proj.ipAvatar.styleLabel || '网感定妆')}）</div>
+                  <div class="section-sub">${proj.ipAvatar.voiceSampleMedia ? '🎙️ 已绑定本人原声样本 · ' : ''}选择「有声旗舰版 H3」即可直出口型同步 IP 口播</div>
+                </div>
+              </div>
+            ` : '<div class="section-sub" style="margin-bottom:6px;">上传 1-3 张本人照片，用 H3 Image 保留五官神态并提升网感，出片时自动锁定 @图片1 做 IP 口播。</div>'}
+            ${state.ipStudio.open ? `
+              <div id="ipStudioPanel" style="margin-top:8px;padding-top:8px;border-top:1px dashed rgba(0,0,0,0.12);display:flex;flex-direction:column;gap:8px;">
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+                  <input class="input" id="ipNameInput" placeholder="IP 名称（如：老陈选品主理人）" value="${esc(state.ipStudio.name)}" />
+                  <select class="select" id="ipStyleSelect">
+                    ${(state.ipAvatarStyles.length ? state.ipAvatarStyles : [
+                      { id: 'studio_founder', label: '质感主理人棚拍' },
+                      { id: 'cozy_lifestyle', label: '自然居家松弛感' },
+                      { id: 'pro_educator', label: '轻职场干货博主' },
+                      { id: 'outdoor_vlog', label: '户外随拍网感' },
+                    ]).map((st) => `<option value="${esc(st.id)}" ${state.ipStudio.styleId === st.id ? 'selected' : ''}>${esc(st.label)}</option>`).join('')}
+                  </select>
+                </div>
+                <input class="input" id="ipPersonaInput" placeholder="人设口吻（如：真诚接地气、犀利成分党）" value="${esc(state.ipStudio.personaNotes)}" />
+                <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                  <input type="file" id="ipPhotoFileInput" accept="image/*" multiple class="hidden" />
+                  <button class="btn btn-sm" id="ipUploadPhotoBtn" type="button">📷 上传本人照片 (${state.ipStudio.sourcePhotos.length}/3)</button>
+                  <input type="file" id="ipVoiceFileInput" accept="audio/*" class="hidden" />
+                  <button class="btn btn-sm" id="ipUploadVoiceBtn" type="button">${state.ipStudio.voiceSample ? '🎙️ 已传原声样本' : '🎙️ 可选：传本人原声 (10-30s)'}</button>
+                  <button class="btn btn-primary btn-sm" id="ipGenerateBtn" type="button" ${state.busyAction === 'ip_gen' ? 'disabled' : ''}>
+                    ${state.busyAction === 'ip_gen' ? 'H3 Image 精修中...' : '✨ 生成网感数字人并绑定'}
+                  </button>
+                </div>
+                ${state.ipStudio.candidates.length ? `
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    ${state.ipStudio.candidates.map((c, idx) => `
+                      <img src="${esc(c.url)}" data-ip-cand="${idx}" alt="" style="width:68px;height:96px;object-fit:cover;border-radius:8px;cursor:pointer;border:2px solid ${state.ipStudio.selectedIndex === idx ? '#ff5a36' : 'transparent'};" />
+                    `).join('')}
+                  </div>
+                ` : ''}
+              </div>
+            ` : ''}
+          </div>
+
           <div class="field" style="margin-bottom:0;">
             <label>选择出片方式</label>
             <div class="tier-grid">
@@ -1203,6 +1253,73 @@ function renderStep1(container, proj) {
   document.getElementById('saveProductAssetBtn')?.addEventListener('click', () => saveQuickAsset('product', '商品资产'));
   document.getElementById('saveModelAssetBtn')?.addEventListener('click', () => saveQuickAsset('model', '出镜人设'));
   document.getElementById('saveBrandAssetBtn')?.addEventListener('click', () => saveQuickAsset('brand', '品牌规范'));
+  document.getElementById('toggleIpStudioBtn')?.addEventListener('click', () => {
+    state.ipStudio.open = !state.ipStudio.open;
+    render();
+  });
+  document.getElementById('ipNameInput')?.addEventListener('input', (e) => { state.ipStudio.name = e.target.value; });
+  document.getElementById('ipPersonaInput')?.addEventListener('input', (e) => { state.ipStudio.personaNotes = e.target.value; });
+  document.getElementById('ipStyleSelect')?.addEventListener('change', (e) => { state.ipStudio.styleId = e.target.value; });
+  document.getElementById('ipUploadPhotoBtn')?.addEventListener('click', () => document.getElementById('ipPhotoFileInput')?.click());
+  document.getElementById('ipPhotoFileInput')?.addEventListener('change', async (e) => {
+    const files = [...(e.target.files || [])].slice(0, 3);
+    if (!files.length) return;
+    try {
+      const uploaded = [];
+      for (const f of files) uploaded.push(await uploadFile(f, 'image', 'ip_avatars'));
+      state.ipStudio.sourcePhotos = [...state.ipStudio.sourcePhotos, ...uploaded].slice(0, 3);
+      toast(`已上传 ${uploaded.length} 张本人参考照`);
+      render();
+    } catch (err) { toast(err.message, 'error'); }
+  });
+  document.getElementById('ipUploadVoiceBtn')?.addEventListener('click', () => document.getElementById('ipVoiceFileInput')?.click());
+  document.getElementById('ipVoiceFileInput')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      state.ipStudio.voiceSample = await uploadFile(file, 'audio', 'ip_avatars');
+      toast('已上传本人原声样本，H3 旗舰口播将参考此声线');
+      render();
+    } catch (err) { toast(err.message, 'error'); }
+  });
+  document.getElementById('ipGenerateBtn')?.addEventListener('click', async () => {
+    if (state.busyAction) return;
+    if (!state.ipStudio.sourcePhotos.length) return toast('请先上传 1-3 张本人照片', 'error');
+    state.busyAction = 'ip_gen';
+    render();
+    try {
+      const gen = await apiFetch('/api/ip-avatars/generate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          name: state.ipStudio.name || '我的数字人IP',
+          styleId: state.ipStudio.styleId,
+          personaNotes: state.ipStudio.personaNotes,
+          sourceMediaIds: state.ipStudio.sourcePhotos.map((m) => m.id),
+          voiceSampleMediaId: state.ipStudio.voiceSample?.id || '',
+          count: 2,
+          saveAsAsset: true,
+        }),
+      });
+      state.ipStudio.candidates = gen.candidates || [];
+      state.ipStudio.selectedIndex = 0;
+      if (gen.asset) {
+        state.assets = [gen.asset, ...(state.assets || []).filter((a) => a.id !== gen.asset.id)];
+        const bound = await apiFetch(`/api/projects/${proj.id}/bind-ip-avatar`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ assetId: gen.asset.id, applyAbRoll: true }),
+        });
+        if (bound?.project) upsertProject(bound.project);
+      }
+      toast('已生成网感数字人 IP 并自动绑定到当前项目！');
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      state.busyAction = '';
+      render();
+    }
+  });
   container.querySelectorAll('[data-tier]').forEach((card) => {
     card.addEventListener('click', async () => {
       try {
@@ -2501,6 +2618,7 @@ async function init() {
     state.projects = boot.projects || [];
     state.jobs = boot.jobs || [];
     state.batches = boot.batches || [];
+    state.ipAvatarStyles = boot.ipAvatarStyles || [];
     state.tiers = boot.tiers || [];
     state.postProductionOptions = boot.postProductionOptions || null;
     state.capabilities = boot.capabilities || null;
