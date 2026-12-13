@@ -104,8 +104,10 @@ export function createDeliveryHandlers({
 
     void (async () => {
       const variants = [];
-      const bgmMediaId = job.bgmMediaId ?? null;
+      const postBaseCfg = normalizePostProduction(project.postProduction);
+      const bgmMediaId = project.includeBgm === false ? null : (postBaseCfg.customBgmMedia?.id ?? job.bgmMediaId ?? null);
       const bgmMeta = bgmMediaId ? await mediaStore.getMeta(bgmMediaId) : null;
+      const wmMeta = postBaseCfg.watermarkMedia?.id ? await mediaStore.getMeta(postBaseCfg.watermarkMedia.id) : null;
       const dims = RATIO_DIMENSIONS[project.ratio || '9:16'] ?? RATIO_DIMENSIONS['9:16'];
 
       for (let pos = 0; pos < indices.length; pos += 1) {
@@ -199,6 +201,9 @@ export function createDeliveryHandlers({
               bgmDucking: post.cfg.bgmDucking,
               voiceSpeed: post.cfg.voiceSpeed,
               normalizeLoudness: post.cfg.normalizeLoudness,
+              watermarkPath: wmMeta?.filePath ?? null,
+              watermarkPosition: post.cfg.watermarkPosition,
+              watermarkOpacity: post.cfg.watermarkOpacity,
             });
             variantVideo = await mediaStore.saveFromLocalPath(tempOut, {
               filename: `${project.productName || '带货成片'}_Hook${variantTag}.mp4`,
@@ -236,6 +241,9 @@ export function createDeliveryHandlers({
               bgmDucking: post.cfg.bgmDucking,
               voiceSpeed: post.cfg.voiceSpeed,
               normalizeLoudness: post.cfg.normalizeLoudness,
+              watermarkPath: wmMeta?.filePath ?? null,
+              watermarkPosition: post.cfg.watermarkPosition,
+              watermarkOpacity: post.cfg.watermarkOpacity,
             });
             variantVideo = await mediaStore.saveFromLocalPath(tempOut, {
               filename: `${project.productName || '带货成片'}_Hook${variantTag}.mp4`,
@@ -352,6 +360,7 @@ export function createDeliveryHandlers({
       || (options.voiceEmotion !== undefined && String(options.voiceEmotion).trim() !== prevVoiceEmotion)
     );
 
+    const prevCustomBgmId = project.postProduction?.customBgmMedia?.id ?? null;
     const patch = {};
     if (options.postProduction && typeof options.postProduction === 'object') {
       patch.postProduction = normalizePostProduction({
@@ -365,6 +374,7 @@ export function createDeliveryHandlers({
     if (Object.keys(patch).length) {
       project = await updateScript(projectId, patch);
     }
+    const nextCustomBgmId = project.postProduction?.customBgmMedia?.id ?? null;
 
     const shots = Array.isArray(project.shots) ? project.shots : [];
     const orderedShots = [...shots].sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
@@ -420,7 +430,9 @@ export function createDeliveryHandlers({
       voiceMediaId: canReuseVoice ? latestJob.voiceMediaId : null,
       voiceText: canReuseVoice ? currentVoiceText : '',
       voiceSignature,
-      bgmMediaId: project.includeBgm === false ? null : (latestJob?.bgmMediaId ?? null),
+      bgmMediaId: project.includeBgm === false
+        ? null
+        : (nextCustomBgmId ?? (latestJob?.bgmMediaId && latestJob.bgmMediaId !== prevCustomBgmId ? latestJob.bgmMediaId : null)),
       outputVideo: null,
       outputThumbnail: null,
     });
@@ -509,6 +521,9 @@ export function createDeliveryHandlers({
             bgmDucking: post.cfg.bgmDucking,
             voiceSpeed: post.cfg.voiceSpeed,
             normalizeLoudness: post.cfg.normalizeLoudness,
+            watermarkPath: post.cfg.watermarkMedia?.id ? (await mediaStore.getMeta(post.cfg.watermarkMedia.id))?.filePath ?? null : null,
+            watermarkPosition: post.cfg.watermarkPosition,
+            watermarkOpacity: post.cfg.watermarkOpacity,
           });
           finalVideo = await mediaStore.saveFromLocalPath(tempOut, {
             filename: `${project.productName || '实拍带货'}.mp4`,
@@ -707,12 +722,63 @@ export function createDeliveryHandlers({
     return { project: updated, qcReport };
   }
 
+  /** v2.5：指定视频秒数自定义抽帧并重生成封面卡 */
+  async function extractCustomCoverFrame(projectId, { timestampSec, coverTitle, coverCardEnabled } = {}) {
+    let project = await store.getProject(projectId);
+    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
+
+    const rawTsMissing = timestampSec === '' || timestampSec === null || timestampSec === undefined;
+    const tsNum = rawTsMissing ? NaN : Number(timestampSec);
+    if (!Number.isFinite(tsNum) || tsNum < 0 || tsNum > 600) {
+      throw Object.assign(new Error('请提供有效的抽帧秒数 timestampSec（0 - 600）'), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
+    const sourceId = project.rawOutputVideo?.id || project.outputVideo?.id;
+    if (!sourceId) {
+      throw Object.assign(new Error('当前项目尚未生成成片，无法抽取封面帧'), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
+    const ffStatus = await ffmpeg.checkAvailable();
+    if (!ffStatus.available) {
+      throw Object.assign(new Error('本机未检测到 ffmpeg，无法抽取自定义封面帧'), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
+    const sourceMeta = await mediaStore.getMeta(sourceId);
+    if (!sourceMeta?.filePath) {
+      throw Object.assign(new Error('找不到成片本地文件'), { code: 'NOT_FOUND', status: 404 });
+    }
+
+    const nextPost = normalizePostProduction({
+      ...(project.postProduction || {}),
+      coverTimestamp: Number(tsNum.toFixed(2)),
+      ...(coverTitle !== undefined ? { coverTitle: String(coverTitle) } : {}),
+      ...(coverCardEnabled !== undefined ? { coverCardEnabled: Boolean(coverCardEnabled) } : {}),
+    });
+    project = await updateScript(projectId, { postProduction: nextPost });
+
+    const thumbMeta = await renderProjectThumbnail(project, sourceMeta.filePath, {
+      timestampSec: nextPost.coverTimestamp,
+    });
+    if (!thumbMeta) {
+      throw Object.assign(new Error('封面帧抽取失败，请确认视频文件完整'), { code: 'INTERNAL_ERROR', status: 500 });
+    }
+    const updated = await store.updateProject(projectId, (cur) => ({
+      ...cur,
+      outputThumbnail: { id: thumbMeta.id, url: thumbMeta.url },
+    }));
+    emit('project.updated', { project: updated });
+    return {
+      ok: true,
+      project: updated,
+      thumbnail: { id: thumbMeta.id, url: thumbMeta.url },
+      timestampSec: nextPost.coverTimestamp,
+    };
+  }
+
   return {
     generateAbHookVariants,
     previewVoiceover,
     rerenderPostProduction,
     transcodeProjectRatio,
     exportDeliveryBundle,
+    extractCustomCoverFrame,
     runProjectQc,
   };
 }

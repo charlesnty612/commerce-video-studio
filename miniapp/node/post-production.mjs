@@ -60,6 +60,9 @@ export const TRANSITION_TYPES = Object.freeze([
 
 const VALID_TRANSITIONS = new Set(TRANSITION_TYPES.map((t) => t.id));
 
+export const WATERMARK_POSITIONS = Object.freeze(['top_right', 'top_left', 'bottom_right', 'bottom_left']);
+const VALID_WM_POSITIONS = new Set(WATERMARK_POSITIONS);
+
 export const DEFAULT_POST_PRODUCTION = Object.freeze({
   subtitlesEnabled: true,
   subtitleStyle: 'commerce_pop',
@@ -73,7 +76,23 @@ export const DEFAULT_POST_PRODUCTION = Object.freeze({
   normalizeLoudness: true,
   coverCardEnabled: true,
   coverTitle: '',
+  coverTimestamp: null,
+  customBgmMedia: null,
+  watermarkMedia: null,
+  watermarkPosition: 'top_right',
+  watermarkOpacity: 0.85,
 });
+
+function normalizeMediaRef(m) {
+  if (!m || typeof m !== 'object' || !m.id) return null;
+  const id = String(m.id).trim();
+  if (!id) return null;
+  return {
+    id,
+    url: String(m.url || `/api/media/${id}`).trim(),
+    filename: String(m.filename || '').trim().slice(0, 80),
+  };
+}
 
 export function normalizePostProduction(input = null) {
   const raw = input && typeof input === 'object' ? input : {};
@@ -92,6 +111,19 @@ export function normalizePostProduction(input = null) {
     ? Number(speedNum.toFixed(2))
     : DEFAULT_POST_PRODUCTION.voiceSpeed;
 
+  const wmPos = typeof raw.watermarkPosition === 'string' && VALID_WM_POSITIONS.has(raw.watermarkPosition)
+    ? raw.watermarkPosition
+    : DEFAULT_POST_PRODUCTION.watermarkPosition;
+  const wmOpNum = Number(raw.watermarkOpacity);
+  const watermarkOpacity = Number.isFinite(wmOpNum) && wmOpNum >= 0.15 && wmOpNum <= 1.0
+    ? Number(wmOpNum.toFixed(2))
+    : DEFAULT_POST_PRODUCTION.watermarkOpacity;
+  const coverTsRaw = raw.coverTimestamp;
+  const coverTsNum = coverTsRaw !== null && coverTsRaw !== undefined && coverTsRaw !== '' ? Number(coverTsRaw) : NaN;
+  const coverTimestamp = Number.isFinite(coverTsNum) && coverTsNum >= 0 && coverTsNum <= 600
+    ? Number(coverTsNum.toFixed(2))
+    : null;
+
   return {
     subtitlesEnabled: raw.subtitlesEnabled !== undefined ? Boolean(raw.subtitlesEnabled) : DEFAULT_POST_PRODUCTION.subtitlesEnabled,
     subtitleStyle: styleId,
@@ -105,6 +137,11 @@ export function normalizePostProduction(input = null) {
     normalizeLoudness: raw.normalizeLoudness !== undefined ? Boolean(raw.normalizeLoudness) : DEFAULT_POST_PRODUCTION.normalizeLoudness,
     coverCardEnabled: raw.coverCardEnabled !== undefined ? Boolean(raw.coverCardEnabled) : DEFAULT_POST_PRODUCTION.coverCardEnabled,
     coverTitle: String(raw.coverTitle ?? '').trim().slice(0, 32),
+    coverTimestamp,
+    customBgmMedia: normalizeMediaRef(raw.customBgmMedia),
+    watermarkMedia: normalizeMediaRef(raw.watermarkMedia),
+    watermarkPosition: wmPos,
+    watermarkOpacity,
   };
 }
 

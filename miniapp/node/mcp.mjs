@@ -487,6 +487,33 @@ export const MCP_TOOLS = [
       required: ['projectId', 'assetId'],
     },
   },
+  {
+    name: 'commerce_export_batch_bundle',
+    description: '打包导出整批矩阵任务的总 ZIP 交付包（按 SKU 子目录包含全部成片、封面、SRT 字幕、发布文案与汇总清单）。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        batchId: { type: 'string', description: '批量矩阵任务 ID' },
+      },
+      required: ['batchId'],
+    },
+  },
+  {
+    name: 'commerce_set_cover_frame',
+    description: '指定视频秒数抽取自定义封面帧并重渲染项目封面卡（支持自定义封面大字标题）。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        projectId: { type: 'string', description: '项目 ID' },
+        timestampSec: { type: 'number', description: '抽帧时间点（秒，>= 0）' },
+        coverTitle: { type: 'string', description: '可选：封面大字标题' },
+        coverCardEnabled: { type: 'boolean', description: '可选：是否叠加封面大字卡片' },
+      },
+      required: ['projectId', 'timestampSec'],
+    },
+  },
 ];
 
 function jsonRpcResult(res, id, result) {
@@ -840,6 +867,33 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
           ipAvatar: result.ipAvatar,
           project: result.project,
           note: `已绑定数字人 IP「${result.ipAvatar?.name || ''}」到当前项目，选择旗舰 H3 档位即可直出口型同步的有声 IP 口播视频。`,
+        }));
+      }
+      if (toolName === 'commerce_export_batch_bundle') {
+        if (!batchManager) return jsonRpcResult(res, id, toolFailure('批量矩阵引擎未初始化'));
+        const batch = await batchManager.getBatch(args.batchId);
+        if (!batch) return jsonRpcResult(res, id, toolFailure('未找到对应的批量矩阵任务'));
+        return jsonRpcResult(res, id, toolSuccess({
+          batchId: batch.id,
+          title: batch.title,
+          totalCount: batch.totalCount,
+          completedCount: batch.completedCount,
+          downloadPath: `/api/batches/${batch.id}/export-bundle`,
+          note: `整批交付包已就绪（共 ${batch.totalCount} 项，已完成 ${batch.completedCount} 项），可通过 downloadPath 一键下载总 ZIP。`,
+        }));
+      }
+      if (toolName === 'commerce_set_cover_frame') {
+        const result = await pipeline.extractCustomCoverFrame(args.projectId, {
+          timestampSec: args.timestampSec,
+          coverTitle: args.coverTitle,
+          coverCardEnabled: args.coverCardEnabled,
+        });
+        return jsonRpcResult(res, id, toolSuccess({
+          projectId: args.projectId,
+          timestampSec: result.timestampSec,
+          thumbnail: result.thumbnail,
+          project: result.project,
+          note: `已从第 ${result.timestampSec}s 抽取并更新项目封面卡。`,
         }));
       }
     } catch (err) {

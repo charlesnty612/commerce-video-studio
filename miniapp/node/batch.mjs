@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { buildBatchZipEntries, parseSkuCsvText } from './batch-csv.mjs';
+import { createZipBuffer } from './zip-bundle.mjs';
 
 const BATCH_MODES = new Set(['single_product_multi_scene', 'multi_sku_template']);
 const TIER_CREDIT_WEIGHT = {
@@ -248,10 +250,11 @@ export function createBatchManager({ store, pipeline, emit }) {
       for (let i = 0; i < skus.length; i += 1) {
         const sku = skus[i];
         const skuName = String(sku.productName || `SKU ${i + 1}`).trim();
+        const itemSceneId = sku.sceneId && validSceneIds.has(sku.sceneId) ? sku.sceneId : templateSceneId;
         items.push({
           itemId: `item_${randomUUID().slice(0, 8)}`,
           label: skuName,
-          sceneId: templateSceneId,
+          sceneId: itemSceneId,
           productName: skuName,
           projectId: null,
           jobId: null,
@@ -261,7 +264,7 @@ export function createBatchManager({ store, pipeline, emit }) {
           error: null,
           projectInput: {
             ...baseFields,
-            sceneId: templateSceneId,
+            sceneId: itemSceneId,
             presetId: input.presetId || sourceProject?.presetId || undefined,
             productName: skuName,
             sellingPoints: (() => {
@@ -379,8 +382,48 @@ export function createBatchManager({ store, pipeline, emit }) {
     activeTimers.clear();
   }
 
+  async function importBatchFromCsv(input = {}) {
+    const parsed = parseSkuCsvText(input.csvText || '');
+    if (!parsed.skus.length) {
+      throw Object.assign(new Error(parsed.warnings[0] || '未能解析出有效 SKU 行，请检查 CSV/表格内容'), {
+        code: 'INVALID_ARGUMENTS',
+        status: 400,
+      });
+    }
+    if (input.previewOnly) {
+      return { previewOnly: true, ...parsed };
+    }
+    const batch = await createBatch({
+      ...input,
+      mode: 'multi_sku_template',
+      skus: parsed.skus,
+    });
+    return { batch, parsed };
+  }
+
+  async function exportBatchBundle(batchId, { mediaStore } = {}) {
+    const batch = await store.getBatch(batchId);
+    if (!batch) {
+      throw Object.assign(new Error('批量任务不存在'), { code: 'NOT_FOUND', status: 404 });
+    }
+    if (!mediaStore) {
+      throw Object.assign(new Error('媒体存储未初始化'), { code: 'INTERNAL_ERROR', status: 500 });
+    }
+    const built = await buildBatchZipEntries({ batch, store, mediaStore });
+    const buffer = createZipBuffer(built.entries);
+    return {
+      filename: built.filename,
+      buffer,
+      entryNames: built.entryNames,
+      includedCount: built.includedCount,
+      batch,
+    };
+  }
+
   return {
     createBatch,
+    importBatchFromCsv,
+    exportBatchBundle,
     retryBatch,
     restore,
     listBatches: () => store.listBatches(),
