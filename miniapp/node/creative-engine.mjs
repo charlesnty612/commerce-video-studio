@@ -2140,6 +2140,7 @@ export function compileImagePrompt({
   const firstVisual = toText(shots.find((item) => toText(item?.visualCn))?.visualCn);
   const lastVisual = toText([...shots].reverse().find((item) => toText(item?.visualCn))?.visualCn);
 
+  const appearanceNotes = toText(p.modelAppearanceNotes);
   const parts = [
     fill(guide, ctx),
     isLast ? meta.lastFrame : meta.firstFrame,
@@ -2147,6 +2148,7 @@ export function compileImagePrompt({
       ? `尾帧画面：${lastVisual || `${ctx.product}使用后的定妆画面`}`
       : `首帧画面：${firstVisual || `${ctx.product}实物定妆画面，商品正面朝向镜头`}`,
     `外观锁定：${ctx.anchor}`,
+    appearanceNotes ? `出镜人设：${appearanceNotes}` : '',
     `画面风格：${style}`,
     `构图与比例：${ratio} ${orientationLabel(ratio)}，主体清晰占画面视觉重心，留出字幕安全区`,
     '禁止改变商品造型、配色、Logo 与包装文字，禁止多余手指、乱码文字、水印与拼接痕迹',
