@@ -40,8 +40,8 @@ export const SUBTITLE_STYLES = Object.freeze({
     label: '极简种草（半透明黑底白字）',
     primaryColour: '&H00FFFFFF',
     highlightColour: '&H007CEEFF',
-    outlineColour: '&H96000000',
-    backColour: '&H96000000',
+    outlineColour: '&H59000000',
+    backColour: '&H59000000',
     borderStyle: 3,
     outline: 8,
     shadow: 0,
@@ -219,10 +219,10 @@ export function extractCommerceHighlights(project = {}) {
 }
 
 /** 将字幕中的价格/促销词/核心卖点包裹为 ASS 颜色高亮标签。 */
-export function highlightAssKeywords(text, keywords = [], highlightColour = '&H0000D4FF') {
+export function highlightAssKeywords(text, keywords = [], highlightColour = '&H0000D4FF', primaryColour = '&H00FFFFFF') {
   const escaped = escapeAssText(text);
   const hlStart = `{\\c${highlightColour}}`;
-  const hlEnd = '{\\r}';
+  const hlEnd = `{\\c${primaryColour}}`;
 
   // 先匹配促销/数字关键词，再匹配用户卖点关键词
   const extraEscaped = keywords
@@ -340,8 +340,8 @@ export function generateAssDocument({
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
     `Style: Subtitle,${resolvedFont},${subFontSize},${styleDef.primaryColour},&H000000FF,${styleDef.outlineColour},${styleDef.backColour},${styleDef.bold},0,0,0,100,100,1,0,${styleDef.borderStyle},${styleDef.outline},${styleDef.shadow},2,${sideMargin},${sideMargin},${marginV},1`,
-    `Style: Badge,${resolvedFont},${badgeFontSize},&H00FFFFFF,&H000000FF,&HAA181818,&HAA181818,-1,0,0,0,100,100,1,0,3,10,0,7,${sideMargin},${sideMargin},${topMargin},1`,
-    `Style: Price,${resolvedFont},${priceFontSize},&H00FFFFFF,&H000000FF,&HCC2E3BFF,&HCC2E3BFF,-1,0,0,0,100,100,1,0,3,11,0,9,${sideMargin},${sideMargin},${topMargin},1`,
+    `Style: Badge,${resolvedFont},${badgeFontSize},&H00FFFFFF,&H000000FF,&H26181818,&H26181818,-1,0,0,0,100,100,1,0,3,10,0,7,${sideMargin},${sideMargin},${topMargin},1`,
+    `Style: Price,${resolvedFont},${priceFontSize},&H00FFFFFF,&H000000FF,&H182E3BFF,&H182E3BFF,-1,0,0,0,100,100,1,0,3,11,0,9,${sideMargin},${sideMargin},${topMargin},1`,
     '',
     '[Events]',
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
@@ -365,7 +365,7 @@ export function generateAssDocument({
     const animTag = styleDef.popAnimation ? '{\\fscx108\\fscy108\\t(0,110,\\fscx100\\fscy100)}' : '';
     for (const cue of cues) {
       if (!cue?.text) continue;
-      const styled = highlightAssKeywords(cue.text, highlights.keywords, styleDef.highlightColour);
+      const styled = highlightAssKeywords(cue.text, highlights.keywords, styleDef.highlightColour, styleDef.primaryColour);
       events.push(
         `Dialogue: 1,${formatAssTime(cue.start)},${formatAssTime(cue.end)},Subtitle,,0,0,0,,${animTag}${styled}`,
       );
@@ -417,8 +417,8 @@ export function generateCoverCardAss({
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
     `Style: CoverTitle,${resolvedFont},${titleSize},&H0000E5FF,&H000000FF,&H00000000,&HB0000000,-1,0,0,0,100,100,2,0,1,6,3,2,${marginH},${marginH},${bottomMargin},1`,
-    `Style: CoverBadge,${resolvedFont},${badgeSize},&H00FFFFFF,&H000000FF,&HDD2E3BFF,&HDD2E3BFF,-1,0,0,0,100,100,1,0,3,12,0,7,${marginH},${marginH},${topMargin},1`,
-    `Style: CoverPrice,${resolvedFont},${badgeSize},&H00000000,&H000000FF,&HEE00D4FF,&HEE00D4FF,-1,0,0,0,100,100,1,0,3,12,0,9,${marginH},${marginH},${topMargin},1`,
+    `Style: CoverBadge,${resolvedFont},${badgeSize},&H00FFFFFF,&H000000FF,&H142E3BFF,&H142E3BFF,-1,0,0,0,100,100,1,0,3,12,0,7,${marginH},${marginH},${topMargin},1`,
+    `Style: CoverPrice,${resolvedFont},${badgeSize},&H00000000,&H000000FF,&H0D00D4FF,&H0D00D4FF,-1,0,0,0,100,100,1,0,3,12,0,9,${marginH},${marginH},${topMargin},1`,
     '',
     '[Events]',
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',

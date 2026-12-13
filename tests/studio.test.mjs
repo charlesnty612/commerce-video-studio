@@ -11,7 +11,13 @@ import { decodeHostConnectorValue } from '../miniapp/node/host-connector-value.m
 import { createUploadSignal } from '../miniapp/node/provider-upload.mjs';
 import { createMediaStore } from '../miniapp/node/media-store.mjs';
 import { createStore } from '../miniapp/node/store.mjs';
-import { buildUnderstandCompressionArgs, createFfmpeg, understandingPlan } from '../miniapp/node/ffmpeg.mjs';
+import {
+  buildUnderstandCompressionArgs,
+  canApplyXfade,
+  createFfmpeg,
+  escapeFilterPath,
+  understandingPlan,
+} from '../miniapp/node/ffmpeg.mjs';
 import { autoFixComplianceText, checkComplianceText, loadComplianceRules } from '../miniapp/node/compliance.mjs';
 import {
   buildCreativePitches,
@@ -30,6 +36,7 @@ import {
   extractCommerceHighlights,
   generateAssDocument,
   generateCoverCardAss,
+  highlightAssKeywords,
   normalizePostProduction,
   splitCaptionSegments,
 } from '../miniapp/node/post-production.mjs';
@@ -1577,11 +1584,23 @@ test('9. Phase 1 Commercial Post-Production: ASS subtitles, badges, xfade transi
   });
   assert.ok(assDoc.includes('[V4+ Styles]') && assDoc.includes('Style: Subtitle,'));
   assert.ok(assDoc.includes('Style: Badge,') && assDoc.includes('Style: Price,'));
+  assert.ok(assDoc.includes('&H26181818') && assDoc.includes('&H182E3BFF'), 'ASS 角标应使用高不透明度底框');
+  assert.ok(!assDoc.includes('&HAA181818') && !assDoc.includes('&HCC2E3BFF'), '不应使用反转透明度 Alpha');
   assert.ok(assDoc.includes('限时买一送一') && assDoc.includes('¥89'));
   assert.ok(assDoc.includes('{\\c&H'), '应包含关键词高亮标签');
+  assert.ok(!assDoc.includes('{\\r}'), '高亮结束不应重置整句缩放动画');
+
+  const hlLine = highlightAssKeywords('限时¥89包邮', ['包邮'], '&H0000D4FF', '&H00FFFFFF');
+  assert.ok(hlLine.includes('{\\c&H00FFFFFF}') && !hlLine.includes('{\\r}'));
 
   const coverAss = generateCoverCardAss({ project: mockProject, postProduction: norm, width: 720, height: 1280 });
   assert.ok(coverAss.includes('Style: CoverTitle,') && coverAss.includes('Style: CoverBadge,'));
+  assert.ok(coverAss.includes('&H142E3BFF') && coverAss.includes('&H0D00D4FF'));
+  assert.ok(!coverAss.includes('&HDD2E3BFF') && !coverAss.includes('&HEE00D4FF'));
+
+  assert.equal(canApplyXfade({ clipDurations: [0.5, 0.5], transition: 'fade', transitionDuration: 0.35, hasXfade: true }), false);
+  assert.equal(canApplyXfade({ clipDurations: [2, 2], transition: 'fade', transitionDuration: 0.35, hasXfade: true }), true);
+  assert.equal(escapeFilterPath("C:\\Users\\O'Brien\\sub.ass"), "C\\:/Users/O'\\\\\\''Brien/sub.ass");
 
   // 9.2 Real FFmpeg integration: ASS burn-in + sidechaincompress ducking + xfade + cover card
   const ff = createFfmpeg();
