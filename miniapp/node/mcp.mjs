@@ -248,6 +248,10 @@ export const MCP_TOOLS = [
           items: { type: 'object' },
           description: '可选：单镜裁剪数组，每项为 { shotId, trimStart, trimEnd }',
         },
+        autoReassemble: {
+          type: 'boolean',
+          description: '可选：保存排序或裁剪后，若全部分镜素材均已就绪则自动触发重新拼接成片',
+        },
       },
       required: ['projectId'],
       additionalProperties: false,
@@ -486,8 +490,19 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
             });
           }
         }
+        if (args.autoReassemble === true) {
+          const reassembled = await pipeline.reassembleMultiShot(args.projectId);
+          return jsonRpcResult(res, id, toolSuccess({
+            project: reassembled.project,
+            jobId: reassembled.job.id,
+            status: reassembled.job.status,
+            reassembled: true,
+            note: '分镜顺序/裁剪已保存并已触发重新拼接成片。',
+          }));
+        }
         return jsonRpcResult(res, id, toolSuccess({
           project,
+          reassembled: false,
           note: '分镜顺序/裁剪已保存，可在成片页点击重新拼接或直接生成 A/B 测款变体。',
         }));
       }

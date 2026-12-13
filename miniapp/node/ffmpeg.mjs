@@ -542,13 +542,14 @@ export function createFfmpeg(context = {}) {
         eff = Math.max(0.2, clampedEnd - clampedStart);
         timeFilters = `trim=start=${clampedStart.toFixed(3)}:end=${clampedEnd.toFixed(3)},setpts=PTS-STARTPTS`;
       } else if (trimStart > 0) {
-        const availAfterStart = actual > 0 ? Math.max(0.2, actual - trimStart) : 0;
+        const clampedStart = actual > 0 ? Math.min(trimStart, Math.max(0, actual - 0.2)) : trimStart;
+        const availAfterStart = actual > 0 ? Math.max(0.2, actual - clampedStart) : 0;
         if (sec > 0) {
           eff = availAfterStart > 0 ? Math.min(sec, availAfterStart) : sec;
-          timeFilters = `trim=start=${trimStart.toFixed(3)}:duration=${eff.toFixed(3)},setpts=PTS-STARTPTS`;
+          timeFilters = `trim=start=${clampedStart.toFixed(3)}:duration=${eff.toFixed(3)},setpts=PTS-STARTPTS`;
         } else {
           eff = availAfterStart;
-          timeFilters = `trim=start=${trimStart.toFixed(3)},setpts=PTS-STARTPTS`;
+          timeFilters = `trim=start=${clampedStart.toFixed(3)},setpts=PTS-STARTPTS`;
         }
       } else if (sec > 0) {
         eff = actual > 0 ? Math.min(sec, actual) : sec;
