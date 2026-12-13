@@ -195,12 +195,20 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
       }
       const primaryImg = p.avatarMedia ?? p.lockFrame ?? null;
       if (primaryImg) patch.lockFrame = primaryImg;
-      patch.ipAvatar = normalizeIpAvatar({
-        ...p,
-        assetId: asset.id,
-        name: asset.name || p.name,
-        avatarMedia: primaryImg,
-      });
+      const isDigitalHumanAsset = p.isDigitalHuman === true || (
+        p.isDigitalHuman === undefined && Boolean(
+          p.avatarMedia?.id
+          || (Array.isArray(p.sourcePhotos) && p.sourcePhotos.length > 0),
+        )
+      );
+      if (isDigitalHumanAsset) {
+        patch.ipAvatar = normalizeIpAvatar({
+          ...p,
+          assetId: asset.id,
+          name: asset.name || p.name,
+          avatarMedia: primaryImg,
+        });
+      }
     } else if (asset.type === 'brand') {
       if (p.targetPlatform) patch.targetPlatform = normalizePlatform(p.targetPlatform);
       if (p.postProduction) {
