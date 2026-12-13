@@ -2128,7 +2128,7 @@ function connectEvents() {
     const prevVideoUrl = state.currentProject?.outputVideo?.url || '';
     upsertProject(payload.project);
     if (state.tab === 'workspace' && state.currentProject?.id === payload.project?.id) {
-      if ((state.step === 1 || state.step === 2) && isEditingWorkspaceForm()) {
+      if ((state.step === 1 || state.step === 2 || state.step === 3) && isEditingWorkspaceForm()) {
         return;
       }
       if (state.step === 3) {

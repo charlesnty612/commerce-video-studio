@@ -29,8 +29,8 @@ const SAFE_XFADE_TRANSITIONS = new Set(['fade', 'wipeleft', 'wiperight', 'slidel
 export function escapeFilterPath(filePath) {
   return String(filePath ?? '')
     .replace(/\\/g, '/')
-    .replace(/:/g, '\\:')
-    .replace(/'/g, "\\'");
+    .replace(/'/g, "'\\\\\\''")
+    .replace(/:/g, '\\:');
 }
 
 /**
@@ -139,15 +139,20 @@ function appendAudioMixFilters(filterParts, { voiceIdx, bgmIdx, bgmDucking = tru
   return null;
 }
 
+export function canApplyXfade({ clipDurations = [], transition = 'fade', transitionDuration = 0.35, hasXfade = false } = {}) {
+  const td = Math.max(0.15, Math.min(1.0, Number(transitionDuration) || 0.35));
+  return Array.isArray(clipDurations)
+    && clipDurations.length > 1
+    && transition !== 'none'
+    && SAFE_XFADE_TRANSITIONS.has(transition)
+    && Boolean(hasXfade)
+    && clipDurations.every((d) => Number.isFinite(d) && d >= td * 2 + 0.35);
+}
+
 /** 构造多段视频拼接或 xfade 转场链，返回输出流标签。 */
 function appendVideoConcatOrXfade(filterParts, { vTags, clipDurations = [], transition = 'fade', transitionDuration = 0.35, hasXfade = false }) {
   const td = Math.max(0.15, Math.min(1.0, Number(transitionDuration) || 0.35));
-  const canXfade = vTags.length > 1
-    && transition !== 'none'
-    && SAFE_XFADE_TRANSITIONS.has(transition)
-    && hasXfade
-    && clipDurations.length === vTags.length
-    && clipDurations.every((d) => Number.isFinite(d) && d >= td * 2 + 0.35);
+  const canXfade = canApplyXfade({ clipDurations, transition, transitionDuration: td, hasXfade });
 
   if (!canXfade) {
     filterParts.push(`${vTags.join('')}concat=n=${vTags.length}:v=1:a=0[vconcat]`);
@@ -537,13 +542,14 @@ export function createFfmpeg(context = {}) {
         eff = Math.max(0.2, clampedEnd - clampedStart);
         timeFilters = `trim=start=${clampedStart.toFixed(3)}:end=${clampedEnd.toFixed(3)},setpts=PTS-STARTPTS`;
       } else if (trimStart > 0) {
-        const availAfterStart = actual > 0 ? Math.max(0.2, actual - trimStart) : 0;
+        const clampedStart = actual > 0 ? Math.min(trimStart, Math.max(0, actual - 0.2)) : trimStart;
+        const availAfterStart = actual > 0 ? Math.max(0.2, actual - clampedStart) : 0;
         if (sec > 0) {
           eff = availAfterStart > 0 ? Math.min(sec, availAfterStart) : sec;
-          timeFilters = `trim=start=${trimStart.toFixed(3)}:duration=${eff.toFixed(3)},setpts=PTS-STARTPTS`;
+          timeFilters = `trim=start=${clampedStart.toFixed(3)}:duration=${eff.toFixed(3)},setpts=PTS-STARTPTS`;
         } else {
           eff = availAfterStart;
-          timeFilters = `trim=start=${trimStart.toFixed(3)},setpts=PTS-STARTPTS`;
+          timeFilters = `trim=start=${clampedStart.toFixed(3)},setpts=PTS-STARTPTS`;
         }
       } else if (sec > 0) {
         eff = actual > 0 ? Math.min(sec, actual) : sec;

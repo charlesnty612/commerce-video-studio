@@ -11,7 +11,13 @@ import { decodeHostConnectorValue } from '../miniapp/node/host-connector-value.m
 import { createUploadSignal } from '../miniapp/node/provider-upload.mjs';
 import { createMediaStore } from '../miniapp/node/media-store.mjs';
 import { createStore } from '../miniapp/node/store.mjs';
-import { buildUnderstandCompressionArgs, createFfmpeg, understandingPlan } from '../miniapp/node/ffmpeg.mjs';
+import {
+  buildUnderstandCompressionArgs,
+  canApplyXfade,
+  createFfmpeg,
+  escapeFilterPath,
+  understandingPlan,
+} from '../miniapp/node/ffmpeg.mjs';
 import { autoFixComplianceText, checkComplianceText, loadComplianceRules } from '../miniapp/node/compliance.mjs';
 import {
   buildCreativePitches,
@@ -30,6 +36,7 @@ import {
   extractCommerceHighlights,
   generateAssDocument,
   generateCoverCardAss,
+  highlightAssKeywords,
   normalizePostProduction,
   splitCaptionSegments,
 } from '../miniapp/node/post-production.mjs';
@@ -1580,11 +1587,23 @@ test('9. Phase 1 Commercial Post-Production: ASS subtitles, badges, xfade transi
   });
   assert.ok(assDoc.includes('[V4+ Styles]') && assDoc.includes('Style: Subtitle,'));
   assert.ok(assDoc.includes('Style: Badge,') && assDoc.includes('Style: Price,'));
+  assert.ok(assDoc.includes('&H26181818') && assDoc.includes('&H182E3BFF'), 'ASS 角标应使用高不透明度底框');
+  assert.ok(!assDoc.includes('&HAA181818') && !assDoc.includes('&HCC2E3BFF'), '不应使用反转透明度 Alpha');
   assert.ok(assDoc.includes('限时买一送一') && assDoc.includes('¥89'));
   assert.ok(assDoc.includes('{\\c&H'), '应包含关键词高亮标签');
+  assert.ok(!assDoc.includes('{\\r}'), '高亮结束不应重置整句缩放动画');
+
+  const hlLine = highlightAssKeywords('限时¥89包邮', ['包邮'], '&H0000D4FF', '&H00FFFFFF');
+  assert.ok(hlLine.includes('{\\c&H00FFFFFF}') && !hlLine.includes('{\\r}'));
 
   const coverAss = generateCoverCardAss({ project: mockProject, postProduction: norm, width: 720, height: 1280 });
   assert.ok(coverAss.includes('Style: CoverTitle,') && coverAss.includes('Style: CoverBadge,'));
+  assert.ok(coverAss.includes('&H142E3BFF') && coverAss.includes('&H0D00D4FF'));
+  assert.ok(!coverAss.includes('&HDD2E3BFF') && !coverAss.includes('&HEE00D4FF'));
+
+  assert.equal(canApplyXfade({ clipDurations: [0.5, 0.5], transition: 'fade', transitionDuration: 0.35, hasXfade: true }), false);
+  assert.equal(canApplyXfade({ clipDurations: [2, 2], transition: 'fade', transitionDuration: 0.35, hasXfade: true }), true);
+  assert.equal(escapeFilterPath("C:\\Users\\O'Brien\\sub.ass"), "C\\:/Users/O'\\\\\\''Brien/sub.ass");
 
   // 9.2 Real FFmpeg integration: ASS burn-in + sidechaincompress ducking + xfade + cover card
   const ff = createFfmpeg();
@@ -1714,15 +1733,59 @@ test('10. Phase 2: shot reorder, trimStart/trimEnd FFmpeg assembly, multi-Hook A
   const trimProbe = await ff.probe(trimmedOut);
   assert.ok(trimProbe.duration >= 1.7 && trimProbe.duration <= 2.35, `裁剪拼接后总时长应约 2.0s，实际=${trimProbe.duration}`);
 
-  // 10.2 Full HTTP + MCP integration for reorder, trim, and A/B variants
+  // 10.1b Out-of-bounds trimStart (without trimEnd) should clamp gracefully instead of failing FFmpeg
+  const oobTrimmedOut = join(synthDir, 'oob_trimmed.mp4');
+  await ff.assembleMultiShotVideo({
+    clipPaths: [clipA, clipB],
+    outputPath: oobTrimmedOut,
+    ratio: '9:16',
+    shotDurations: [2.0, 2.0],
+    shotTrims: [
+      { start: 5.0, end: null },
+      { start: 0, end: null },
+    ],
+    transition: 'none',
+  });
+  const oobProbe = await ff.probe(oobTrimmedOut);
+  assert.ok(oobProbe.bytes > 1000 && oobProbe.duration >= 1.8, `越界 trimStart 应钳位并正常输出，实际=${oobProbe.duration}`);
+
+  // 10.2 Full HTTP + MCP integration for reorder, trim, autoReassemble TTS refresh, and A/B variants
+  const voiceWav = join(synthDir, 'voice.wav');
+  await runFf(['-y', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=24000:duration=1.5', '-ac', '1', voiceWav]);
+  const voiceBytes = await readFile(voiceWav);
+  const ttsTexts = [];
+  const mockAudioServer = createServer((req, res) => {
+    if (req.url === '/voice.wav') {
+      res.writeHead(200, { 'content-type': 'audio/wav' });
+      return res.end(voiceBytes);
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => mockAudioServer.listen(0, '127.0.0.1', r));
+  const audioBase = `http://127.0.0.1:${mockAudioServer.address().port}`;
+
   const context = {
     pluginId: 'commerce-video-studio',
     pluginRoot: PLUGIN_ROOT,
     dataDir,
     listen: { host: '127.0.0.1', port: 0 },
     logger: { info() {}, warn() {}, error() {} },
-    capabilities: { tools: [] },
-    invokeTool: async () => { throw new Error('unexpected external tool call'); },
+    connector: {
+      async list() {
+        return {
+          tools: [{ name: 'matrix__synthesize_speech', toolRef: 'ref_tts', provider: 'matrix' }],
+          partial: false,
+        };
+      },
+      async call(ref, args) {
+        if (ref === 'ref_tts') {
+          ttsTexts.push(String(args.text || ''));
+          return { kind: 'connector', value: { code: 0, success_items: [{ url: `${audioBase}/voice.wav` }] } };
+        }
+        throw new Error(`unexpected toolRef: ${ref}`);
+      },
+    },
   };
   const handle = await start(context);
   const base = `http://127.0.0.1:${handle.port}`;
@@ -1787,7 +1850,7 @@ test('10. Phase 2: shot reorder, trimStart/trimEnd FFmpeg assembly, multi-Hook A
     assert.deepEqual(editMcp.result.structuredContent.project.shots.map((s) => s.id), origOrder);
     assert.equal(editMcp.result.structuredContent.project.shots[0].trimStart, 0.2);
 
-    // Attach synthetic clip media to all shots so A/B variant batch generation can run locally with real FFmpeg
+    // Attach synthetic clip media + old voiceover job to verify reorder + autoReassemble re-synthesizes TTS in new order
     const clipBytes = await readFile(clipA);
     const uploadedClips = [];
     for (let i = 0; i < origOrder.length; i += 1) {
@@ -1800,9 +1863,26 @@ test('10. Phase 2: shot reorder, trimStart/trimEnd FFmpeg assembly, multi-Hook A
       const { media } = await up.json();
       uploadedClips.push(media);
     }
+    const oldVoiceUpload = await fetch(`${base}/api/media/upload?kind=audio&filename=old_voice.wav&projectId=${proj.id}`, {
+      method: 'POST',
+      headers: { 'content-type': 'audio/wav' },
+      body: voiceBytes,
+    });
+    const { media: oldVoiceMedia } = await oldVoiceUpload.json();
+
     const storeDirect = createStore(dataDir);
+    const oldJob = await storeDirect.saveJob({
+      id: 'job_prev_voice',
+      projectId: proj.id,
+      status: 'completed',
+      mode: 'multi_shot',
+      voiceMediaId: oldVoiceMedia.id,
+      voiceText: '第一句旧顺序，第二句旧顺序',
+      bgmMediaId: null,
+    });
     await storeDirect.updateProject(proj.id, (cur) => ({
       ...cur,
+      latestJobId: oldJob.id,
       hooks: [
         '反问：夏天喝水没味道？试试这瓶零糖气泡水！',
         '痛点：怕胖又想喝碳酸？0糖0卡闭眼冲！',
@@ -1810,12 +1890,34 @@ test('10. Phase 2: shot reorder, trimStart/trimEnd FFmpeg assembly, multi-Hook A
       ],
       shots: cur.shots.map((s, idx) => ({
         ...s,
+        voiceover: idx === 0 ? '镜头A第一句' : idx === cur.shots.length - 1 ? '镜头Z最后一句' : `中间镜头${idx}`,
         clipStatus: 'done',
         clipMedia: uploadedClips[idx],
         trimStart: 0.2,
         trimEnd: 1.4,
       })),
     }));
+
+    // Reorder via MCP with autoReassemble: true — must NOT reuse stale old_voice.wav, must re-synthesize TTS in reversed order
+    const reassembleMcp = await mcp('tools/call', {
+      name: 'commerce_edit_shots',
+      arguments: {
+        projectId: proj.id,
+        shotIds: reversed,
+        autoReassemble: true,
+      },
+    });
+    assert.ok(!reassembleMcp.result.isError);
+    assert.equal(reassembleMcp.result.structuredContent.reassembled, true);
+    const reassembleJobId = reassembleMcp.result.structuredContent.jobId;
+    const reassembleDone = await waitUntil(async () => {
+      const r = await fetch(`${base}/api/jobs/${reassembleJobId}`);
+      const d = await r.json();
+      return d.job && ['completed', 'failed'].includes(d.job.status) ? d.job : null;
+    }, { attempts: 120, interval: 250, label: '重排后自动重拼' });
+    assert.equal(reassembleDone.status, 'completed', `重排重拼失败: ${reassembleDone.error}`);
+    assert.ok(ttsTexts.length >= 1, '分镜顺序/台词变化后重拼必须重新合成口播配音');
+    assert.ok(ttsTexts[0].startsWith('镜头Z最后一句'), `重拼口播应按最新分镜顺序合成，实际=${ttsTexts[0]}`);
 
     // Trigger A/B variants via MCP commerce_generate_ab_variants (2 hooks for speed)
     const abMcp = await mcp('tools/call', {
@@ -1843,6 +1945,7 @@ test('10. Phase 2: shot reorder, trimStart/trimEnd FFmpeg assembly, multi-Hook A
     assert.ok(projAfter.abVariants[0].thumbnail?.url);
   } finally {
     await handle.dispose();
+    mockAudioServer.close();
     await rm(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 120 }).catch(() => {});
   }
 });
