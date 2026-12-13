@@ -561,6 +561,23 @@ function renderWorks(root) {
         </div>
       </div>
 
+      <div class="card" style="margin-bottom:16px;">
+        <div class="card-title">
+          <span>📋 CSV / 表格粘贴批量导入 SKU（v2.5）</span>
+          <span class="mini-chip">最多 12 款 / 批</span>
+        </div>
+        <div class="section-sub" style="margin-bottom:8px;">直接从 Excel / 飞书复制粘贴（表头：商品名,卖点,受众,价格），一键生成多 SKU 批量矩阵项目。</div>
+        <textarea class="input" id="batchCsvInput" rows="3" style="width:100%;font-family:monospace;font-size:12px;" placeholder="商品名,卖点,受众,价格&#10;冰丝防晒衣,UPF50+、冰感透气,通勤女生,¥99&#10;燕麦蛋白奶昔,0蔗糖、高饱腹,健身减脂人群,¥69"></textarea>
+        <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap;">
+          <select class="select" id="batchCsvScene" style="max-width:180px;">
+            ${(state.scenes || []).map((s) => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('')}
+          </select>
+          <button class="btn btn-primary btn-sm" id="importCsvBatchBtn" ${state.busyAction === 'batch_csv' ? 'disabled' : ''}>
+            ${state.busyAction === 'batch_csv' ? '导入中...' : '📥 一键批量导入草稿'}
+          </button>
+        </div>
+      </div>
+
       ${(state.batches || []).length ? `
         <div class="card" style="margin-bottom:16px;">
           <div class="card-title">
@@ -568,8 +585,8 @@ function renderWorks(root) {
             <span class="mini-chip">共 ${state.batches.length} 批</span>
           </div>
           <div style="display:flex;flex-direction:column;gap:8px;">
-            ${state.batches.slice(0, 5).map((b) => `
-              <div class="clip-row" style="justify-content:space-between;align-items:center;">
+            ${state.batches.slice(0, 6).map((b) => `
+              <div class="clip-row" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
                 <div style="min-width:0;flex:1;">
                   <div class="clip-name">${esc(b.title || '批量矩阵任务')}</div>
                   <div class="clip-sub">
@@ -578,7 +595,10 @@ function renderWorks(root) {
                     · 预估视频额度 ${b.estimate?.estimatedCredits ?? 0} 次
                   </div>
                 </div>
-                ${b.failedCount ? `<button class="btn btn-sm" data-retry-batch="${esc(b.id)}">🔁 重试失败项</button>` : ''}
+                <div style="display:flex;gap:6px;">
+                  <a class="btn btn-sm" href="/api/batches/${esc(b.id)}/export-bundle" download>📦 整批 ZIP</a>
+                  ${b.failedCount ? `<button class="btn btn-sm" data-retry-batch="${esc(b.id)}">🔁 重试失败项</button>` : ''}
+                </div>
               </div>
             `).join('')}
           </div>
@@ -629,6 +649,34 @@ function renderWorks(root) {
   `;
 
   document.getElementById('newWorkBtn')?.addEventListener('click', () => setActiveTab('home'));
+  document.getElementById('importCsvBatchBtn')?.addEventListener('click', async () => {
+    const csvText = document.getElementById('batchCsvInput')?.value || '';
+    const sceneId = document.getElementById('batchCsvScene')?.value || '';
+    if (!csvText.trim()) return toast('请先粘贴 CSV 或表格内容', 'error');
+    if (state.busyAction) return;
+    state.busyAction = 'batch_csv';
+    render();
+    try {
+      const data = await apiFetch('/api/batches/import-csv', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ csvText, sceneId, autoGenerate: false }),
+      });
+      if (data?.batch) {
+        state.batches = [data.batch, ...(state.batches || []).filter((x) => x.id !== data.batch.id)];
+      }
+      const boot = await apiFetch('/api/bootstrap');
+      state.projects = boot.projects || state.projects;
+      state.batches = boot.batches || state.batches;
+      updateWorksBadge();
+      toast(`已成功导入 ${data?.parsed?.skus?.length || 0} 款 SKU 批量矩阵草稿！`);
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      state.busyAction = '';
+      render();
+    }
+  });
   document.getElementById('quickBatchBtn')?.addEventListener('click', async () => {
     const src = state.projects[0];
     if (!src || state.busyAction) return;
@@ -1671,7 +1719,44 @@ function postProductionCardHtml(proj) {
         <label>封面大字标题（留空自动取黄金 3 秒开头）</label>
         <input class="input" id="ppCoverTitle" maxlength="32" placeholder="例如：29块拿下专柜同款质感" value="${esc(pp.coverTitle || '')}" />
       </div>
+      <div style="border-top:1px dashed var(--border);padding-top:10px;margin:10px 0;">
+        <div style="font-size:12px;font-weight:700;margin-bottom:6px;">🎨 品牌后期增强（自定义 BGM · PNG 水印 · 封面抽帧）</div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
+          <div class="field" style="margin-bottom:0;">
+            <label>品牌自定义 BGM（MP3/WAV）</label>
+            <input type="file" id="ppCustomBgmInput" accept="audio/*" style="font-size:12px;" />
+            <div class="section-sub">${pp.customBgmMedia ? `已选：${esc(pp.customBgmMedia.filename || pp.customBgmMedia.id)}` : '未上传（默认 AI 免版权 BGM）'}</div>
+          </div>
+          <div class="field" style="margin-bottom:0;">
+            <label>品牌透明 PNG 水印</label>
+            <input type="file" id="ppWatermarkInput" accept="image/png,image/webp" style="font-size:12px;" />
+            <div class="section-sub">${pp.watermarkMedia ? `已选：${esc(pp.watermarkMedia.filename || pp.watermarkMedia.id)}` : '未上传'}</div>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:8px;">
+          <div class="field" style="margin-bottom:0;">
+            <label>水印位置</label>
+            <select class="select" id="ppWatermarkPos">
+              ${[
+                ['top_right', '右上角'],
+                ['top_left', '左上角'],
+                ['bottom_right', '右下角'],
+                ['bottom_left', '左下角'],
+              ].map(([v, l]) => `<option value="${v}" ${(pp.watermarkPosition || 'top_right') === v ? 'selected' : ''}>${l}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field" style="margin-bottom:0;">
+            <label>水印透明度</label>
+            <input class="input" id="ppWatermarkOpacity" type="number" min="0.15" max="1" step="0.05" value="${esc(pp.watermarkOpacity ?? 0.85)}" />
+          </div>
+          <div class="field" style="margin-bottom:0;">
+            <label>封面抽帧秒数</label>
+            <input class="input" id="ppCoverTimestamp" type="number" min="0" max="600" step="0.1" placeholder="自动 0.5s" value="${pp.coverTimestamp !== null && pp.coverTimestamp !== undefined ? esc(pp.coverTimestamp) : ''}" />
+          </div>
+        </div>
+      </div>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        ${proj?.outputVideo ? `<button class="btn btn-sm" id="extractCoverFrameBtn" type="button">🖼️ 按指定秒数重抽封面</button>` : ''}
         <button class="btn btn-sm" id="previewVoiceBtn" type="button" ${state.busyAction === 'tts_preview' ? 'disabled' : ''}>
           ${state.busyAction === 'tts_preview' ? '正在合成试听...' : '🔊 试听当前口播音色'}
         </button>
@@ -1796,18 +1881,74 @@ function renderStep2(container, proj) {
     });
   };
 
-  const collectPostProduction = () => ({
-    subtitlesEnabled: Boolean(document.getElementById('ppSubtitles')?.checked),
-    subtitleStyle: document.getElementById('ppSubtitleStyle')?.value || 'commerce_pop',
-    badgeEnabled: Boolean(document.getElementById('ppBadge')?.checked),
-    badgeText: (document.getElementById('ppBadgeText')?.value || '').trim(),
-    priceTag: (document.getElementById('ppPriceTag')?.value || '').trim(),
-    transition: document.getElementById('ppTransition')?.value || 'fade',
-    bgmDucking: Boolean(document.getElementById('ppDucking')?.checked),
-    normalizeLoudness: Boolean(document.getElementById('ppLoudnorm')?.checked),
-    voiceSpeed: Number(document.getElementById('ppVoiceSpeed')?.value || 1.0),
-    coverCardEnabled: Boolean(document.getElementById('ppCover')?.checked),
-    coverTitle: (document.getElementById('ppCoverTitle')?.value || '').trim(),
+  const collectPostProduction = () => {
+    const curPp = proj.postProduction || {};
+    const tsRaw = document.getElementById('ppCoverTimestamp')?.value;
+    const coverTimestamp = tsRaw !== undefined && tsRaw !== '' ? Number(tsRaw) : null;
+    return {
+      subtitlesEnabled: Boolean(document.getElementById('ppSubtitles')?.checked),
+      subtitleStyle: document.getElementById('ppSubtitleStyle')?.value || 'commerce_pop',
+      badgeEnabled: Boolean(document.getElementById('ppBadge')?.checked),
+      badgeText: (document.getElementById('ppBadgeText')?.value || '').trim(),
+      priceTag: (document.getElementById('ppPriceTag')?.value || '').trim(),
+      transition: document.getElementById('ppTransition')?.value || 'fade',
+      bgmDucking: Boolean(document.getElementById('ppDucking')?.checked),
+      normalizeLoudness: Boolean(document.getElementById('ppLoudnorm')?.checked),
+      voiceSpeed: Number(document.getElementById('ppVoiceSpeed')?.value || 1.0),
+      coverCardEnabled: Boolean(document.getElementById('ppCover')?.checked),
+      coverTitle: (document.getElementById('ppCoverTitle')?.value || '').trim(),
+      coverTimestamp: Number.isFinite(coverTimestamp) ? coverTimestamp : null,
+      customBgmMedia: curPp.customBgmMedia ?? null,
+      watermarkMedia: curPp.watermarkMedia ?? null,
+      watermarkPosition: document.getElementById('ppWatermarkPos')?.value || curPp.watermarkPosition || 'top_right',
+      watermarkOpacity: Number(document.getElementById('ppWatermarkOpacity')?.value || curPp.watermarkOpacity || 0.85),
+    };
+  };
+
+  document.getElementById('ppCustomBgmInput')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const uploaded = await uploadFile(file, 'audio', proj.id);
+      await persistCurrentProject({ postProduction: { ...collectPostProduction(), customBgmMedia: uploaded } });
+      toast('品牌自定义 BGM 已上传并绑定');
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  document.getElementById('ppWatermarkInput')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const uploaded = await uploadFile(file, 'image', proj.id);
+      await persistCurrentProject({ postProduction: { ...collectPostProduction(), watermarkMedia: uploaded } });
+      toast('品牌 PNG 水印已上传并绑定');
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  document.getElementById('extractCoverFrameBtn')?.addEventListener('click', async () => {
+    const tsVal = Number(document.getElementById('ppCoverTimestamp')?.value || 0.5);
+    try {
+      const data = await apiFetch(`/api/projects/${proj.id}/cover-frame`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          timestampSec: Number.isFinite(tsVal) ? tsVal : 0.5,
+          coverTitle: document.getElementById('ppCoverTitle')?.value || '',
+          coverCardEnabled: Boolean(document.getElementById('ppCover')?.checked),
+        }),
+      });
+      if (data?.project) upsertProject(data.project);
+      toast(`已从第 ${data?.timestampSec ?? tsVal}s 重新抽取封面卡！`);
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
   });
 
   document.getElementById('previewVoiceBtn')?.addEventListener('click', async () => {
