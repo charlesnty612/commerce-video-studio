@@ -1,4 +1,4 @@
-import { render, state } from './state.js';
+import { hostApi, render, state } from './state.js';
 import { apiFetch, persistCurrentProject, uploadFile } from './api.js';
 import {
   clipLabelOf,
