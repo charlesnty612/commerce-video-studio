@@ -8,7 +8,6 @@ import {
   buildDeterministicProductDna,
   buildSceneWorkflowScript,
   compileImagePrompt,
-  compileVideoPrompt,
 } from './creative-engine.mjs';
 import { RATIO_DIMENSIONS, canApplyXfade, isUnderstandTimeout } from './ffmpeg.mjs';
 import { VIDEO_TIERS } from './matrix-client.mjs';
@@ -20,8 +19,6 @@ import {
 } from './post-production.mjs';
 import { runVideoQc } from './qc.mjs';
 import {
-  MAX_MULTI_SHOT_CLIPS,
-  MAX_TRANSIENT_QUERY_ATTEMPTS,
   VIDEO_POLL_MS,
   applyPacing,
   buildCombinedScriptText,
@@ -33,7 +30,6 @@ import {
   normalizeProductionMode,
   normalizeShot,
   pickWorkflowOption,
-  shotSubmitDuration,
 } from './pipeline/helpers.mjs';
 import {
   buildIpAvatarPrompt,
