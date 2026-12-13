@@ -1,0 +1,194 @@
+[
+  {
+    "id": "preset_apple_orchard",
+    "title": "农产实景种草 · 果园现摘",
+    "category": "零食百货",
+    "sceneId": "snacks_daily",
+    "badge": "高转化",
+    "duration": 6,
+    "rhythmTags": ["实景信任", "现摘直观", "高复购"],
+    "coverGradient": "linear-gradient(135deg, #FF7E5F 0%, #FEB47B 100%)",
+    "coverEmoji": "🍎",
+    "sampleProduct": "烟台红富士脆甜苹果",
+    "sampleSellingPoints": ["果园现摘直发不打蜡", "皮薄肉脆汁水超足", "坏果包赔性价比高"],
+    "sampleAudience": "家庭囤货 / 爱吃水果的宝妈",
+    "sampleHooks": [
+      "别在超市买贵价陈果了！看看刚从果园树上摘下来的脆甜苹果！",
+      "一咬咔嚓爆汁！今年吃过最甜的红富士就是这一箱！",
+      "果农自家果园直发，不打蜡不催熟，小孩都能连皮放心啃！"
+    ],
+    "shotTemplates": [
+      { "role": "果园现摘开场", "seconds": 2, "visualCn": "阳光果园实景，手摘红彤彤苹果擦一擦直接掰开", "voiceover": "别在超市买贵价陈果了，看看刚从树上摘下来的脆甜红富士！", "onScreenText": "果园现摘 · 一口爆汁" },
+      { "role": "切面爆汁细节", "seconds": 2, "visualCn": "特写切开果肉，晶莹饱满糖心与清脆质感", "voiceover": "皮薄肉脆汁水超足，不打蜡不催熟，老人小孩放心吃。", "onScreenText": "不打蜡 · 清甜脆爽" },
+      { "role": "整箱发货促单", "seconds": 2, "visualCn": "泡沫网套整箱打包特写，果子个头均匀饱满", "voiceover": "现摘现发坏果包赔，趁活动点击下方直接囤一箱！", "onScreenText": "坏果包赔 · 点击同款" }
+    ]
+  },
+  {
+    "id": "preset_apparel_colors",
+    "title": "服装多配色 · 上身显瘦",
+    "category": "服装展示",
+    "sceneId": "apparel",
+    "badge": "爆款",
+    "duration": 6,
+    "rhythmTags": ["多色对比", "显瘦版型", "氛围感"],
+    "coverGradient": "linear-gradient(135deg, #F093FB 0%, #F5576C 100%)",
+    "coverEmoji": "👗",
+    "sampleProduct": "法式温柔针织开衫套装",
+    "sampleSellingPoints": ["微宽松版型遮肉显瘦", "亲肤软糯不扎皮肤", "牛油果绿/奶杏色多色可选"],
+    "sampleAudience": "20-35岁通勤与约会女生",
+    "sampleHooks": [
+      "微胖姐妹闭眼冲！这件针织开衫一上身，副乳小肚子全藏住！",
+      "纠结买哪个颜色？把两个神仙配色直接穿给你们对比看！",
+      "早春/初秋不知道穿什么，这一套温柔开衫直接拿捏氛围感！"
+    ],
+    "shotTemplates": [
+      { "role": "全身穿搭吸睛", "seconds": 2, "visualCn": "模特身穿针织开衫全身出镜，自然光下显白温柔", "voiceover": "微胖姐妹看过来！这件针织开衫上身真的巨显瘦！", "onScreenText": "遮肉显瘦 · 温柔氛围" },
+      { "role": "面料与转身细节", "seconds": 2, "visualCn": "轻拉衣角与袖口特写，展示软糯针织纹理与垂坠感", "voiceover": "软糯亲肤完全不扎人，牛油果绿和奶杏色怎么搭都好看。", "onScreenText": "亲肤软糯 · 多色可选" },
+      { "role": "微笑定格引流", "seconds": 2, "visualCn": "模特侧身回眸微笑定格，展现整体好比例", "voiceover": "尺码齐全不挑身材，喜欢哪个颜色点下方直接看！", "onScreenText": "显高显瘦 · 同款链接" }
+    ]
+  },
+  {
+    "id": "preset_creative_contrast",
+    "title": "创意反差吸睛 · 痛点神反转",
+    "category": "带货模板",
+    "sceneId": "template",
+    "badge": "飙升",
+    "duration": 10,
+    "rhythmTags": ["视觉反差", "黄金3秒", "高完播"],
+    "coverGradient": "linear-gradient(135deg, #4FACFE 0%, #00F2FE 100%)",
+    "coverEmoji": "🪄",
+    "sampleProduct": "多功能折叠收纳箱",
+    "sampleSellingPoints": ["三秒快速折叠省空间", "承重强不易变形", "透明可视拿取一眼找到"],
+    "sampleAudience": "租房党 / 居家收纳宝妈",
+    "sampleHooks": [
+      "搬家还要扛大衣柜？我直接用它把乱糟糟的房间10分钟变样！",
+      "别再买又重又占地方的塑料筐了，看看这个能折叠的收纳神器！",
+      "租房党一定要看！省下大半空间还一眼找到想穿的衣服！"
+    ],
+    "shotTemplates": [
+      { "role": "杂乱反差钩子", "seconds": 3, "visualCn": "杂乱堆积的衣物场景切到利落展开收纳箱的画面", "voiceover": "房间乱到下不去脚？别再买占地方的旧箱子了！", "onScreenText": "告别杂乱 · 3秒折叠" },
+      { "role": "实力承重演示", "seconds": 4, "visualCn": "双手拉开透明前门轻松取放衣物，叠放稳固不晃", "voiceover": "侧面透明前开门设计，想拿哪件一眼找到，结实承重不变形。", "onScreenText": "透明前开 · 承重稳固" },
+      { "role": "整洁治愈收尾", "seconds": 3, "visualCn": "整面墙整齐排列的收纳效果，干净治愈", "voiceover": "不用时还能折叠收进缝隙，租房居家都超省心！", "onScreenText": "租房必备 · 空间翻倍" }
+    ]
+  },
+  {
+    "id": "preset_drama_skincare",
+    "title": "短剧带货 · 闺蜜聚会反转",
+    "category": "短剧带货",
+    "sceneId": "drama",
+    "badge": "上新",
+    "duration": 10,
+    "rhythmTags": ["剧情冲突", "强反转", "高停留"],
+    "coverGradient": "linear-gradient(135deg, #FA709A 0%, #FEE140 100%)",
+    "coverEmoji": "🎬",
+    "sampleProduct": "水光亮泽保湿精华乳",
+    "sampleSellingPoints": ["一抹化水清爽好吸收", "上妆前用服帖不卡粉", "温和补水保湿续航久"],
+    "sampleAudience": "爱熬夜、易卡粉的女生",
+    "sampleHooks": [
+      "闺蜜聚会拍照大家都在夸她皮肤透亮，她包里偷偷藏的就是这支！",
+      "上妆卡粉差点毁掉重要约会？多亏我包里带了这支救急！",
+      "千万别乱借闺蜜这支精华乳，因为用完一次她就会顺走！"
+    ],
+    "shotTemplates": [
+      { "role": "剧情冲突开场", "seconds": 3, "visualCn": "女主照镜子发愁脸干卡粉，闺蜜神秘递来一瓶精华乳", "voiceover": "重要聚会前底妆起皮卡粉？闺蜜直接递给我这支宝藏好物！", "onScreenText": "底妆救星 · 剧情反转" },
+      { "role": "质地与上妆反转", "seconds": 4, "visualCn": "手背推开水润精华特写，随后主角容光焕发自信亮相", "voiceover": "一抹化水超好吸收，妆前涂一涂底妆服帖到像妈生好皮。", "onScreenText": "水润服帖 · 拒绝卡粉" },
+      { "role": "闺蜜同款促单", "seconds": 3, "visualCn": "主角与产品开心同框特写展示", "voiceover": "怪不得姐妹们人手一支，现在同款福利就在左下角！", "onScreenText": "自用回购 · 限时好价" }
+    ]
+  },
+  {
+    "id": "preset_beauty_macro",
+    "title": "美妆微距质感 · 柔光氛围",
+    "category": "美妆个护",
+    "sceneId": "beauty",
+    "badge": "精选",
+    "duration": 6,
+    "rhythmTags": ["水光微距", "高级感", "合规安全"],
+    "coverGradient": "linear-gradient(135deg, #FF9A9E 0%, #FECFEF 100%)",
+    "coverEmoji": "💄",
+    "sampleProduct": "清透修护氨基酸洁面慕斯",
+    "sampleSellingPoints": ["绵密云朵泡沫不紧绷", "温和净澈多余油脂", "洗后水润舒适不假滑"],
+    "sampleAudience": "追求温和洁面的敏感肌/日常护肤人群",
+    "sampleHooks": [
+      "洗完脸总觉得紧绷拔干？那你真该试试这种云朵绵密泡沫！",
+      "护肤第一步选对太重要了！这瓶洁面慕斯温和又洗得干净！",
+      "一按直接出绵密泡沫，懒人早晚洗脸真的超舒服！"
+    ],
+    "shotTemplates": [
+      { "role": "高级水光开场", "seconds": 2, "visualCn": "阳光水波台面上洁面瓶身透亮特写", "voiceover": "还在用手搓泡沫？一按直接出绵密云朵泡的洁面慕斯来啦！", "onScreenText": "云朵绵密泡 · 温和洁面" },
+      { "role": "泡沫质地微距", "seconds": 2, "visualCn": "细腻厚实泡沫在手背轻柔打圈特写", "voiceover": "氨基酸温和配方，洗完脸蛋水润润的，一点不紧绷。", "onScreenText": "氨基酸配方 · 水润不紧绷" },
+      { "role": "精致定格种草", "seconds": 2, "visualCn": "洁净透亮背景下的主品定格", "voiceover": "早晚用都很安心，点击下方看超值两瓶装！", "onScreenText": "温和净澈 · 安心囤货" }
+    ]
+  },
+  {
+    "id": "preset_ugc_unboxing",
+    "title": "UGC 素人开箱 · 闺蜜式安利",
+    "category": "UGC种草",
+    "sceneId": "ugc",
+    "badge": "自然",
+    "duration": 10,
+    "rhythmTags": ["低广告感", "生活随拍", "真实口碑"],
+    "coverGradient": "linear-gradient(135deg, #43E97B 0%, #38F9D7 100%)",
+    "coverEmoji": "🌿",
+    "sampleProduct": "便携无线迷你榨汁杯",
+    "sampleSellingPoints": ["随行轻巧包里就能装", "30秒鲜榨细腻无渣", "无线快充清洗一冲即净"],
+    "sampleAudience": "减脂党 / 办公室白领 / 学生党",
+    "sampleHooks": [
+      "买之前以为是闲置神器，结果每天带去工位都在用！",
+      "外面一杯鲜榨二三十，自己在家30秒搞定只要几块钱！",
+      "被同事要了十几次链接的桌面小可爱，真的太好用了！"
+    ],
+    "shotTemplates": [
+      { "role": "桌面随手拍", "seconds": 3, "visualCn": "阳光窗边木桌，拆开包装露出精致榨汁杯", "voiceover": "本来以为买回来会吃灰，结果天天带到办公室用！", "onScreenText": "真实开箱 · 工位神器" },
+      { "role": "真实使用过程", "seconds": 4, "visualCn": "放水果加牛奶拧紧启动，30秒打成细腻奶昔", "voiceover": "动力很足30秒就打得特别细腻，冲一下水就干净了。", "onScreenText": "30秒鲜榨 · 一冲即净" },
+      { "role": "日常融入收尾", "seconds": 3, "visualCn": "放在手提包边或手拿一杯鲜榨饮品特写", "voiceover": "小巧一个放包里不占地，减脂期和打工人都给我冲！", "onScreenText": "省钱好喝 · 闭眼入" }
+    ]
+  },
+  {
+    "id": "preset_talking_head_trust",
+    "title": "内行口播测评 · 真诚强信任",
+    "category": "产品口播",
+    "sceneId": "talking_head",
+    "badge": "干货",
+    "duration": 10,
+    "rhythmTags": ["黄金3秒提问", "痛点拆解", "强信任"],
+    "coverGradient": "linear-gradient(135deg, #667EEA 0%, #764BA2 100%)",
+    "coverEmoji": "🎙️",
+    "sampleProduct": "护颈记忆棉人体工学枕",
+    "sampleSellingPoints": ["贴合颈椎曲度睡醒不酸", "透气亲肤枕套可拆洗", "软硬适中仰睡侧睡都稳"],
+    "sampleAudience": "久坐低头族 / 睡眠浅人群",
+    "sampleHooks": [
+      "早上醒来总觉得脖子僵硬？先别怪床垫，可能是枕头高度没选对！",
+      "试了七八款枕头，为什么我最后只留了这一个自用？",
+      "低头族选枕头记住这两点，睡个好觉真的不用花大几百！"
+    ],
+    "shotTemplates": [
+      { "role": "镜头直拍提问", "seconds": 3, "visualCn": "博主面对镜头手持枕头，眼神真诚", "voiceover": "每天低头看电脑，睡醒脖子僵硬的，赶紧换掉家里软塌塌的枕头！", "onScreenText": "低头族必看 · 选枕避坑" },
+      { "role": "回弹与分区展示", "seconds": 4, "visualCn": "手按记忆棉展示慢回弹支撑力与贴合弧度", "voiceover": "这种分区支撑能稳稳托住颈部曲度，仰睡侧睡都不易落枕。", "onScreenText": "慢回弹支撑 · 贴合曲度" },
+      { "role": "总结建议促单", "seconds": 3, "visualCn": "枕头放回舒适床品画面，人物点头推荐", "voiceover": "枕套还能拆下来洗，想睡踏实一点的朋友点左下角看看。", "onScreenText": "可拆洗透气 · 安心好睡" }
+    ]
+  },
+  {
+    "id": "preset_store_local",
+    "title": "同城探店快剪 · 美食团购",
+    "category": "探店视频",
+    "sceneId": "store_visit",
+    "badge": "本地生活",
+    "duration": 10,
+    "rhythmTags": ["实拍快剪", "团购引流", "零视频额度"],
+    "coverGradient": "linear-gradient(135deg, #30CFD0 0%, #330867 100%)",
+    "coverEmoji": "🏪",
+    "sampleProduct": "老街现烤炭火烤肉双人餐",
+    "sampleSellingPoints": ["原切鲜肉现点现烤", "特色蘸料配生菜超解腻", "双人团购性价比超高"],
+    "sampleAudience": "周末约饭情侣 / 本地同城吃货",
+    "sampleHooks": [
+      "本地吃货私藏的宝藏烤肉店！这个双人套餐实在太划算了！",
+      "听这个滋滋冒油的声音！周末约饭不知道去哪就来这家！",
+      "人均几十吃到扶墙出？带你们实拍看看分量到底有多硬核！"
+    ],
+    "shotTemplates": [
+      { "role": "门头与炭火开场", "seconds": 3, "visualCn": "门店特色招牌切入烤盘滋滋冒油特写", "voiceover": "周末约饭直接冲这家藏在老街的炭火烤肉，一进门就香迷糊了！", "onScreenText": "宝藏烤肉 · 滋滋冒油" },
+      { "role": "菜品分量实拍", "seconds": 4, "visualCn": "大盘原切肉夹起烤制、生菜卷肉近景特写", "voiceover": "都是实打实的原切鲜肉，配着秘制蘸料包生菜，一口下去超满足。", "onScreenText": "原切鲜肉 · 分量扎心" },
+      { "role": "满桌福利引流", "seconds": 3, "visualCn": "俯拍满满一桌菜品与热闹氛围", "voiceover": "双人套餐价格超实在，定位和团购券我都挂在左下角啦！", "onScreenText": "双人超值餐 · 左下角领券" }
+    ]
+  }
+]

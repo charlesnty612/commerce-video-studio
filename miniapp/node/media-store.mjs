@@ -1,0 +1,171 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { extname, join, resolve } from 'node:path';
+
+const MIME_BY_EXT = {
+  '.aac': 'audio/aac',
+  '.gif': 'image/gif',
+  '.jpeg': 'image/jpeg',
+  '.jpg': 'image/jpeg',
+  '.m4a': 'audio/mp4',
+  '.mov': 'video/quicktime',
+  '.mp3': 'audio/mpeg',
+  '.mp4': 'video/mp4',
+  '.png': 'image/png',
+  '.wav': 'audio/wav',
+  '.webm': 'video/webm',
+  '.webp': 'image/webp',
+};
+
+const EXT_BY_KIND = {
+  image: '.png',
+  video: '.mp4',
+  audio: '.mp3',
+};
+
+export function parseByteRange(header, total) {
+  if (!header || !String(header).startsWith('bytes=')) return null;
+  const spec = String(header).slice(6).split(',')[0].trim();
+  const [rawStart, rawEnd] = spec.split('-');
+  if (rawStart === '' && rawEnd === '') return 'unsatisfiable';
+  let start;
+  let end;
+  if (rawStart === '') {
+    const suffix = Number(rawEnd);
+    if (!Number.isFinite(suffix) || suffix <= 0) return 'unsatisfiable';
+    start = Math.max(0, total - suffix);
+    end = total - 1;
+  } else {
+    start = Number(rawStart);
+    end = rawEnd === '' ? total - 1 : Number(rawEnd);
+  }
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= total) {
+    return 'unsatisfiable';
+  }
+  return { start, end: Math.min(end, total - 1) };
+}
+
+function safeExt(filename, kind) {
+  const ext = extname(String(filename ?? '')).toLowerCase();
+  if (MIME_BY_EXT[ext]) return ext;
+  return EXT_BY_KIND[kind] ?? '.bin';
+}
+
+function mimeFromExt(ext, contentType = '') {
+  if (MIME_BY_EXT[ext]) return MIME_BY_EXT[ext];
+  if (contentType) return contentType.split(';')[0].trim();
+  return 'application/octet-stream';
+}
+
+/**
+ * Isolated local media asset store strictly inside `context.dataDir/media`.
+ */
+export function createMediaStore(dataDir) {
+  const mediaDir = resolve(join(dataDir, 'media'));
+  const indexPath = join(dataDir, 'media-index.json');
+  let indexCache = null;
+
+  async function ensureDir() {
+    await mkdir(mediaDir, { recursive: true });
+  }
+
+  async function loadIndex() {
+    if (indexCache) return indexCache;
+    try {
+      const raw = await readFile(indexPath, 'utf8');
+      indexCache = JSON.parse(raw);
+      if (!indexCache || typeof indexCache !== 'object') indexCache = {};
+    } catch {
+      indexCache = {};
+    }
+    return indexCache;
+  }
+
+  async function saveIndex(idx) {
+    await ensureDir();
+    indexCache = idx;
+    await writeFile(indexPath, JSON.stringify(idx, null, 2), 'utf8');
+  }
+
+  async function saveBuffer(buffer, { filename = '', kind = 'image', projectId = '', mimeType = '' } = {}) {
+    await ensureDir();
+    const ext = safeExt(filename, kind);
+    const id = `m_${Date.now().toString(36)}_${randomUUID().slice(0, 8)}`;
+    const storedName = `${id}${ext}`;
+    const filePath = join(mediaDir, storedName);
+    await writeFile(filePath, buffer);
+    const resolvedMime = mimeType || mimeFromExt(ext);
+    const meta = {
+      id,
+      kind,
+      projectId,
+      filename: filename || storedName,
+      storedName,
+      mimeType: resolvedMime,
+      bytes: buffer.length,
+      url: `/api/media/${id}`,
+      createdAt: new Date().toISOString(),
+    };
+    const idx = await loadIndex();
+    idx[id] = meta;
+    await saveIndex(idx);
+    return { ...meta, filePath };
+  }
+
+  async function saveFromLocalPath(localPath, { filename = '', kind = 'video', projectId = '' } = {}) {
+    const data = await readFile(localPath);
+    return saveBuffer(data, { filename: filename || localPath, kind, projectId });
+  }
+
+  async function saveFromUrl(remoteUrl, { kind = 'video', projectId = '' } = {}) {
+    const res = await fetch(remoteUrl, { signal: AbortSignal.timeout(120_000) });
+    if (!res.ok) {
+      throw new Error(`下载媒体文件失败：HTTP ${res.status}`);
+    }
+    const arrayBuf = await res.arrayBuffer();
+    const contentType = res.headers.get('content-type') || '';
+    const urlPath = new URL(remoteUrl, 'http://localhost').pathname;
+    return saveBuffer(Buffer.from(arrayBuf), {
+      filename: urlPath,
+      kind,
+      projectId,
+      mimeType: contentType ? contentType.split(';')[0].trim() : '',
+    });
+  }
+
+  async function getMeta(id) {
+    if (!/^[A-Za-z0-9_-]+$/.test(String(id ?? ''))) return null;
+    const idx = await loadIndex();
+    const entry = idx[id];
+    if (!entry) return null;
+    const filePath = resolve(join(mediaDir, entry.storedName));
+    if (!filePath.startsWith(mediaDir)) return null;
+    return { ...entry, filePath };
+  }
+
+  async function readAsset(id) {
+    const meta = await getMeta(id);
+    if (!meta) return null;
+    try {
+      const info = await stat(meta.filePath);
+      if (!info.isFile()) return null;
+      const data = await readFile(meta.filePath);
+      return { ...meta, data };
+    } catch {
+      return null;
+    }
+  }
+
+  function mediaDirPath() {
+    return mediaDir;
+  }
+
+  return {
+    mediaDirPath,
+    saveBuffer,
+    saveFromLocalPath,
+    saveFromUrl,
+    getMeta,
+    readAsset,
+  };
+}

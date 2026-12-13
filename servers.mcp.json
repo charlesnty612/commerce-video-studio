@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "mcpServers": {
+    "commerce": {
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:9/mcp/commerce",
+      "headers": {},
+      "description": "带货快拍（commerce-video-studio）托管 MCP：支持读取场景与模板（commerce_list_scenes）、读取项目列表（commerce_list_projects）、读取项目详情（commerce_get_project）、创建带货项目（commerce_create_project）、更新黄金3秒与分镜台词（commerce_update_script）、违禁词合规预检（commerce_check_compliance）以及发起锁品图或成片生成（commerce_start_generation）。注意：commerce_start_generation 会真实调用内置多模态模型并消耗用户的 MiniMax 额度（视频生成可能耗时数分钟，工具会先返回 jobId），请务必在用户明确确认后再调用。",
+      "timeout": 60000
+    }
+  }
+}

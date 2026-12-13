@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "engines": {
+    "mcode": ">=3.1.20"
+  },
+  "artifacts": {
+    "client": [
+      "./miniapp/client"
+    ],
+    "node": [
+      "./miniapp/node",
+      "./miniapp/templates"
+    ]
+  },
+  "runtime": {
+    "kind": "process",
+    "entry": "./miniapp/node/server.mjs",
+    "lifecycle": "on-demand"
+  },
+  "surface": {
+    "path": "/studio",
+    "window": {
+      "width": 1240,
+      "height": 840,
+      "minWidth": 820,
+      "minHeight": 580,
+      "resizable": true,
+      "frame": true
+    }
+  },
+  "mcpEndpoints": [
+    {
+      "server": "commerce",
+      "path": "/mcp/commerce"
+    }
+  ],
+  "permissions": {
+    "agent": [
+      "run"
+    ],
+    "connector": [
+      "matrix"
+    ]
+  },
+  "agentConcurrency": 4
+}

@@ -1,0 +1,338 @@
+[
+  {
+    "id": "drama",
+    "name": "短剧带货",
+    "tagline": "强冲突开头 + 剧情反转种草",
+    "badge": "上新",
+    "icon": "drama",
+    "accent": "#FF5A36",
+    "defaultDuration": 10,
+    "defaultRatio": "9:16",
+    "defaultStyle": "戏剧反转",
+    "defaultTier": "token_plan",
+    "defaultVoiceEmotion": "surprised",
+    "bgmMood": "紧张轻喜剧转明快节奏配乐，鼓点利落有反转感",
+    "hookFormulas": [
+      "冲突开场：\"你敢信？就因为没带这个{{product}}，我差点在全场面前社死！\"",
+      "悬念反转：\"千万别乱买{{product}}，除非你试过{{point1}}这一招……\"",
+      "抓马对话：\"闺蜜问我为什么突然换掉了大牌？因为{{product}}直接把{{point1}}拉满了！\""
+    ],
+    "shotBlueprint": [
+      {
+        "role": "冲突吸睛（黄金3秒）",
+        "seconds": 3,
+        "visualGuide": "人物遇到尴尬/麻烦场景，表情夸张定格，画面节奏紧凑",
+        "voiceGuide": "用反问或反转句瞬间抓住刷视频的人"
+      },
+      {
+        "role": "神品救场（卖点反转）",
+        "seconds": 4,
+        "visualGuide": "拿出{{product}}特写展示，解决刚才的痛点，突出{{point1}}",
+        "voiceGuide": "清晰讲出核心卖点与使用前后反差"
+      },
+      {
+        "role": "强力促单（收尾）",
+        "seconds": 3,
+        "visualGuide": "人物满意微笑展示{{product}}，弹出福利利益点",
+        "voiceGuide": "引导点击左下角小黄车或查看主页同款"
+      }
+    ],
+    "imagePromptGuide": "竖屏9:16真人短剧电影感定妆首帧，主角手持{{product}}，保持{{product}}包装、颜色、外观细节与参考图完全一致，面部表情有戏剧张力，自然肤质，柔和主光，背景生活化室内或古风庭院场景，8K商业摄影质感，画面干净无多余文字水印",
+    "videoPromptGuide": "短剧风格带货视频，前3秒情绪冲突强烈，随后自然过渡到主角展示手中{{product}}并演示{{point1}}，产品外观全程保持稳定不变形，镜头推近特写再切回人物满意表情，自然生活化光影",
+    "complianceProfile": "general"
+  },
+  {
+    "id": "template",
+    "name": "带货模板",
+    "tagline": "爆款结构套用，稳出高转化",
+    "badge": "热门",
+    "icon": "template",
+    "accent": "#FF7A2F",
+    "defaultDuration": 10,
+    "defaultRatio": "9:16",
+    "defaultStyle": "高效转化",
+    "defaultTier": "token_plan",
+    "defaultVoiceEmotion": "happy",
+    "bgmMood": "轻快时尚电商种草背景音乐，节奏明快不抢人声",
+    "hookFormulas": [
+      "痛点直击：\"还在为类似问题发愁？这个{{product}}直接帮你解决！\"",
+      "福利开场：\"今天终于把{{product}}的价格打下来了，{{point1}}真的太香了！\"",
+      "对比种草：\"同样预算，为什么大家都选这款{{product}}？看完这3点就懂！\""
+    ],
+    "shotBlueprint": [
+      {
+        "role": "痛点钩子（前3秒）",
+        "seconds": 3,
+        "visualGuide": "{{product}}高颜值开箱特写，快速拉近吸引目光",
+        "voiceGuide": "抛出人群痛点或高性价比福利"
+      },
+      {
+        "role": "核心卖点演示",
+        "seconds": 4,
+        "visualGuide": "多角度展示{{product}}细节与{{point1}}效果",
+        "voiceGuide": "用大白话讲透1-2个最打动人的卖点"
+      },
+      {
+        "role": "行动召唤",
+        "seconds": 3,
+        "visualGuide": "完整展示商品包装与使用场景",
+        "voiceGuide": "提示趁活动入手，引导下单"
+      }
+    ],
+    "imagePromptGuide": "竖屏9:16电商爆款首帧图，{{product}}居中偏下构图，严格保留参考图中{{product}}的文字、颜色和外形结构，真实自然光影与桌面质感，高点击率封面风格，无乱码文字",
+    "videoPromptGuide": "高转化带货短视频，开场微距推进展示{{product}}质感，中段展示使用效果突出{{point1}}，节奏明快干净，主体商品稳定不变形",
+    "complianceProfile": "general"
+  },
+  {
+    "id": "apparel",
+    "name": "服装展示",
+    "tagline": "先锁版型与面料，模特动态上身",
+    "badge": "",
+    "icon": "apparel",
+    "accent": "#E85D75",
+    "defaultDuration": 6,
+    "defaultRatio": "9:16",
+    "defaultStyle": "高级穿搭",
+    "defaultTier": "token_plan",
+    "defaultVoiceEmotion": "happy",
+    "bgmMood": "都市慵懒高级感穿搭氛围音乐，节拍适合卡点转身",
+    "hookFormulas": [
+      "显瘦痛点：\"梨形身材/微胖姐妹看过来！这件{{product}}一上身直接显瘦一圈！\"",
+      "质感开场：\"别再买洗两次就变形的衣服了，看看这件{{product}}的版型和垂感！\"",
+      "场景穿搭：\"不知道穿什么出门？这一套{{product}}闭眼搭都高级！\""
+    ],
+    "shotBlueprint": [
+      {
+        "role": "上身定妆吸睛",
+        "seconds": 2,
+        "visualGuide": "模特全身对镜/街拍出镜，服装版型利落显比例",
+        "voiceGuide": "直接点出适合的身材/场景与第一眼优势"
+      },
+      {
+        "role": "动态转身/面料细节",
+        "seconds": 2,
+        "visualGuide": "模特轻步转身或抬手展示袖口、领口与面料垂坠感",
+        "voiceGuide": "强调{{point1}}，不透不皱好打理"
+      },
+      {
+        "role": "氛围感定格促单",
+        "seconds": 2,
+        "visualGuide": "自然微笑回头定格，多配色或穿搭完整展示",
+        "voiceGuide": "告知尺码建议与限时福利"
+      }
+    ],
+    "imagePromptGuide": "竖屏9:16真实穿搭街拍首帧，亚洲气质女/男模特身穿参考图中的{{product}}，严格锁定服装的款式、领口、纽扣、印花图案、面料纹理与颜色完全一致，自然光影，干净现代街道或柔和室内镜前场景，胶片质感，真实皮肤纹理",
+    "videoPromptGuide": "服装穿搭展示视频，模特身穿{{product}}站在自然光线下缓缓转身并轻抚衣角展示面料垂坠感，服装版型、颜色与细节全程保持一致不走样，镜头平稳微推",
+    "complianceProfile": "general"
+  },
+  {
+    "id": "store_visit",
+    "name": "探店视频",
+    "tagline": "本地同城打卡 + 实拍快剪配音",
+    "badge": "",
+    "icon": "store",
+    "accent": "#0EA5E9",
+    "defaultDuration": 10,
+    "defaultRatio": "9:16",
+    "defaultStyle": "真实打卡",
+    "defaultTier": "real_cut",
+    "defaultVoiceEmotion": "happy",
+    "bgmMood": "轻松惬意周末逛街探店轻音乐，有烟火气",
+    "hookFormulas": [
+      "本地悬念：\"藏在巷子里的这家{{product}}，本地人排长队也要来打卡！\"",
+      "福利团购：\"人均不到几十就能拿下这份{{product}}，难怪刷爆同城榜！\"",
+      "真实测评：\"带你们实探这家爆火的{{product}}，到底值不值得冲？\""
+    ],
+    "shotBlueprint": [
+      {
+        "role": "门头/招牌吸睛",
+        "seconds": 3,
+        "visualGuide": "第一视角推门进入或门店/产品全景切入",
+        "voiceGuide": "点出位置氛围或超值团购钩子"
+      },
+      {
+        "role": "环境与核心亮点",
+        "seconds": 4,
+        "visualGuide": "近景特写招牌亮点与{{point1}}体验画面",
+        "voiceGuide": "用朋友口吻讲出真实体验与分量质感"
+      },
+      {
+        "role": "打卡收尾指引",
+        "seconds": 3,
+        "visualGuide": "满桌/全景丰盛画面定格，留出团购挂车位置",
+        "voiceGuide": "提醒看左下角定位/团购券"
+      }
+    ],
+    "imagePromptGuide": "竖屏9:16第一视角真实探店打卡画面，突出{{product}}实体细节与热闹有烟火气的环境氛围，暖色调自然光，高食欲/高氛围感商业写实照片",
+    "videoPromptGuide": "第一视角探店手持运镜，从入口环境自然推近到{{product}}核心特写，光线温暖真实，有轻微手持生活感，突出{{point1}}",
+    "complianceProfile": "local_life"
+  },
+  {
+    "id": "talking_head",
+    "name": "产品口播",
+    "tagline": "直给痛点 + 手持实物硬核种草",
+    "badge": "",
+    "icon": "mic",
+    "accent": "#6366F1",
+    "defaultDuration": 10,
+    "defaultRatio": "9:16",
+    "defaultStyle": "专业真诚",
+    "defaultTier": "token_plan",
+    "defaultVoiceEmotion": "neutral",
+    "bgmMood": "干练节奏感轻电子伴奏，音量克制突出人声清晰度",
+    "hookFormulas": [
+      "真心劝退：\"讲句实在话，如果你还没用过{{product}}，真的会多花冤枉钱！\"",
+      "内行揭秘：\"做这行这么久，为什么我只留了这一款{{product}}自用？\"",
+      "直接对比：\"别光听广告吹，{{product}}到底好在哪，30秒给你讲明白！\""
+    ],
+    "shotBlueprint": [
+      {
+        "role": "直视镜头抛金句",
+        "seconds": 3,
+        "visualGuide": "口播达人近景手持{{product}}，眼神坚定有亲和力",
+        "voiceGuide": "前3秒直接说破买家的顾虑"
+      },
+      {
+        "role": "实物对比拆解",
+        "seconds": 4,
+        "visualGuide": "镜头给到手中{{product}}细节特写，展示{{point1}}",
+        "voiceGuide": "条理清晰讲出为什么值得买"
+      },
+      {
+        "role": "信任背书促单",
+        "seconds": 3,
+        "visualGuide": "回到口播人物点头确认，产品稳稳举在画面中",
+        "voiceGuide": "给出适用人群建议并引导下单"
+      }
+    ],
+    "imagePromptGuide": "竖屏9:16真实口播博主室内桌面场景，亲和力十足的年轻达人面对镜头手持{{product}}，{{product}}外观和包装细节与参考图完全一致，室内柔光灯打光，背景整洁虚化，真实手机拍摄质感",
+    "videoPromptGuide": "口播带货画面，画面中的博主面带真诚微笑对着镜头讲话，双手自然托起并轻转手中的{{product}}展示细节，产品形态保持稳定不变形，室内光线自然柔和",
+    "complianceProfile": "general"
+  },
+  {
+    "id": "ugc",
+    "name": "UGC种草",
+    "tagline": "伪装真实买家秀，降低广告戒备",
+    "badge": "",
+    "icon": "leaf",
+    "accent": "#10B981",
+    "defaultDuration": 10,
+    "defaultRatio": "9:16",
+    "defaultStyle": "自然原生",
+    "defaultTier": "token_plan",
+    "defaultVoiceEmotion": "happy",
+    "bgmMood": "温柔松弛感日常 Vlog 原声吉他音乐，像朋友聊天",
+    "hookFormulas": [
+      "开箱惊喜：\"本来只是随便买来试试的{{product}}，结果收到直接真香了！\"",
+      "闺蜜安利：\"被好朋友按头安利的{{product}}，用了几天才明白为什么这么火！\"",
+      "生活随手拍：\"打工人每天下班最期待的，就是用上这个{{product}}的瞬间！\""
+    ],
+    "shotBlueprint": [
+      {
+        "role": "生活化随手拍开场",
+        "seconds": 3,
+        "visualGuide": "居家桌面/阳光窗边，第一视角拿起{{product}}",
+        "voiceGuide": "用真实素人分享语气开场，无推销感"
+      },
+      {
+        "role": "真实使用体验",
+        "seconds": 4,
+        "visualGuide": "近景演示打开、使用{{product}}的过程，展现{{point1}}",
+        "voiceGuide": "描述具体手感/味道/省心细节"
+      },
+      {
+        "role": "真诚回购收尾",
+        "seconds": 3,
+        "visualGuide": "融入日常生活的温馨定格画面",
+        "voiceGuide": "自然一句“闭眼入不踩雷”收尾"
+      }
+    ],
+    "imagePromptGuide": "竖屏9:16生活化UGC随手拍照片，阳光洒在温馨木质桌面或居家角落，自然真实的手部拿起{{product}}，严格保持{{product}}原貌与品牌细节，低饱和清新滤镜，手机直出自然质感",
+    "videoPromptGuide": "真实感UGC开箱种草视频，第一视角双手自然拿起桌上的{{product}}轻转展示，光线柔和明亮有生活气息，画面细腻真实无生硬广告感",
+    "complianceProfile": "general"
+  },
+  {
+    "id": "snacks_daily",
+    "name": "零食百货",
+    "tagline": "视觉暴击 + 酥脆解压音画促单",
+    "badge": "",
+    "icon": "snack",
+    "accent": "#F59E0B",
+    "defaultDuration": 6,
+    "defaultRatio": "9:16",
+    "defaultStyle": "爆款食欲",
+    "defaultTier": "token_plan",
+    "defaultVoiceEmotion": "happy",
+    "bgmMood": "轻快元气元宇宙小调，给开袋酥脆音效留足空间",
+    "hookFormulas": [
+      "解压暴击：\"听听这个声音！一口下去简直香迷糊了，今天{{product}}必须囤！\"",
+      "高性价比：\"办公室追剧根本停不下来！这一大包{{product}}才几杯奶茶钱？\"",
+      "真材实料：\"掰开给你们看看里面有多扎实！怪不得回购率这么高！\""
+    ],
+    "shotBlueprint": [
+      {
+        "role": "开袋/特写暴击",
+        "seconds": 2,
+        "visualGuide": "超近景拆袋或掰开{{product}}，展现诱人纹理或实用瞬间",
+        "voiceGuide": "用感官词或超高性价比瞬间钩住"
+      },
+      {
+        "role": "真材实料细节",
+        "seconds": 2,
+        "visualGuide": "微距慢动作展示配料/做工与{{point1}}",
+        "voiceGuide": "讲清口感或日常好用之处"
+      },
+      {
+        "role": "囤货逼单收尾",
+        "seconds": 2,
+        "visualGuide": "整箱/多袋满屏堆叠，视觉冲击力强",
+        "voiceGuide": "引导趁优惠多囤两份"
+      }
+    ],
+    "imagePromptGuide": "竖屏9:16美食零食/好物百货超高清商业特写首帧，{{product}}包装完整清晰且旁有打开展示的诱人细节，严格锁定参考图{{product}}外观，暖色食欲打光，背景干净温馨",
+    "videoPromptGuide": "高食欲/强质感特写短视频，镜头缓缓推近{{product}}，呈现拆开或微距质感动态，光线明亮诱人，商品包装与实物结构全程稳定不变形",
+    "complianceProfile": "food"
+  },
+  {
+    "id": "beauty",
+    "name": "美妆个护",
+    "tagline": "质地微距 + 透亮质感 + 严格避违禁词",
+    "badge": "",
+    "icon": "beauty",
+    "accent": "#EC4899",
+    "defaultDuration": 6,
+    "defaultRatio": "9:16",
+    "defaultStyle": "高级透亮",
+    "defaultTier": "token_plan",
+    "defaultVoiceEmotion": "happy",
+    "bgmMood": "清透高级护肤SPA氛围电子乐，精致温柔",
+    "hookFormulas": [
+      "肤质痛点：\"换季干敏/暗沉姐妹看过来！这瓶{{product}}用完脸蛋都在发光！\"",
+      "质地测评：\"一抹化水不黏腻！这就是我空瓶好几次的{{product}}！\"",
+      "成分安心：\"熬夜党本命{{product}}，上脸温和舒服到想囤货！\""
+    ],
+    "shotBlueprint": [
+      {
+        "role": "高颜值瓶身定妆",
+        "seconds": 2,
+        "visualGuide": "透亮光影下的{{product}}瓶身微距，水珠或柔光点缀",
+        "voiceGuide": "点出适合肤质与第一眼高级感"
+      },
+      {
+        "role": "质地延展特写",
+        "seconds": 2,
+        "visualGuide": "手背轻推精华/膏体展现水润丝滑质地",
+        "voiceGuide": "强调{{point1}}，温和肤感（避开医疗词汇）"
+      },
+      {
+        "role": "氛围感透亮收尾",
+        "seconds": 2,
+        "visualGuide": "精致光影定格{{product}}主图视角",
+        "voiceGuide": "温和种草引导点击同款"
+      }
+    ],
+    "imagePromptGuide": "竖屏9:16高端美妆护肤广告首帧，{{product}}置于通透水波纹或高级大理石台面，严格保留瓶身Logo文字、配色和材质质感，柔和通透阳光折射光影，纯净质感大片",
+    "videoPromptGuide": "高级美妆护肤微距短视频，柔和光影扫过{{product}}瓶身，旁边点缀晶莹水润质感微动，镜头缓慢推近凸显高级质感，瓶身文字与造型保持清晰不变形",
+    "complianceProfile": "beauty"
+  }
+]

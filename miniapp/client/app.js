@@ -1,0 +1,1123 @@
+const hostApi = window.miniapp ?? window.mcode?.miniapp ?? null;
+
+const state = {
+  tab: 'home', // 'home' | 'templates' | 'works' | 'workspace'
+  step: 1, // 1 | 2 | 3
+  templateFilter: '全部',
+  scenes: [],
+  presets: [],
+  customTemplates: [],
+  projects: [],
+  jobs: [],
+  tiers: [],
+  capabilities: null,
+  currentProject: null,
+  showSafeZone: true,
+  busyAction: '',
+};
+
+const SCENE_SVGS = {
+  drama: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10 9.5l5 2.5-5 2.5v-5z" fill="currentColor"/></svg>',
+  template: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 8h12l-1 12H7L6 8z"/><path d="M9 8V6a3 3 0 0 1 6 0v2"/></svg>',
+  apparel: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 4l3 2 3-2 4 3-2 4-2-1v10H9V10l-2 1-2-4 4-3z"/></svg>',
+  store: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 9l2-4h12l2 4v2a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V9z"/><path d="M6 13v7h12v-7"/></svg>',
+  mic: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>',
+  leaf: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 5c-7 0-12 4-12 11 4 0 10-2 12-11z"/><path d="M7 16c-1 2-2 3-3 4"/></svg>',
+  snack: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="4" width="12" height="16" rx="2"/><path d="M9 9h6M9 13h6"/></svg>',
+  beauty: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="8" y="8" width="8" height="12" rx="2"/><path d="M10 4h4v4h-4z"/></svg>',
+};
+
+function esc(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function toast(msg, type = 'info') {
+  const stack = document.getElementById('toastStack');
+  if (!stack) return;
+  const el = document.createElement('div');
+  el.className = `toast ${type === 'error' ? 'error' : ''}`;
+  el.textContent = msg;
+  stack.appendChild(el);
+  setTimeout(() => el.remove(), 3500);
+}
+
+async function apiFetch(url, options = {}) {
+  const res = await fetch(url, options);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `请求失败 (${res.status})`);
+  }
+  return data;
+}
+
+async function uploadFile(file, kind, projectId = '') {
+  const params = new URLSearchParams({
+    filename: file.name || 'file.bin',
+    kind,
+    projectId,
+  });
+  const res = await fetch(`/api/media/upload?${params.toString()}`, {
+    method: 'POST',
+    body: file,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || '上传失败');
+  return data.media;
+}
+
+function sceneOf(sceneId) {
+  return state.scenes.find((s) => s.id === sceneId) ?? state.scenes[0] ?? { id: 'template', name: '带货模板', accent: '#ff5a36' };
+}
+
+function jobOf(project) {
+  if (!project?.latestJobId) return null;
+  return state.jobs.find((j) => j.id === project.latestJobId) ?? null;
+}
+
+function upsertProject(proj) {
+  if (!proj) return;
+  const idx = state.projects.findIndex((p) => p.id === proj.id);
+  if (idx >= 0) state.projects[idx] = proj;
+  else state.projects.unshift(proj);
+  if (state.currentProject?.id === proj.id) {
+    state.currentProject = proj;
+  }
+  updateWorksBadge();
+}
+
+function upsertJob(job) {
+  if (!job) return;
+  const idx = state.jobs.findIndex((j) => j.id === job.id);
+  if (idx >= 0) state.jobs[idx] = job;
+  else state.jobs.unshift(job);
+}
+
+function updateWorksBadge() {
+  const badge = document.getElementById('worksCountBadge');
+  if (!badge) return;
+  if (state.projects.length > 0) {
+    badge.textContent = String(state.projects.length);
+    badge.classList.remove('hidden');
+  } else {
+    badge.classList.add('hidden');
+  }
+}
+
+function renderEnvStatus() {
+  const pill = document.getElementById('envStatusPill');
+  if (!pill) return;
+  const caps = state.capabilities;
+  if (!caps) return;
+  if (caps.connectorAvailable && caps.ffmpegAvailable) {
+    pill.textContent = '内置生视频 + FFmpeg 已就绪';
+    pill.classList.add('ready');
+  } else if (caps.connectorAvailable) {
+    pill.textContent = '内置视频已就绪（未检出 FFmpeg）';
+    pill.classList.remove('ready');
+  } else {
+    pill.textContent = '本地预览模式（请在 M Code 中使用模型）';
+    pill.classList.remove('ready');
+  }
+}
+
+function setActiveTab(tab) {
+  state.tab = tab;
+  document.querySelectorAll('.nav-tab').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.tab === tab);
+  });
+  render();
+}
+
+async function startNewProject(payload) {
+  try {
+    const data = await apiFetch('/api/projects', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    upsertProject(data.project);
+    state.currentProject = data.project;
+    state.tab = 'workspace';
+    state.step = payload.presetId ? 2 : 1;
+    render();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function openProject(projectId) {
+  try {
+    const data = await apiFetch(`/api/projects/${projectId}`);
+    upsertProject(data.project);
+    if (data.job) upsertJob(data.job);
+    state.currentProject = data.project;
+    state.tab = 'workspace';
+    const job = data.job;
+    if (data.project.outputVideo || job?.status === 'running' || job?.status === 'polling') {
+      state.step = 3;
+    } else if (data.project.productName && data.project.shots?.length) {
+      state.step = 2;
+    } else {
+      state.step = 1;
+    }
+    render();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function persistCurrentProject(patch) {
+  const proj = state.currentProject;
+  if (!proj) return;
+  const data = await apiFetch(`/api/projects/${proj.id}`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  upsertProject(data.project);
+  return data.project;
+}
+
+function renderHome(root) {
+  const sceneCards = state.scenes.map((s) => `
+    <div class="scene-card" data-scene="${esc(s.id)}">
+      ${s.badge ? `<span class="scene-badge">${esc(s.badge)}</span>` : ''}
+      <div class="scene-icon-box" style="background:${esc(s.accent || '#ff5a36')}">
+        ${SCENE_SVGS[s.icon] || SCENE_SVGS.template}
+      </div>
+      <div class="scene-name">${esc(s.name)}</div>
+      <p class="scene-tagline">${esc(s.tagline)}</p>
+    </div>
+  `).join('');
+
+  const presetCards = state.presets.slice(0, 8).map((p) => `
+    <div class="preset-card">
+      <div class="preset-cover" style="background:${esc(p.coverGradient)}">
+        <div class="preset-cover-top">
+          <span class="preset-tag">${esc(p.badge || p.category)}</span>
+          <span class="preset-tag">${esc(p.duration)}s</span>
+        </div>
+        <div class="preset-emoji">${esc(p.coverEmoji || '🎬')}</div>
+      </div>
+      <div class="preset-body">
+        <h4 class="preset-title">${esc(p.title)}</h4>
+        <div class="preset-tags">
+          ${(p.rhythmTags || []).map((t) => `<span class="mini-chip">${esc(t)}</span>`).join('')}
+        </div>
+        <div class="preset-actions">
+          <button class="btn btn-soft btn-sm btn-full" data-preset="${esc(p.id)}">✨ 做同款</button>
+        </div>
+      </div>
+    </div>
+  `).join('');
+
+  root.innerHTML = `
+    <div class="page-wrap">
+      <section class="hero-banner">
+        <div>
+          <div class="hero-badge">🔥 2026 短剧带货 &amp; 爆款复刻工作台</div>
+          <h1 class="hero-title">不用懂提示词，选好场景 3 步出带货视频</h1>
+          <p class="hero-desc">直接复用 MiniMax Code 内置图像、H3 有声视频与语音合成能力，先锁住商品外观不变形，再批量测试黄金 3 秒开头。</p>
+        </div>
+        <button class="hero-cta" id="heroTryBtn">试试短剧带货 &gt;</button>
+      </section>
+
+      <section class="entry-grid">
+        <div class="entry-card mint" id="entryProduct">
+          <div class="entry-left">
+            <div class="entry-icon">🛍️</div>
+            <div>
+              <h2 class="entry-title">带货视频</h2>
+              <p class="entry-sub">上传 1-3 张商品图，AI 写卖点、锁品直出</p>
+            </div>
+          </div>
+          <div class="entry-arrow">→</div>
+        </div>
+        <div class="entry-card warm" id="entryRemix">
+          <div class="entry-left">
+            <div class="entry-icon">🎬</div>
+            <div>
+              <h2 class="entry-title">爆款复刻</h2>
+              <p class="entry-sub">丢入同行爆款视频，自动拆解节奏换品复刻</p>
+            </div>
+          </div>
+          <div class="entry-arrow">→</div>
+        </div>
+      </section>
+
+      <div class="section-head">
+        <h3 class="section-title">按带货场景快速开始</h3>
+        <span class="section-sub">每个场景内置专属脚本结构与防违禁词模板</span>
+      </div>
+      <section class="scene-grid">${sceneCards}</section>
+
+      <div class="section-head">
+        <h3 class="section-title">🔥 爆款参考模板</h3>
+        <button class="btn btn-sm" id="seeAllTemplatesBtn">查看全部 &gt;</button>
+      </div>
+      <section class="preset-grid">${presetCards}</section>
+    </div>
+  `;
+
+  document.getElementById('heroTryBtn')?.addEventListener('click', () => startNewProject({ sceneId: 'drama', mode: 'product' }));
+  document.getElementById('entryProduct')?.addEventListener('click', () => startNewProject({ sceneId: 'template', mode: 'product' }));
+  document.getElementById('entryRemix')?.addEventListener('click', () => startNewProject({ sceneId: 'template', mode: 'remix' }));
+  document.getElementById('seeAllTemplatesBtn')?.addEventListener('click', () => setActiveTab('templates'));
+
+  root.querySelectorAll('[data-scene]').forEach((el) => {
+    el.addEventListener('click', () => startNewProject({ sceneId: el.dataset.scene, mode: 'product' }));
+  });
+  root.querySelectorAll('[data-preset]').forEach((el) => {
+    el.addEventListener('click', () => startNewProject({ presetId: el.dataset.preset, mode: 'product' }));
+  });
+}
+
+function renderTemplates(root) {
+  const categories = ['全部', ...state.scenes.map((s) => s.name), '我的模板'];
+  const all = [...state.customTemplates, ...state.presets];
+  const filtered = all.filter((item) => {
+    if (state.templateFilter === '全部') return true;
+    if (state.templateFilter === '我的模板') return Boolean(item.own);
+    return item.category === state.templateFilter || sceneOf(item.sceneId)?.name === state.templateFilter;
+  });
+
+  root.innerHTML = `
+    <div class="page-wrap">
+      <div class="section-head" style="margin-top:0">
+        <h2 class="section-title">✨ 灵感与复刻模板库</h2>
+        <span class="section-sub">共 ${all.length} 套模板（支持把你的成片存为私藏模板）</span>
+      </div>
+
+      <div class="filter-bar">
+        ${categories.map((c) => `
+          <button class="filter-chip ${state.templateFilter === c ? 'active' : ''}" data-cat="${esc(c)}">${esc(c)}</button>
+        `).join('')}
+      </div>
+
+      ${filtered.length ? `
+        <div class="preset-grid">
+          ${filtered.map((p) => `
+            <div class="preset-card">
+              <div class="preset-cover" style="background:${esc(p.coverGradient || 'linear-gradient(135deg,#ff7a2f,#ffb067)')}">
+                <div class="preset-cover-top">
+                  <span class="preset-tag">${esc(p.badge || p.category)}</span>
+                  <span class="preset-tag">${esc(p.duration || 6)}s</span>
+                </div>
+                <div class="preset-emoji">${esc(p.coverEmoji || '🎬')}</div>
+              </div>
+              <div class="preset-body">
+                <h4 class="preset-title">${esc(p.title)}</h4>
+                <div class="preset-tags">
+                  ${(p.rhythmTags || []).map((t) => `<span class="mini-chip">${esc(t)}</span>`).join('')}
+                </div>
+                <div class="preset-actions">
+                  <button class="btn btn-primary btn-sm btn-full" data-preset="${esc(p.id)}">做同款</button>
+                  ${p.own ? `<button class="btn btn-sm" data-del-tpl="${esc(p.id)}">删</button>` : ''}
+                </div>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      ` : '<div class="card">当前分类下还没有模板，在成片页点击「存为我的复刻模板」即可沉淀在这里。</div>'}
+    </div>
+  `;
+
+  root.querySelectorAll('[data-cat]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.templateFilter = btn.dataset.cat;
+      render();
+    });
+  });
+  root.querySelectorAll('[data-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => startNewProject({ presetId: btn.dataset.preset, mode: 'product' }));
+  });
+  root.querySelectorAll('[data-del-tpl]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await apiFetch(`/api/templates/${btn.dataset.delTpl}`, { method: 'DELETE' });
+      state.customTemplates = state.customTemplates.filter((t) => t.id !== btn.dataset.delTpl);
+      toast('已删除自定义模板');
+      render();
+    });
+  });
+}
+
+function renderWorks(root) {
+  root.innerHTML = `
+    <div class="page-wrap">
+      <div class="section-head" style="margin-top:0">
+        <h2 class="section-title">📁 我的带货作品</h2>
+        <button class="btn btn-primary btn-sm" id="newWorkBtn">+ 新建带货视频</button>
+      </div>
+
+      ${state.projects.length ? `
+        <div class="preset-grid">
+          ${state.projects.map((p) => {
+            const scene = sceneOf(p.sceneId);
+            const job = jobOf(p);
+            const statusText = p.outputVideo
+              ? '已完成'
+              : job?.status === 'running' || job?.status === 'polling'
+                ? `生成中 ${job.progress || 0}%`
+                : job?.status === 'failed'
+                  ? '需处理'
+                  : '草稿';
+            const thumb = p.outputThumbnail?.url || p.lockFrame?.url || p.productMedia?.[0]?.url || '';
+            return `
+              <div class="preset-card">
+                <div class="preset-cover" style="background:${thumb ? '#111' : `linear-gradient(135deg, ${scene.accent || '#ff5a36'}, #ffb067)`};padding:0;">
+                  ${thumb ? `<img src="${esc(thumb)}" alt="" style="width:100%;height:100%;object-fit:cover;">` : `<div style="padding:14px;color:#fff;font-weight:700">${esc(scene.name)}</div>`}
+                  <span class="preset-tag" style="position:absolute;top:10px;left:10px;">${esc(scene.name)}</span>
+                  <span class="preset-tag" style="position:absolute;top:10px;right:10px;">${esc(statusText)}</span>
+                </div>
+                <div class="preset-body">
+                  <h4 class="preset-title">${esc(p.title || p.productName || '未命名带货项目')}</h4>
+                  <div class="section-sub">${esc(p.productName || '尚未填写商品')} · ${esc(p.duration || 6)}s</div>
+                  <div class="preset-actions">
+                    <button class="btn btn-primary btn-sm btn-full" data-open-proj="${esc(p.id)}">${p.outputVideo ? '查看成片' : '继续制作'}</button>
+                    <button class="btn btn-sm" data-del-proj="${esc(p.id)}">删</button>
+                  </div>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      ` : `
+        <div class="card" style="text-align:center;padding:48px 20px;">
+          <div style="font-size:36px;margin-bottom:10px;">🛍️</div>
+          <h3 style="margin:0 0 8px;">还没有带货作品</h3>
+          <p class="section-sub" style="margin-bottom:16px;">回到首页选一个带货场景，3 步就能做出第一条带货短视频</p>
+          <button class="btn btn-primary" id="emptyGoHomeBtn">去挑个场景</button>
+        </div>
+      `}
+    </div>
+  `;
+
+  document.getElementById('newWorkBtn')?.addEventListener('click', () => setActiveTab('home'));
+  document.getElementById('emptyGoHomeBtn')?.addEventListener('click', () => setActiveTab('home'));
+  root.querySelectorAll('[data-open-proj]').forEach((btn) => {
+    btn.addEventListener('click', () => openProject(btn.dataset.openProj));
+  });
+  root.querySelectorAll('[data-del-proj]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await apiFetch(`/api/projects/${btn.dataset.delProj}`, { method: 'DELETE' });
+      state.projects = state.projects.filter((p) => p.id !== btn.dataset.delProj);
+      updateWorksBadge();
+      toast('已删除作品');
+      render();
+    });
+  });
+}
+
+function renderWorkspace(root) {
+  const proj = state.currentProject;
+  if (!proj) return setActiveTab('home');
+  const scene = sceneOf(proj.sceneId);
+
+  root.innerHTML = `
+    <div class="page-wrap">
+      <div class="workspace-header">
+        <div style="display:flex;align-items:center;gap:12px;">
+          <button class="btn btn-sm" id="backHomeBtn">← 返回首页</button>
+          <div>
+            <div style="font-weight:800;font-size:15px;">${esc(scene.name)} · ${esc(proj.mode === 'remix' ? '爆款复刻' : '带货视频')}</div>
+            <div class="section-sub">${esc(proj.productName || '第一步：放商品图与卖点')}</div>
+          </div>
+        </div>
+        <div class="stepper">
+          <div class="step-item ${state.step === 1 ? 'active' : state.step > 1 ? 'done' : ''}" data-step="1">
+            <span class="step-num">1</span> 放商品
+          </div>
+          <span class="step-sep">›</span>
+          <div class="step-item ${state.step === 2 ? 'active' : state.step > 2 ? 'done' : ''}" data-step="2">
+            <span class="step-num">2</span> 确认方案
+          </div>
+          <span class="step-sep">›</span>
+          <div class="step-item ${state.step === 3 ? 'active' : ''}" data-step="3">
+            <span class="step-num">3</span> 生成成片
+          </div>
+        </div>
+      </div>
+      <div id="stepBody"></div>
+    </div>
+  `;
+
+  document.getElementById('backHomeBtn')?.addEventListener('click', () => setActiveTab('home'));
+  root.querySelectorAll('[data-step]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.step = Number(el.dataset.step);
+      render();
+    });
+  });
+
+  const stepBody = document.getElementById('stepBody');
+  if (state.step === 1) renderStep1(stepBody, proj);
+  else if (state.step === 2) renderStep2(stepBody, proj);
+  else renderStep3(stepBody, proj);
+}
+
+function renderStep1(container, proj) {
+  const isRealCut = proj.tier === 'real_cut';
+  const showRefBox = proj.mode === 'remix' || Boolean(proj.referenceVideo);
+
+  container.innerHTML = `
+    <div class="two-col">
+      <div>
+        <div class="card">
+          <div class="card-title">
+            <span>① 上传商品图片（1–4 张）</span>
+            <button class="btn btn-soft btn-sm" id="aiExtractBtn" ${state.busyAction === 'analyze' ? 'disabled' : ''}>
+              ${state.busyAction === 'analyze' ? '识别中...' : '✨ AI 帮我写卖点'}
+            </button>
+          </div>
+          <div class="dropzone" id="productDrop">
+            <input type="file" id="productFileInput" accept="image/*" multiple class="hidden" />
+            <div>📷 点击上传商品白底图、实物图或细节图</div>
+            <div class="section-sub">图越多越不容易变形，支持 PNG / JPG / WebP</div>
+          </div>
+          ${proj.productMedia?.length ? `
+            <div class="thumb-row">
+              ${proj.productMedia.map((m, idx) => `
+                <div class="thumb-item">
+                  <img src="${esc(m.url)}" alt="" />
+                  <button class="thumb-del" data-del-img="${idx}">×</button>
+                </div>
+              `).join('')}
+            </div>
+          ` : ''}
+        </div>
+
+        ${showRefBox ? `
+          <div class="card">
+            <div class="card-title">
+              <span>🎬 爆款参考视频（同行怎么拍，我们就怎么复刻）</span>
+              ${proj.referenceVideo ? `
+                <button class="btn btn-soft btn-sm" id="analyzeRefBtn" ${state.busyAction === 'remix' ? 'disabled' : ''}>
+                  ${state.busyAction === 'remix' ? '拆解中...' : '⚡ 自动拆解并换品复刻'}
+                </button>
+              ` : ''}
+            </div>
+            <div class="dropzone" id="refDrop">
+              <input type="file" id="refFileInput" accept="video/*" class="hidden" />
+              <div>${proj.referenceVideo ? `已上传：${esc(proj.referenceVideo.filename)}（点击可替换）` : '📥 拖入或选择 1 条爆款参考短视频（MP4 / MOV）'}</div>
+              <div class="section-sub">会自动压缩成轻量副本送模型拉片，不卡顿不超时</div>
+            </div>
+            ${proj.referenceBreakdown?.summary ? `
+              <div class="compliance-box ok" style="margin-top:12px;margin-bottom:0;">
+                <div><strong>已拆解爆款节奏：</strong>${esc(proj.referenceBreakdown.summary)}</div>
+              </div>
+            ` : ''}
+          </div>
+        ` : ''}
+
+        ${isRealCut || proj.sceneId === 'store_visit' ? `
+          <div class="card">
+            <div class="card-title"><span>📱 手机实拍视频片段（探店 / 实拍快剪专用）</span></div>
+            <div class="dropzone" id="realClipDrop">
+              <input type="file" id="realClipInput" accept="video/*" multiple class="hidden" />
+              <div>🎥 选择 1–5 段门店、开箱或实拍小视频</div>
+              <div class="section-sub">选「实拍快剪版」时零视频额度消耗，自动拼接配音</div>
+            </div>
+            ${proj.realClips?.length ? `
+              <div class="thumb-row">
+                ${proj.realClips.map((c, idx) => `
+                  <div class="thumb-item">
+                    <video src="${esc(c.url)}" muted></video>
+                    <button class="thumb-del" data-del-clip="${idx}">×</button>
+                  </div>
+                `).join('')}
+              </div>
+            ` : ''}
+          </div>
+        ` : ''}
+      </div>
+
+      <div>
+        <div class="card">
+          <div class="card-title"><span>② 写几句大白话商品信息</span></div>
+          <div class="field">
+            <label>商品名称</label>
+            <input id="inpProductName" class="input" placeholder="例如：烟台红富士脆甜苹果 / 氨基酸洁面慕斯" value="${esc(proj.productName)}" />
+          </div>
+          <div class="field">
+            <label>核心卖点（用逗号或换行隔开，最多 3-4 条）</label>
+            <textarea id="inpSellingPoints" class="textarea" placeholder="例如：果园现摘不打蜡，皮薄肉脆汁水足">${esc((proj.sellingPoints || []).join('，'))}</textarea>
+          </div>
+          <div class="field">
+            <label>主要卖给谁（目标人群）</label>
+            <input id="inpAudience" class="input" placeholder="例如：宝妈 / 租房党 / 熬夜上班族" value="${esc(proj.targetAudience)}" />
+          </div>
+
+          <div class="field">
+            <label>视频时长与画幅</label>
+            <div class="pill-group" style="margin-bottom:8px;">
+              ${[6, 10, 15].map((d) => `<button class="pill-btn ${Number(proj.duration) === d ? 'active' : ''}" data-dur="${d}">${d} 秒</button>`).join('')}
+            </div>
+            <div class="pill-group">
+              ${['9:16', '3:4', '16:9'].map((r) => `<button class="pill-btn ${proj.ratio === r ? 'active' : ''}" data-ratio="${r}">${r === '9:16' ? '9:16 抖音/视频号' : r === '3:4' ? '3:4 小红书' : '16:9 横屏'}</button>`).join('')}
+            </div>
+          </div>
+
+          <div class="field">
+            <label>选择出片方式</label>
+            <div class="tier-grid">
+              ${state.tiers.map((t) => `
+                <div class="tier-card ${proj.tier === t.id ? 'active' : ''}" data-tier="${esc(t.id)}">
+                  <div class="tier-top">
+                    <span>${esc(t.label)}</span>
+                    <span class="tier-badge">${esc(t.badge)}</span>
+                  </div>
+                  <div class="tier-desc">${esc(t.description)}</div>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+
+          <button class="btn btn-primary btn-full" id="toStep2Btn" ${state.busyAction === 'script' ? 'disabled' : ''}>
+            ${state.busyAction === 'script' ? '正在生成大白话方案...' : '下一步：生成黄金3秒方案 →'}
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const bindDrop = (zoneId, inputId, handler) => {
+    const zone = document.getElementById(zoneId);
+    const input = document.getElementById(inputId);
+    zone?.addEventListener('click', () => input?.click());
+    input?.addEventListener('change', async (e) => {
+      const files = [...(e.target.files || [])];
+      if (files.length) await handler(files);
+    });
+  };
+
+  bindDrop('productDrop', 'productFileInput', async (files) => {
+    try {
+      const uploaded = [];
+      for (const f of files.slice(0, 4)) uploaded.push(await uploadFile(f, 'image', proj.id));
+      await persistCurrentProject({ productMedia: [...(proj.productMedia || []), ...uploaded].slice(0, 4) });
+      toast(`已上传 ${uploaded.length} 张商品图`);
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  bindDrop('refDrop', 'refFileInput', async (files) => {
+    try {
+      const media = await uploadFile(files[0], 'video', proj.id);
+      await persistCurrentProject({ referenceVideo: media, mode: 'remix' });
+      toast('参考视频已上传，可点击「自动拆解并换品复刻」');
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  bindDrop('realClipDrop', 'realClipInput', async (files) => {
+    try {
+      const uploaded = [];
+      for (const f of files.slice(0, 5)) uploaded.push(await uploadFile(f, 'video', proj.id));
+      await persistCurrentProject({ realClips: [...(proj.realClips || []), ...uploaded].slice(0, 5) });
+      toast(`已添加 ${uploaded.length} 段实拍视频`);
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  container.querySelectorAll('[data-del-img]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const next = (proj.productMedia || []).filter((_, i) => i !== Number(btn.dataset.delImg));
+      await persistCurrentProject({ productMedia: next });
+      render();
+    });
+  });
+
+  container.querySelectorAll('[data-del-clip]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const next = (proj.realClips || []).filter((_, i) => i !== Number(btn.dataset.delClip));
+      await persistCurrentProject({ realClips: next });
+      render();
+    });
+  });
+
+  const collectInputs = () => ({
+    productName: document.getElementById('inpProductName')?.value.trim() || '',
+    sellingPoints: (document.getElementById('inpSellingPoints')?.value || '').split(/[，,\n]/).map((s) => s.trim()).filter(Boolean),
+    targetAudience: document.getElementById('inpAudience')?.value.trim() || '',
+  });
+
+  container.querySelectorAll('[data-dur]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await persistCurrentProject({ ...collectInputs(), duration: Number(btn.dataset.dur) });
+      render();
+    });
+  });
+  container.querySelectorAll('[data-ratio]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      await persistCurrentProject({ ...collectInputs(), ratio: btn.dataset.ratio });
+      render();
+    });
+  });
+  container.querySelectorAll('[data-tier]').forEach((card) => {
+    card.addEventListener('click', async () => {
+      await persistCurrentProject({ ...collectInputs(), tier: card.dataset.tier });
+      render();
+    });
+  });
+
+  document.getElementById('aiExtractBtn')?.addEventListener('click', async () => {
+    try {
+      await persistCurrentProject(collectInputs());
+      state.busyAction = 'analyze';
+      render();
+      const data = await apiFetch(`/api/projects/${proj.id}/analyze-product`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+      upsertProject(data.project);
+      toast(data.project.aiAnalysisNote || '卖点提炼完成');
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      state.busyAction = '';
+      render();
+    }
+  });
+
+  document.getElementById('analyzeRefBtn')?.addEventListener('click', async () => {
+    try {
+      await persistCurrentProject(collectInputs());
+      state.busyAction = 'remix';
+      render();
+      const data = await apiFetch(`/api/projects/${proj.id}/analyze-reference`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ mediaId: proj.referenceVideo?.id }),
+      });
+      upsertProject(data.project);
+      state.step = 2;
+      toast('已完成爆款拆解并换品复刻！');
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      state.busyAction = '';
+      render();
+    }
+  });
+
+  document.getElementById('toStep2Btn')?.addEventListener('click', async () => {
+    try {
+      const form = collectInputs();
+      state.busyAction = 'script';
+      render();
+      const data = await apiFetch(`/api/projects/${proj.id}/generate-script`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(form),
+      });
+      upsertProject(data.project);
+      state.step = 2;
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      state.busyAction = '';
+      render();
+    }
+  });
+}
+
+function renderStep2(container, proj) {
+  const comp = proj.compliance ?? { passed: true, score: 100, hits: [] };
+  const lockImg = proj.lockFrame?.url || proj.productMedia?.[0]?.url || '';
+
+  container.innerHTML = `
+    <div class="two-col">
+      <div>
+        <div class="compliance-box ${comp.passed ? 'ok' : 'warn'}">
+          <div>
+            <strong>${comp.passed ? '✅ 违禁词预检通过（100 分安全）' : `⚠️ 发现 ${comp.hits.length} 处限流/违规风险词`}</strong>
+            <div class="section-sub">
+              ${comp.passed ? '未检测到广告法极限词、医疗功效红线或站外导流词' : comp.hits.map((h) => `「${esc(h.word)}」(${esc(h.category)}) → 建议改：${esc(h.suggestion)}`).join('；')}
+            </div>
+          </div>
+          ${!comp.passed ? `<button class="btn btn-primary btn-sm" id="fixComplianceBtn">一键改安全</button>` : ''}
+        </div>
+
+        <div class="card">
+          <div class="card-title">
+            <span>🎲 选一个最抓人的「黄金 3 秒」开头</span>
+            <button class="btn btn-sm" id="regenScriptBtn" ${state.busyAction === 'script' ? 'disabled' : ''}>
+              ${state.busyAction === 'script' ? '重写中...' : '换一批灵感'}
+            </button>
+          </div>
+          ${(proj.hooks || []).map((h, i) => `
+            <div class="hook-card ${Number(proj.selectedHookIndex) === i ? 'active' : ''}" data-hook="${i}">
+              <input type="radio" name="hookPick" ${Number(proj.selectedHookIndex) === i ? 'checked' : ''} />
+              <span>${esc(h)}</span>
+            </div>
+          `).join('')}
+        </div>
+
+        <div class="card">
+          <div class="card-title"><span>📝 分镜与口播台词（大白话可直接改）</span></div>
+          ${(proj.shots || []).map((s, idx) => `
+            <div class="shot-card" data-shot-idx="${idx}">
+              <div class="shot-head">
+                <span>第 ${idx + 1} 镜 · ${esc(s.role)}</span>
+                <span class="mini-chip">${esc(s.seconds)} 秒</span>
+              </div>
+              <div class="field">
+                <label>画面拍什么</label>
+                <input class="input shot-visual" value="${esc(s.visualCn)}" />
+              </div>
+              <div class="field">
+                <label>口播说什么</label>
+                <textarea class="textarea shot-voice">${esc(s.voiceover)}</textarea>
+              </div>
+              <div class="field" style="margin-bottom:0;">
+                <label>屏幕花字</label>
+                <input class="input shot-text" value="${esc(s.onScreenText)}" />
+              </div>
+            </div>
+          `).join('')}
+          <button class="btn btn-sm" id="saveShotsBtn">保存当前文字修改</button>
+        </div>
+      </div>
+
+      <div>
+        <div class="card">
+          <div class="card-title">
+            <span>🎯 商品锁品定妆首帧（防变形）</span>
+            <button class="btn btn-soft btn-sm" id="genLockBtn" ${state.busyAction === 'lock' ? 'disabled' : ''}>
+              ${state.busyAction === 'lock' ? '出图中...' : '✨ 生成锁品首帧'}
+            </button>
+          </div>
+          <div class="phone-frame" style="width:220px;">
+            ${lockImg
+              ? `<img src="${esc(lockImg)}" alt="锁品首帧" />`
+              : '<div style="color:#9ca3af;font-size:12px;padding:16px;text-align:center;">点击上方「生成锁品首帧」，先用 4K 生图确认商品外观不走样再出视频</div>'}
+          </div>
+          <p class="section-sub" style="text-align:center;margin-top:10px;">
+            ${proj.lockFrame ? '✅ 已锁定首帧画面，出视频时商品将沿用此造型' : '未生成锁品图时，将直接使用你上传的商品原图作参考'}
+          </p>
+        </div>
+
+        <div class="card">
+          <div class="card-title"><span>💬 让右侧 AI 助手帮你精修</span></div>
+          <p class="section-sub" style="margin-top:0;">不满意台词口吻？一键把当前方案发给右侧 MiniMax Code 助手，直接改写同步回工作台。</p>
+          <button class="btn btn-full" id="askAgentBtn" style="margin-bottom:10px;">发给右侧 AI 帮我润色台词</button>
+          <button class="btn btn-primary btn-full" id="startVideoBtn">🚀 确认方案，立即生成成片 →</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const collectShots = () => {
+    const cards = [...container.querySelectorAll('[data-shot-idx]')];
+    return (proj.shots || []).map((s, idx) => {
+      const card = cards[idx];
+      if (!card) return s;
+      return {
+        ...s,
+        visualCn: card.querySelector('.shot-visual')?.value ?? s.visualCn,
+        voiceover: card.querySelector('.shot-voice')?.value ?? s.voiceover,
+        onScreenText: card.querySelector('.shot-text')?.value ?? s.onScreenText,
+      };
+    });
+  };
+
+  container.querySelectorAll('[data-hook]').forEach((el) => {
+    el.addEventListener('click', async () => {
+      const idx = Number(el.dataset.hook);
+      const shots = collectShots();
+      if (shots[0] && proj.hooks?.[idx]) {
+        shots[0].voiceover = proj.hooks[idx].replace(/^[^：]+：\s*"?|"?$/g, '');
+      }
+      await persistCurrentProject({ selectedHookIndex: idx, shots });
+      render();
+    });
+  });
+
+  document.getElementById('saveShotsBtn')?.addEventListener('click', async () => {
+    await persistCurrentProject({ shots: collectShots() });
+    toast('分镜与违禁词检测已更新');
+    render();
+  });
+
+  document.getElementById('fixComplianceBtn')?.addEventListener('click', async () => {
+    await persistCurrentProject({ shots: collectShots() });
+    const data = await apiFetch(`/api/projects/${proj.id}/compliance-fix`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    upsertProject(data.project);
+    toast('已自动替换全部风险词！');
+    render();
+  });
+
+  document.getElementById('regenScriptBtn')?.addEventListener('click', async () => {
+    state.busyAction = 'script';
+    render();
+    try {
+      const data = await apiFetch(`/api/projects/${proj.id}/generate-script`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+      upsertProject(data.project);
+      toast('已换一组新灵感');
+    } finally {
+      state.busyAction = '';
+      render();
+    }
+  });
+
+  document.getElementById('genLockBtn')?.addEventListener('click', async () => {
+    state.busyAction = 'lock';
+    render();
+    try {
+      await persistCurrentProject({ shots: collectShots() });
+      const data = await apiFetch(`/api/projects/${proj.id}/lock-frame`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+      upsertProject(data.project);
+      toast('锁品首帧已生成！');
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      state.busyAction = '';
+      render();
+    }
+  });
+
+  document.getElementById('askAgentBtn')?.addEventListener('click', async () => {
+    const composer = hostApi?.host?.composer;
+    const text = `请用带货快拍 MCP 工具查看项目 ${proj.id}（商品名：${proj.productName || '未命名'}），帮我把黄金3秒和口播台词改得更像真人口吻、更有下单冲动，顺便检查违禁词并调用 commerce_update_script 写回工作台。`;
+    if (!composer?.append) {
+      await navigator.clipboard?.writeText(text).catch(() => {});
+      toast('当前为独立浏览器预览，已复制指令到剪贴板');
+      return;
+    }
+    try {
+      await composer.append(text);
+      toast('已填入右侧输入框，点击发送即可让 AI 帮你改稿');
+    } catch (err) {
+      toast('填入失败：' + (err?.message || err?.code || '已取消'), 'error');
+    }
+  });
+
+  document.getElementById('startVideoBtn')?.addEventListener('click', async () => {
+    try {
+      await persistCurrentProject({ shots: collectShots() });
+      const data = await apiFetch(`/api/projects/${proj.id}/generate-video`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ tier: proj.tier }),
+      });
+      upsertJob(data.job);
+      proj.latestJobId = data.job.id;
+      state.step = 3;
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+}
+
+function renderStep3(container, proj) {
+  const job = jobOf(proj);
+  const videoUrl = proj.outputVideo?.url || job?.outputVideo?.url || '';
+  const isRunning = job && (job.status === 'running' || job.status === 'polling');
+
+  container.innerHTML = `
+    <div class="two-col">
+      <div>
+        <div class="card">
+          <div class="card-title">
+            <span>📱 竖屏成品预览与平台安全区校验</span>
+            <label style="font-size:12px;font-weight:600;display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <input type="checkbox" id="safeZoneToggle" ${state.showSafeZone ? 'checked' : ''} />
+              显示抖音/小红书遮挡安全区
+            </label>
+          </div>
+          <div class="phone-frame">
+            ${videoUrl
+              ? `<video src="${esc(videoUrl)}" controls playsinline loop></video>`
+              : `<div style="color:#d1d5db;padding:24px;text-align:center;">
+                  <div style="font-size:32px;margin-bottom:10px;">${job?.status === 'failed' ? '⚠️' : '⏳'}</div>
+                  <div>${esc(job?.stageLabel || '等待生成视频')}</div>
+                </div>`}
+            ${state.showSafeZone ? `
+              <div class="safezone-overlay">
+                <div class="safezone-top">顶部状态栏遮挡区</div>
+                <div class="safezone-right">点赞<br/>评论<br/>收藏</div>
+                <div class="safezone-bottom">底部标题 &amp; 小黄车挂车遮挡区</div>
+              </div>
+            ` : ''}
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="card">
+          <div class="card-title"><span>⚡ 生成进度与导出交付</span></div>
+          ${job ? `
+            <div>
+              <div style="display:flex;justify-content:space-between;font-weight:700;">
+                <span>${esc(job.stageLabel)}</span>
+                <span>${esc(job.progress || 0)}%</span>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill" style="width:${Number(job.progress || 0)}%"></div>
+              </div>
+              ${job.error ? `
+                <div class="compliance-box warn" style="margin-top:10px;">
+                  <div>
+                    <strong>生成遇阻：</strong>${esc(job.error)}
+                  </div>
+                  ${job.fallbackSuggested ? `<button class="btn btn-primary btn-sm" id="fallbackTokenBtn">一键切到省额度套餐版</button>` : ''}
+                </div>
+              ` : ''}
+            </div>
+          ` : '<p class="section-sub">点击下方按钮立即生成短视频成片。</p>'}
+
+          ${videoUrl ? `
+            <div style="display:flex;flex-direction:column;gap:10px;margin-top:14px;">
+              <a class="btn btn-primary btn-full" href="${esc(videoUrl)}?download=${encodeURIComponent((proj.productName || '带货成片') + '.mp4')}" download>⬇️ 保存成品视频（MP4）</a>
+              <button class="btn btn-full" id="copyPublishBtn">📋 一键复制标题 / 话题 / 口播全稿</button>
+              <button class="btn btn-full" id="saveTemplateBtn">💾 存为我的复刻模板</button>
+              <button class="btn btn-soft btn-full" id="retryHookBtn">🔄 换个黄金 3 秒开头再出一条</button>
+            </div>
+          ` : `
+            <div style="display:flex;gap:10px;margin-top:14px;">
+              <button class="btn btn-primary btn-full" id="regenVideoNowBtn" ${isRunning ? 'disabled' : ''}>
+                ${isRunning ? '正在生成中...' : '🚀 重新开始生成视频'}
+              </button>
+              <button class="btn" id="backToStep2Btn">返回改脚本</button>
+            </div>
+          `}
+        </div>
+
+        <div class="card">
+          <div class="card-title"><span>✍️ 配套发布文案</span></div>
+          <div class="field">
+            <label>推荐标题</label>
+            <input class="input" readonly value="${esc(proj.publishCopy?.title || '')}" />
+          </div>
+          <div class="field" style="margin-bottom:0;">
+            <label>推荐话题</label>
+            <div class="pill-group">${(proj.publishCopy?.hashtags || []).map((t) => `<span class="mini-chip">${esc(t)}</span>`).join('')}</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('safeZoneToggle')?.addEventListener('change', (e) => {
+    state.showSafeZone = Boolean(e.target.checked);
+    render();
+  });
+
+  document.getElementById('backToStep2Btn')?.addEventListener('click', () => {
+    state.step = 2;
+    render();
+  });
+
+  document.getElementById('retryHookBtn')?.addEventListener('click', () => {
+    state.step = 2;
+    render();
+  });
+
+  document.getElementById('copyPublishBtn')?.addEventListener('click', async () => {
+    const data = await apiFetch(`/api/projects/${proj.id}/export-copy`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    await navigator.clipboard?.writeText(data.copyText).catch(() => {});
+    toast('发布标题、话题和口播全稿已复制！');
+  });
+
+  document.getElementById('saveTemplateBtn')?.addEventListener('click', async () => {
+    const data = await apiFetch('/api/templates', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ projectId: proj.id }),
+    });
+    state.customTemplates.unshift(data.template);
+    toast('已保存到「灵感模板 → 我的模板」');
+  });
+
+  const triggerTier = async (tierId) => {
+    const data = await apiFetch(`/api/projects/${proj.id}/generate-video`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ tier: tierId }),
+    });
+    upsertJob(data.job);
+    proj.latestJobId = data.job.id;
+    render();
+  };
+
+  document.getElementById('fallbackTokenBtn')?.addEventListener('click', () => triggerTier('token_plan'));
+  document.getElementById('regenVideoNowBtn')?.addEventListener('click', () => triggerTier(proj.tier));
+}
+
+function render() {
+  const root = document.getElementById('mainContent');
+  if (!root) return;
+  if (state.tab === 'home') renderHome(root);
+  else if (state.tab === 'templates') renderTemplates(root);
+  else if (state.tab === 'works') renderWorks(root);
+  else if (state.tab === 'workspace') renderWorkspace(root);
+}
+
+function connectEvents() {
+  const es = new EventSource('/api/events');
+  es.addEventListener('job.updated', (e) => {
+    const payload = JSON.parse(e.data);
+    upsertJob(payload.job);
+    if (state.tab === 'workspace' && state.step === 3 && state.currentProject?.id === payload.job?.projectId) {
+      render();
+    }
+  });
+  es.addEventListener('project.updated', (e) => {
+    const payload = JSON.parse(e.data);
+    upsertProject(payload.project);
+    if (state.tab === 'workspace' && state.currentProject?.id === payload.project?.id) {
+      render();
+    } else if (state.tab === 'works') {
+      render();
+    }
+  });
+}
+
+function setupHostUi() {
+  const ui = hostApi?.host?.ui;
+  if (!ui?.subscribe) return;
+  const sub = ui.subscribe(
+    ({ theme }) => {
+      if (theme === 'dark' || theme === 'light') {
+        document.documentElement.dataset.theme = theme;
+      }
+    },
+    { onError: () => {} },
+  );
+  addEventListener('pagehide', () => sub?.dispose?.(), { once: true });
+}
+
+async function init() {
+  setupHostUi();
+  document.getElementById('brandBtn')?.addEventListener('click', () => setActiveTab('home'));
+  document.querySelectorAll('.nav-tab').forEach((btn) => {
+    btn.addEventListener('click', () => setActiveTab(btn.dataset.tab));
+  });
+
+  try {
+    const boot = await apiFetch('/api/bootstrap');
+    state.scenes = boot.scenes || [];
+    state.presets = boot.presets || [];
+    state.customTemplates = boot.customTemplates || [];
+    state.projects = boot.projects || [];
+    state.jobs = boot.jobs || [];
+    state.tiers = boot.tiers || [];
+    state.capabilities = boot.capabilities || null;
+    updateWorksBadge();
+    renderEnvStatus();
+    connectEvents();
+    render();
+  } catch (err) {
+    toast('初始化失败：' + err.message, 'error');
+  }
+}
+
+void init();

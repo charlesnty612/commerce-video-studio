@@ -1,0 +1,423 @@
+import { createHash } from 'node:crypto';
+import { readFile, stat } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { join } from 'node:path';
+
+import { createFfmpeg } from './ffmpeg.mjs';
+import { createMatrixClient, VIDEO_TIERS } from './matrix-client.mjs';
+import { createMediaStore, parseByteRange } from './media-store.mjs';
+import { handleMcpRequest, MCP_PATH } from './mcp.mjs';
+import { createPipeline } from './pipeline.mjs';
+import { createProviderUploader } from './provider-upload.mjs';
+import { createStore } from './store.mjs';
+
+const SURFACE_PATH = '/studio';
+const MAX_JSON_BYTES = 2 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 256 * 1024 * 1024;
+
+export const CLIENT_FILES = new Map([
+  ['/app.js', { file: 'app.js', type: 'text/javascript; charset=utf-8' }],
+  ['/styles.css', { file: 'styles.css', type: 'text/css; charset=utf-8' }],
+]);
+
+function sendJson(res, status, payload) {
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+  });
+  res.end(JSON.stringify(payload ?? null));
+}
+
+function sendText(res, status, body, type) {
+  res.writeHead(status, {
+    'content-type': type,
+    'cache-control': 'no-store',
+  });
+  res.end(body);
+}
+
+function sendMediaFile(res, file, downloadName = '', rangeHeader = '') {
+  const total = file.data.length;
+  const headers = {
+    'content-type': file.mimeType,
+    'content-length': total,
+    'cache-control': 'no-store',
+    'accept-ranges': 'bytes',
+  };
+  if (downloadName) {
+    const safe = String(downloadName).replace(/[\r\n"\\]/g, '').trim();
+    if (safe) {
+      headers['content-disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(safe)}`;
+    }
+  }
+  const range = parseByteRange(rangeHeader, total);
+  if (range === 'unsatisfiable') {
+    res.writeHead(416, { 'content-range': `bytes */${total}`, 'accept-ranges': 'bytes' });
+    return res.end();
+  }
+  if (range) {
+    headers['content-length'] = range.end - range.start + 1;
+    headers['content-range'] = `bytes ${range.start}-${range.end}/${total}`;
+    res.writeHead(206, headers);
+    return res.end(file.data.subarray(range.start, range.end + 1));
+  }
+  res.writeHead(200, headers);
+  return res.end(file.data);
+}
+
+async function readJsonBody(req) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_JSON_BYTES) {
+      throw Object.assign(new Error('请求体过大'), { code: 'INVALID_ARGUMENTS', status: 413 });
+    }
+    chunks.push(chunk);
+  }
+  if (!chunks.length) return {};
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw Object.assign(new Error('请求体不是合法 JSON'), { code: 'INVALID_ARGUMENTS', status: 400 });
+  }
+}
+
+async function readRawBody(req, limit = MAX_UPLOAD_BYTES) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > limit) {
+      throw Object.assign(new Error('上传文件超过 256MB 限制'), { code: 'INVALID_ARGUMENTS', status: 413 });
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+/**
+ * MiniApp Node entry point. Listens on `context.listen` before resolving and returns `{ dispose }`.
+ */
+export async function start(context) {
+  const store = createStore(context.dataDir);
+  const mediaStore = createMediaStore(context.dataDir);
+  const ffmpeg = createFfmpeg(context);
+  const matrix = createMatrixClient(context, mediaStore);
+  const uploader = createProviderUploader(context);
+  const pipeline = createPipeline({ context, store, mediaStore, matrix, uploader, ffmpeg });
+
+  const assetCache = new Map();
+
+  async function readAsset(name) {
+    const filePath = join(context.pluginRoot, 'miniapp', 'client', name);
+    const info = await stat(filePath);
+    const cached = assetCache.get(name);
+    if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+      return cached.data;
+    }
+    const data = await readFile(filePath);
+    assetCache.set(name, { mtimeMs: info.mtimeMs, size: info.size, data });
+    return data;
+  }
+
+  async function clientBuildHash() {
+    try {
+      const hash = createHash('sha256');
+      hash.update(await readAsset('index.html'));
+      for (const entry of CLIENT_FILES.values()) {
+        hash.update(await readAsset(entry.file));
+      }
+      return hash.digest('hex').slice(0, 10);
+    } catch {
+      return 'dev';
+    }
+  }
+
+  async function renderHtml() {
+    const build = await clientBuildHash();
+    const html = (await readAsset('index.html')).toString('utf8');
+    return html
+      .replace('./styles.css', `./styles.css?v=${build}`)
+      .replace('./app.js', `./app.js?v=${build}`);
+  }
+
+  async function handleRoute(req, res) {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const path = url.pathname;
+
+    // 1. Page and static assets
+    if ((path === SURFACE_PATH || path === '/' || path === `${SURFACE_PATH}/`) && req.method === 'GET') {
+      const html = await renderHtml();
+      return sendText(res, 200, html, 'text/html; charset=utf-8');
+    }
+
+    const clientFile = CLIENT_FILES.get(path)
+      ?? (path.startsWith(`${SURFACE_PATH}/`) ? CLIENT_FILES.get(path.slice(SURFACE_PATH.length)) : null);
+    if (clientFile && req.method === 'GET') {
+      const data = await readAsset(clientFile.file);
+      return sendText(res, 200, data, clientFile.type);
+    }
+
+    // 2. Managed MCP endpoint
+    if (path === MCP_PATH) {
+      const body = req.method === 'POST' ? await readJsonBody(req) : null;
+      return handleMcpRequest(req, res, body, { context, store, pipeline });
+    }
+
+    // 3. Server-Sent Events stream for real-time job/project sync
+    if (path === '/api/events' && req.method === 'GET') {
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache, no-transform',
+        connection: 'keep-alive',
+      });
+      res.write('event: connected\ndata: {"ok":true}\n\n');
+      const unsub = pipeline.subscribeSse(res);
+      req.on('close', unsub);
+      return;
+    }
+
+    // 4. Bootstrap & discovery endpoints
+    if (path === '/api/bootstrap' && req.method === 'GET') {
+      const [scenes, presets, customTemplates, projects, jobs, caps, ff] = await Promise.all([
+        pipeline.loadScenes(),
+        pipeline.loadPresets(),
+        store.listCustomTemplates(),
+        store.listProjects(),
+        store.listJobs(),
+        matrix.inspectCapabilities(),
+        ffmpeg.checkAvailable(),
+      ]);
+      return sendJson(res, 200, {
+        scenes,
+        presets,
+        customTemplates,
+        projects,
+        jobs,
+        tiers: VIDEO_TIERS,
+        capabilities: {
+          agentAvailable: Boolean(context.agent),
+          ...caps,
+          ffmpegAvailable: ff.available,
+          ffmpegReason: ff.reason ?? null,
+        },
+      });
+    }
+
+    if (path === '/api/scenes' && req.method === 'GET') {
+      return sendJson(res, 200, { scenes: await pipeline.loadScenes() });
+    }
+
+    if (path === '/api/presets' && req.method === 'GET') {
+      return sendJson(res, 200, {
+        presets: await pipeline.loadPresets(),
+        customTemplates: await store.listCustomTemplates(),
+      });
+    }
+
+    // 5. Custom templates CRUD
+    if (path === '/api/templates' && req.method === 'GET') {
+      return sendJson(res, 200, { templates: await store.listCustomTemplates() });
+    }
+    if (path === '/api/templates' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const project = body.projectId ? await store.getProject(body.projectId) : null;
+      const scenes = await pipeline.loadScenes();
+      const scene = scenes.find((s) => s.id === (body.sceneId || project?.sceneId)) ?? scenes[0];
+      const tpl = await store.saveCustomTemplate({
+        id: `tpl_${Date.now().toString(36)}`,
+        title: String(body.title || project?.title || `${project?.productName || '我的'}带货模板`).trim(),
+        category: scene.name,
+        sceneId: scene.id,
+        badge: '我的模板',
+        duration: Number(body.duration || project?.duration || scene.defaultDuration),
+        rhythmTags: [scene.name, '私藏模板'],
+        coverGradient: 'linear-gradient(135deg, #FF7A2F 0%, #FFB067 100%)',
+        coverEmoji: '⭐',
+        sampleProduct: project?.productName || body.sampleProduct || '',
+        sampleSellingPoints: project?.sellingPoints || body.sampleSellingPoints || [],
+        sampleAudience: project?.targetAudience || body.sampleAudience || '',
+        sampleHooks: project?.hooks || body.sampleHooks || [],
+        shotTemplates: (project?.shots || body.shotTemplates || []).map((s) => ({
+          role: s.role,
+          seconds: s.seconds,
+          visualCn: s.visualCn,
+          voiceover: s.voiceover,
+          onScreenText: s.onScreenText,
+        })),
+      });
+      return sendJson(res, 200, { template: tpl });
+    }
+    const tplMatch = /^\/api\/templates\/([A-Za-z0-9_-]+)$/.exec(path);
+    if (tplMatch && req.method === 'DELETE') {
+      const deleted = await store.deleteCustomTemplate(tplMatch[1]);
+      return sendJson(res, 200, { ok: deleted });
+    }
+
+    // 6. Media upload & Range-enabled playback/download
+    if (path === '/api/media/upload' && req.method === 'POST') {
+      const filename = url.searchParams.get('filename') || 'upload.bin';
+      const kind = url.searchParams.get('kind') || 'image';
+      const projectId = url.searchParams.get('projectId') || '';
+      const bytes = await readRawBody(req);
+      if (!bytes.length) return sendJson(res, 400, { error: '上传文件为空' });
+      const saved = await mediaStore.saveBuffer(bytes, { filename, kind, projectId });
+      return sendJson(res, 200, {
+        media: {
+          id: saved.id,
+          kind: saved.kind,
+          filename: saved.filename,
+          mimeType: saved.mimeType,
+          bytes: saved.bytes,
+          url: saved.url,
+        },
+      });
+    }
+
+    const mediaMatch = /^\/api\/media\/([A-Za-z0-9_-]+)$/.exec(path);
+    if (mediaMatch && req.method === 'GET') {
+      const asset = await mediaStore.readAsset(mediaMatch[1]);
+      if (!asset) return sendJson(res, 404, { error: '媒体文件不存在' });
+      const dl = url.searchParams.get('download') || '';
+      return sendMediaFile(res, asset, dl, req.headers.range ?? '');
+    }
+
+    // 7. Projects CRUD & pipeline actions
+    if (path === '/api/projects' && req.method === 'GET') {
+      return sendJson(res, 200, { projects: await store.listProjects(), jobs: await store.listJobs() });
+    }
+
+    if (path === '/api/projects' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const project = await pipeline.createProject(body);
+      return sendJson(res, 200, { project });
+    }
+
+    const projMatch = /^\/api\/projects\/([A-Za-z0-9_-]+)$/.exec(path);
+    if (projMatch) {
+      const id = projMatch[1];
+      if (req.method === 'GET') {
+        const project = await store.getProject(id);
+        if (!project) return sendJson(res, 404, { error: '项目不存在' });
+        const job = project.latestJobId ? await store.getJob(project.latestJobId) : null;
+        return sendJson(res, 200, { project, job });
+      }
+      if (req.method === 'PUT') {
+        const body = await readJsonBody(req);
+        const project = await pipeline.updateScript(id, body);
+        return sendJson(res, 200, { project });
+      }
+      if (req.method === 'DELETE') {
+        const ok = await store.deleteProject(id);
+        return sendJson(res, 200, { ok });
+      }
+    }
+
+    const actionMatch = /^\/api\/projects\/([A-Za-z0-9_-]+)\/([a-z-]+)$/.exec(path);
+    if (actionMatch && req.method === 'POST') {
+      const [, projectId, action] = actionMatch;
+      const body = await readJsonBody(req);
+
+      if (action === 'analyze-product') {
+        const result = await pipeline.analyzeProduct(projectId);
+        return sendJson(res, 200, result);
+      }
+      if (action === 'analyze-reference') {
+        const project = await pipeline.analyzeReferenceVideo(projectId, body.mediaId);
+        return sendJson(res, 200, { project });
+      }
+      if (action === 'generate-script') {
+        const project = await pipeline.generateScript(projectId, body);
+        return sendJson(res, 200, { project });
+      }
+      if (action === 'lock-frame') {
+        const project = await pipeline.generateLockFrame(projectId);
+        return sendJson(res, 200, { project });
+      }
+      if (action === 'generate-video') {
+        const job = await pipeline.startVideoGeneration(projectId, { tier: body.tier });
+        return sendJson(res, 200, { job });
+      }
+      if (action === 'compliance-fix') {
+        const project = await pipeline.fixProjectCompliance(projectId);
+        return sendJson(res, 200, { project });
+      }
+      if (action === 'export-copy') {
+        const project = await store.getProject(projectId);
+        if (!project) return sendJson(res, 404, { error: '项目不存在' });
+        const copyText = [
+          `标题：${project.publishCopy?.title || project.title}`,
+          `话题：${(project.publishCopy?.hashtags || []).join(' ')}`,
+          `挂车引导：${project.publishCopy?.cta || ''}`,
+          '',
+          '口播全稿：',
+          ...(project.shots || []).map((s, i) => `${i + 1}. [${s.seconds}s] ${s.voiceover}`),
+        ].join('\n');
+        return sendJson(res, 200, { copyText });
+      }
+    }
+
+    const jobMatch = /^\/api\/jobs\/([A-Za-z0-9_-]+)$/.exec(path);
+    if (jobMatch && req.method === 'GET') {
+      const job = await store.getJob(jobMatch[1]);
+      return job ? sendJson(res, 200, { job }) : sendJson(res, 404, { error: '任务不存在' });
+    }
+
+    return sendJson(res, 404, { error: 'not_found' });
+  }
+
+  const server = createServer(async (req, res) => {
+    try {
+      await handleRoute(req, res);
+    } catch (error) {
+      context.logger?.error?.('http_route_error', {
+        url: req.url,
+        message: error?.message ?? String(error),
+      });
+      if (!res.headersSent) {
+        const status = Number(error?.status) || (error?.code === 'NOT_FOUND' ? 404 : error?.code === 'INVALID_ARGUMENTS' ? 400 : 500);
+        sendJson(res, status, {
+          error: error?.message ?? '服务内部错误',
+          code: error?.code ?? 'INTERNAL_ERROR',
+        });
+      } else {
+        res.end();
+      }
+    }
+  });
+
+  const listenOpts = context.listen ?? { host: '127.0.0.1', port: 0 };
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(listenOpts.port, listenOpts.host, () => {
+      server.removeListener('error', reject);
+      resolve();
+    });
+  });
+
+  await pipeline.restore();
+
+  const addr = server.address();
+  const actualPort = typeof addr === 'object' && addr ? addr.port : listenOpts.port;
+
+  let disposed = false;
+  async function dispose() {
+    if (disposed) return;
+    disposed = true;
+    pipeline.dispose();
+    ffmpeg.dispose();
+    await new Promise((resolve) => {
+      server.close(() => resolve());
+    });
+  }
+
+  context.signal?.addEventListener('abort', () => {
+    void dispose();
+  }, { once: true });
+
+  return {
+    port: actualPort,
+    dispose,
+  };
+}

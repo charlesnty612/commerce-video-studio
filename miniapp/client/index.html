@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>带货快拍 · 场景化短视频带货工作台</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="topbar">
+      <div class="brand" id="brandBtn" role="button" tabindex="0">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="24" height="24" fill="none">
+            <rect x="4" y="9" width="24" height="19" rx="6" fill="currentColor" opacity="0.16" />
+            <path d="M10 11V9a6 6 0 0 1 12 0v2" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" />
+            <rect x="5" y="11" width="22" height="16" rx="5" stroke="currentColor" stroke-width="2.2" />
+            <path d="M14 15.5l6.5 3.7-6.5 3.7v-7.4z" fill="currentColor" />
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">带货快拍</div>
+          <div class="brand-sub">3 步零门槛出片</div>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" aria-label="主导航">
+        <button class="nav-tab active" data-tab="home">首页创作</button>
+        <button class="nav-tab" data-tab="templates">灵感模板</button>
+        <button class="nav-tab" data-tab="works">我的作品 <span id="worksCountBadge" class="tab-count hidden">0</span></button>
+      </nav>
+
+      <div class="topbar-right">
+        <div id="envStatusPill" class="env-pill" title="连接器与本地合成状态">检测运行环境...</div>
+      </div>
+    </header>
+
+    <main id="mainContent" class="main-container">
+      <!-- Rendered dynamically by app.js -->
+    </main>
+
+    <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
