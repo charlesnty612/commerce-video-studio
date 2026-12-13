@@ -126,6 +126,7 @@ function appendAudioMixFilters(
     normalizeLoudness = false,
     hasLoudnorm = false,
     hasAtempo = false,
+    targetDuration = 0,
   },
 ) {
   const speed = Number.isFinite(Number(voiceSpeed)) ? Math.max(0.8, Math.min(1.4, Number(voiceSpeed))) : 1.0;
@@ -157,7 +158,16 @@ function appendAudioMixFilters(
     return '[aout]';
   }
   if (bgmIdx !== -1) {
-    filterParts.push(`[${bgmIdx}:a]aresample=44100,volume=0.35[aout]`);
+    const dur = Number.isFinite(Number(targetDuration)) && Number(targetDuration) > 0.2 ? Number(targetDuration) : 0;
+    if (dur > 0) {
+      const fadeDur = Math.min(0.4, dur * 0.2);
+      const fadeSt = Math.max(0, dur - fadeDur);
+      filterParts.push(
+        `[${bgmIdx}:a]aresample=44100,atrim=0:${dur.toFixed(2)},asetpts=PTS-STARTPTS,volume=0.35,afade=t=out:st=${fadeSt.toFixed(2)}:d=${fadeDur.toFixed(2)}[aout]`,
+      );
+    } else {
+      filterParts.push(`[${bgmIdx}:a]aresample=44100,volume=0.35[aout]`);
+    }
     return '[aout]';
   }
   return null;
@@ -171,6 +181,29 @@ export function canApplyXfade({ clipDurations = [], transition = 'fade', transit
     && SAFE_XFADE_TRANSITIONS.has(transition)
     && Boolean(hasXfade)
     && clipDurations.every((d) => Number.isFinite(d) && d >= td * 2 + 0.35);
+}
+
+/** 构造透明 PNG 品牌水印叠加滤镜（按画面宽度 18% 等比缩放并应用透明度与安全区边距）。 */
+function appendWatermarkOverlay(
+  filterParts,
+  { videoMap, watermarkIdx = -1, width = 720, position = 'top_right', opacity = 0.85 },
+) {
+  if (watermarkIdx < 0) return videoMap;
+  const wmWidth = Math.max(64, Math.round((Number(width) || 720) * 0.18));
+  const safeOp = Number.isFinite(Number(opacity)) ? Math.max(0.15, Math.min(1.0, Number(opacity))) : 0.85;
+  const marginX = 'main_w*0.04';
+  const marginY = 'main_h*0.04';
+  const posExpr = position === 'top_left'
+    ? `x=${marginX}:y=${marginY}`
+    : position === 'bottom_left'
+      ? `x=${marginX}:y=main_h-overlay_h-${marginY}`
+      : position === 'bottom_right'
+        ? `x=main_w-overlay_w-${marginX}:y=main_h-overlay_h-${marginY}`
+        : `x=main_w-overlay_w-${marginX}:y=${marginY}`;
+  const srcTag = videoMap === '0:v:0' ? '[0:v]' : videoMap;
+  filterParts.push(`[${watermarkIdx}:v]scale=${wmWidth}:-1,format=rgba,colorchannelmixer=aa=${safeOp.toFixed(2)}[wm_scaled]`);
+  filterParts.push(`${srcTag}[wm_scaled]overlay=${posExpr}:eof_action=repeat:format=auto,format=yuv420p[vwm]`);
+  return '[vwm]';
 }
 
 /** 构造多段视频拼接或 xfade 转场链，返回输出流标签。 */
@@ -356,9 +389,13 @@ export function createFfmpeg(context = {}) {
     bgmDucking = true,
     voiceSpeed = 1.0,
     normalizeLoudness = true,
+    watermarkPath = null,
+    watermarkPosition = 'top_right',
+    watermarkOpacity = 0.85,
   }) {
     const [info, caps] = await Promise.all([probe(videoPath), checkCapabilities()]);
     const useAss = Boolean(assPath && caps.ass);
+    const useWatermark = Boolean(watermarkPath);
 
     const args = ['-y', '-i', String(videoPath)];
     const inputs = ['video'];
@@ -370,8 +407,12 @@ export function createFfmpeg(context = {}) {
       args.push('-stream_loop', '-1', '-i', String(bgmPath));
       inputs.push('bgm');
     }
+    if (useWatermark) {
+      args.push('-i', String(watermarkPath));
+      inputs.push('watermark');
+    }
 
-    if (!voicePath && !bgmPath && !useAss) {
+    if (!voicePath && !bgmPath && !useAss && !useWatermark) {
       args.push('-c:v', 'copy', '-c:a', 'copy', '-movflags', '+faststart', String(outputPath));
       await runBinary('ffmpeg', args, 120_000);
       return outputPath;
@@ -379,6 +420,7 @@ export function createFfmpeg(context = {}) {
 
     const voiceIdx = inputs.indexOf('voice');
     const bgmIdx = inputs.indexOf('bgm');
+    const watermarkIdx = inputs.indexOf('watermark');
     const filterParts = [];
 
     let videoLabel = '0:v:0';
@@ -401,6 +443,15 @@ export function createFfmpeg(context = {}) {
       filterParts.push(`${srcTag}ass='${escapeFilterPath(assPath)}'[vsub]`);
       videoLabel = '[vsub]';
     }
+    if (watermarkIdx !== -1) {
+      videoLabel = appendWatermarkOverlay(filterParts, {
+        videoMap: videoLabel,
+        watermarkIdx,
+        width: info.width || 720,
+        position: watermarkPosition,
+        opacity: watermarkOpacity,
+      });
+    }
 
     const audioLabel = appendAudioMixFilters(filterParts, {
       voiceIdx,
@@ -412,6 +463,7 @@ export function createFfmpeg(context = {}) {
       normalizeLoudness,
       hasLoudnorm: caps.loudnorm,
       hasAtempo: caps.atempo,
+      targetDuration: totalDuration,
     });
 
     if (filterParts.length) {
@@ -454,6 +506,9 @@ export function createFfmpeg(context = {}) {
     bgmDucking = true,
     voiceSpeed = 1.0,
     normalizeLoudness = true,
+    watermarkPath = null,
+    watermarkPosition = 'top_right',
+    watermarkOpacity = 0.85,
   }) {
     if (!Array.isArray(clipPaths) || clipPaths.length === 0) {
       throw new Error('请至少上传 1 段实拍视频素材');
@@ -471,6 +526,8 @@ export function createFfmpeg(context = {}) {
     if (voicePath) args.push('-i', String(voicePath));
     const bgmIdx = bgmPath ? clipPaths.length + (voicePath ? 1 : 0) : -1;
     if (bgmPath) args.push('-stream_loop', '-1', '-i', String(bgmPath));
+    const watermarkIdx = watermarkPath ? clipPaths.length + (voicePath ? 1 : 0) + (bgmPath ? 1 : 0) : -1;
+    if (watermarkPath) args.push('-i', String(watermarkPath));
 
     const filterParts = [];
     const perClipSec = Math.max(2, Math.min(5, maxDuration / clipPaths.length));
@@ -501,6 +558,15 @@ export function createFfmpeg(context = {}) {
       filterParts.push(`${videoMap}ass='${escapeFilterPath(assPath)}'[vsub]`);
       videoMap = '[vsub]';
     }
+    if (watermarkIdx !== -1) {
+      videoMap = appendWatermarkOverlay(filterParts, {
+        videoMap,
+        watermarkIdx,
+        width: dims.width,
+        position: watermarkPosition,
+        opacity: watermarkOpacity,
+      });
+    }
 
     const audioMap = appendAudioMixFilters(filterParts, {
       voiceIdx,
@@ -512,6 +578,7 @@ export function createFfmpeg(context = {}) {
       normalizeLoudness,
       hasLoudnorm: caps.loudnorm,
       hasAtempo: caps.atempo,
+      targetDuration: effectiveDurations.reduce((a, b) => a + b, 0),
     });
 
     args.push('-filter_complex', filterParts.join(';'));
@@ -540,6 +607,9 @@ export function createFfmpeg(context = {}) {
     bgmDucking = true,
     voiceSpeed = 1.0,
     normalizeLoudness = true,
+    watermarkPath = null,
+    watermarkPosition = 'top_right',
+    watermarkOpacity = 0.85,
   } = {}) {
     if (!Array.isArray(clipPaths) || clipPaths.length < 1) {
       throw new Error('多镜拼接至少需要 1 段视频素材，请先上传分镜视频');
@@ -562,6 +632,8 @@ export function createFfmpeg(context = {}) {
     if (voicePath) args.push('-i', String(voicePath));
     const bgmIdx = bgmPath ? clipPaths.length + (voicePath ? 1 : 0) : -1;
     if (bgmPath) args.push('-stream_loop', '-1', '-i', String(bgmPath));
+    const watermarkIdx = watermarkPath ? clipPaths.length + (voicePath ? 1 : 0) + (bgmPath ? 1 : 0) : -1;
+    if (watermarkPath) args.push('-i', String(watermarkPath));
 
     const filterParts = [];
     const vTags = [];
@@ -618,6 +690,15 @@ export function createFfmpeg(context = {}) {
       filterParts.push(`${videoMap}ass='${escapeFilterPath(assPath)}'[vsub]`);
       videoMap = '[vsub]';
     }
+    if (watermarkIdx !== -1) {
+      videoMap = appendWatermarkOverlay(filterParts, {
+        videoMap,
+        watermarkIdx,
+        width: dims.width,
+        position: watermarkPosition,
+        opacity: watermarkOpacity,
+      });
+    }
 
     const audioMap = appendAudioMixFilters(filterParts, {
       voiceIdx,
@@ -629,6 +710,7 @@ export function createFfmpeg(context = {}) {
       normalizeLoudness,
       hasLoudnorm: caps.loudnorm,
       hasAtempo: caps.atempo,
+      targetDuration: effectiveDurations.reduce((a, b) => a + b, 0),
     });
 
     args.push('-filter_complex', filterParts.join(';'));
@@ -646,25 +728,35 @@ export function createFfmpeg(context = {}) {
     return outputPath;
   }
 
-  async function extractThumbnail(videoPath, outputPath) {
+  async function extractThumbnail(videoPath, outputPath, timestampSec = null) {
+    const info = await probe(videoPath).catch(() => ({ duration: 0 }));
+    const rawTs = timestampSec !== null && timestampSec !== undefined && timestampSec !== ''
+      ? Number(timestampSec)
+      : (info.duration > 0.8 ? 0.5 : 0.05);
+    const maxTs = info.duration > 0.15 ? Math.max(0, info.duration - 0.1) : 600;
+    const clamped = Number.isFinite(rawTs) ? Math.max(0, Math.min(rawTs, maxTs)) : 0.5;
     await runBinary(
       'ffmpeg',
-      ['-y', '-ss', '00:00:00.500', '-i', String(videoPath), '-frames:v', '1', '-q:v', '3', String(outputPath)],
+      ['-y', '-ss', clamped.toFixed(3), '-i', String(videoPath), '-frames:v', '1', '-q:v', '3', String(outputPath)],
       20_000,
     );
     return outputPath;
   }
 
-  async function renderCoverCard({ videoPath, outputPath, assPath = null, ratio = '9:16' }) {
+  async function renderCoverCard({ videoPath, outputPath, assPath = null, ratio = '9:16', timestampSec = null }) {
     const [info, caps] = await Promise.all([
       probe(videoPath).catch(() => ({ duration: 0 })),
       checkCapabilities(),
     ]);
     if (!assPath || !caps.ass) {
-      return extractThumbnail(videoPath, outputPath);
+      return extractThumbnail(videoPath, outputPath, timestampSec);
     }
     const dims = RATIO_DIMENSIONS[ratio] ?? RATIO_DIMENSIONS['9:16'];
-    const seekSec = info.duration > 0.8 ? '00:00:00.500' : '00:00:00.050';
+    const rawTs = timestampSec !== null && timestampSec !== undefined && timestampSec !== ''
+      ? Number(timestampSec)
+      : (info.duration > 0.8 ? 0.5 : 0.05);
+    const maxTs = info.duration > 0.15 ? Math.max(0, info.duration - 0.1) : 600;
+    const seekSec = (Number.isFinite(rawTs) ? Math.max(0, Math.min(rawTs, maxTs)) : 0.5).toFixed(3);
     const vf = [
       `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=increase`,
       `crop=${dims.width}:${dims.height}`,
