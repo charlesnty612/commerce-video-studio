@@ -576,6 +576,44 @@ export function renderStep1(container, proj) {
       render();
     }
   });
+  container.querySelectorAll('[data-ip-cand]').forEach((img) => {
+    img.addEventListener('click', async () => {
+      const idx = Number(img.dataset.ipCand);
+      const cand = state.ipStudio.candidates?.[idx];
+      if (!cand || state.busyAction || idx === state.ipStudio.selectedIndex) return;
+      state.ipStudio.selectedIndex = idx;
+      state.busyAction = 'ip_bind';
+      render();
+      try {
+        const other = state.ipStudio.candidates.find((_, i) => i !== idx) || null;
+        const bound = await apiFetch(`/api/projects/${proj.id}/bind-ip-avatar`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            ipAvatar: {
+              ...(proj.ipAvatar || {}),
+              name: state.ipStudio.name || proj.ipAvatar?.name || '我的数字人IP',
+              styleId: cand.styleId || state.ipStudio.styleId,
+              styleLabel: cand.styleLabel || proj.ipAvatar?.styleLabel || '',
+              personaNotes: state.ipStudio.personaNotes || proj.ipAvatar?.personaNotes || '',
+              avatarMedia: cand,
+              secondaryPoseMedia: other,
+              sourcePhotos: state.ipStudio.sourcePhotos.length ? state.ipStudio.sourcePhotos : (proj.ipAvatar?.sourcePhotos || []),
+              voiceSampleMedia: state.ipStudio.voiceSample || proj.ipAvatar?.voiceSampleMedia || null,
+            },
+            applyAbRoll: true,
+          }),
+        });
+        if (bound?.project) upsertProject(bound.project);
+        toast(`已切换至候选形象 #${idx + 1} 并绑定到当前项目`);
+      } catch (err) {
+        toast(err.message, 'error');
+      } finally {
+        state.busyAction = '';
+        render();
+      }
+    });
+  });
   container.querySelectorAll('[data-tier]').forEach((card) => {
     card.addEventListener('click', async () => {
       try {
