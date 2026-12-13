@@ -421,6 +421,10 @@ export async function start(context) {
         });
         return sendJson(res, 200, result);
       }
+      if (action === 'qc') {
+        const result = await pipeline.runProjectQc(projectId);
+        return sendJson(res, 200, result);
+      }
       if (action === 'export-copy') {
         const project = await store.getProject(projectId);
         if (!project) return sendJson(res, 404, { error: '项目不存在' });
@@ -483,12 +487,6 @@ export async function start(context) {
       });
       res.end(bundle.buffer);
       return;
-    }
-
-    const qcMatch = /^\/api\/projects\/([A-Za-z0-9_-]+)\/qc$/.exec(path);
-    if (qcMatch && req.method === 'POST') {
-      const result = await pipeline.runProjectQc(qcMatch[1]);
-      return sendJson(res, 200, result);
     }
 
     if (path === '/api/batches' && req.method === 'GET') {
@@ -555,6 +553,7 @@ export async function start(context) {
   });
 
   await pipeline.restore();
+  await batchManager.restore();
 
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : listenOpts.port;

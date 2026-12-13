@@ -962,13 +962,13 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     return job;
   }
 
-  async function synthesizeProjectAudio(project, scene, jobId, { skipBgm = false } = {}) {
+  async function synthesizeProjectAudio(project, scene, jobId, { skipVoice = false, skipBgm = false } = {}) {
     const voiceText = buildVoiceoverText(project.shots);
 
     let voiceMedia = null;
     let bgmMedia = null;
 
-    if (voiceText) {
+    if (!skipVoice && voiceText) {
       try {
         await updateJobProgress(jobId, 40, '正在合成自然中文口播配音...');
         voiceMedia = await matrix.synthesizeSpeech({
@@ -1349,8 +1349,14 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       }
       if (!clipPaths.length) throw new Error('未找到有效的实拍视频文件');
 
-      const { voiceMedia, bgmMedia } = await synthesizeProjectAudio(project, scene, jobId);
-      await updateJobProgress(jobId, 75, '正在快速剪辑拼接实拍片段...');
+      const { voiceMedia, bgmMedia, voiceText } = await synthesizeProjectAudio(project, scene, jobId);
+      const voiceSignature = `${project.voiceId || ''}|${project.voiceEmotion || ''}|${voiceText}`;
+      await updateJobProgress(jobId, 75, '正在快速剪辑拼接实拍片段...', {
+        voiceMediaId: voiceMedia?.id ?? null,
+        voiceText,
+        voiceSignature,
+        bgmMediaId: bgmMedia?.id ?? null,
+      });
       const [caps, clipProbes, voiceMeta, bgmMeta] = await Promise.all([
         ffmpeg.checkCapabilities(),
         Promise.all(clipPaths.map((p) => ffmpeg.probe(p).catch(() => ({ duration: 0 })))),
@@ -1484,6 +1490,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       useFirstLast,
       voiceMediaId: audioAssets.voiceMedia?.id ?? null,
       voiceText: audioAssets.voiceText ?? buildVoiceoverText(project.shots),
+      voiceSignature: `${project.voiceId || ''}|${project.voiceEmotion || ''}|${audioAssets.voiceText ?? buildVoiceoverText(project.shots)}`,
       bgmMediaId: audioAssets.bgmMedia?.id ?? null,
     });
   }
@@ -1495,9 +1502,21 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     if (!shots.length) throw new Error('当前项目还没有分镜，请先生成脚本再出片');
 
     const targets = shots.slice(0, MAX_MULTI_SHOT_CLIPS);
-    const productUrls = await uploadProjectImagesToProvider(project);
-    let shotRefUrl = await uploadFrameUrl(project.lockFrame?.id);
-    if (!shotRefUrl) shotRefUrl = productUrls[0] || '';
+    const realMetaByShotId = new Map();
+    for (const shot of targets) {
+      if (shot.clipSource === 'real' && shot.clipMedia?.id) {
+        const realMeta = await mediaStore.getMeta(shot.clipMedia.id);
+        if (realMeta) realMetaByShotId.set(shot.id, realMeta);
+      }
+    }
+    const hasAiShots = targets.some((shot) => !realMetaByShotId.has(shot.id));
+
+    let shotRefUrl = '';
+    if (hasAiShots) {
+      const productUrls = await uploadProjectImagesToProvider(project);
+      shotRefUrl = await uploadFrameUrl(project.lockFrame?.id);
+      if (!shotRefUrl) shotRefUrl = productUrls[0] || '';
+    }
 
     // 多镜拼接时 concat 只保留视频轨，每镜原声会被丢弃，
     // 因此即使旗舰版自带音轨，也要补一条统一配音，避免成片静音。
@@ -1506,24 +1525,22 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     const shotTasks = [];
     for (let i = 0; i < targets.length; i += 1) {
       const shot = targets[i];
-      if (shot.clipSource === 'real' && shot.clipMedia?.id) {
-        const realMeta = await mediaStore.getMeta(shot.clipMedia.id);
-        if (realMeta) {
-          shotTasks.push({
-            shotId: shot.id,
-            order: shot.order,
-            seconds: effectiveShotDuration(shot),
-            taskId: null,
-            model: 'real-clip',
-            clipSource: 'real',
-            status: 'done',
-            mediaId: realMeta.id,
-            mediaUrl: realMeta.url || shot.clipMedia.url || `/api/media/${realMeta.id}`,
-            error: null,
-            attempts: 0,
-          });
-          continue;
-        }
+      const realMeta = realMetaByShotId.get(shot.id);
+      if (realMeta) {
+        shotTasks.push({
+          shotId: shot.id,
+          order: shot.order,
+          seconds: effectiveShotDuration(shot),
+          taskId: null,
+          model: 'real-clip',
+          clipSource: 'real',
+          status: 'done',
+          mediaId: realMeta.id,
+          mediaUrl: realMeta.url || shot.clipMedia.url || `/api/media/${realMeta.id}`,
+          error: null,
+          attempts: 0,
+        });
+        continue;
       }
       await updateJobProgress(
         jobId,
@@ -1592,6 +1609,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
         providerModel: 'real-clip',
         voiceMediaId: audioAssets.voiceMedia?.id ?? null,
         voiceText: audioAssets.voiceText ?? buildVoiceoverText(project.shots),
+        voiceSignature: `${project.voiceId || ''}|${project.voiceEmotion || ''}|${audioAssets.voiceText ?? buildVoiceoverText(project.shots)}`,
         bgmMediaId: audioAssets.bgmMedia?.id ?? null,
       });
       const finalVideo = await assembleShotsToVideo(readyJob, updatedProject);
@@ -1614,6 +1632,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       providerModel: tier.model,
       voiceMediaId: audioAssets.voiceMedia?.id ?? null,
       voiceText: audioAssets.voiceText ?? buildVoiceoverText(project.shots),
+      voiceSignature: `${project.voiceId || ''}|${project.voiceEmotion || ''}|${audioAssets.voiceText ?? buildVoiceoverText(project.shots)}`,
       bgmMediaId: audioAssets.bgmMedia?.id ?? null,
     });
   }
@@ -1857,7 +1876,10 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     const latestJob = project.latestJobId ? await store.getJob(project.latestJobId) : null;
 
     const currentVoiceText = buildVoiceoverText(project.shots);
-    const canReuseVoice = Boolean(latestJob?.voiceMediaId) && latestJob?.voiceText === currentVoiceText;
+    const voiceSignature = `${project.voiceId || ''}|${project.voiceEmotion || ''}|${currentVoiceText}`;
+    const canReuseVoice = Boolean(latestJob?.voiceMediaId)
+      && latestJob?.voiceText === currentVoiceText
+      && (!latestJob?.voiceSignature || latestJob.voiceSignature === voiceSignature);
 
     const jobId = `job_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`;
     const job = await store.saveJob({
@@ -1878,6 +1900,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       shotTasks: [],
       voiceMediaId: canReuseVoice ? latestJob.voiceMediaId : null,
       voiceText: canReuseVoice ? currentVoiceText : '',
+      voiceSignature,
       bgmMediaId: latestJob?.bgmMediaId ?? null,
       outputVideo: null,
       outputThumbnail: null,
@@ -1935,6 +1958,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
         providerModel: submitted.model,
         voiceMediaId,
         voiceText,
+        voiceSignature,
         bgmMediaId,
       });
       const afterSubmit = await store.updateProject(projectId, (cur) => ({
@@ -1988,7 +2012,10 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     const tier = VIDEO_TIERS.find((t) => t.id === tierId) ?? VIDEO_TIERS[0];
 
     const currentVoiceText = buildVoiceoverText(project.shots);
-    const canReuseVoice = Boolean(latestJob?.voiceMediaId) && latestJob?.voiceText === currentVoiceText;
+    const voiceSignature = `${project.voiceId || ''}|${project.voiceEmotion || ''}|${currentVoiceText}`;
+    const canReuseVoice = Boolean(latestJob?.voiceMediaId)
+      && latestJob?.voiceText === currentVoiceText
+      && (!latestJob?.voiceSignature || latestJob.voiceSignature === voiceSignature);
 
     const jobId = `job_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`;
     const job = await store.saveJob({
@@ -2007,6 +2034,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       shotTasks: [],
       voiceMediaId: canReuseVoice ? latestJob.voiceMediaId : null,
       voiceText: canReuseVoice ? currentVoiceText : '',
+      voiceSignature,
       bgmMediaId: latestJob?.bgmMediaId ?? null,
       outputVideo: null,
       outputThumbnail: null,
@@ -2027,6 +2055,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       const jobWithAudio = await store.updateJob(jobId, {
         voiceMediaId,
         voiceText,
+        voiceSignature,
         bgmMediaId,
         progress: 60,
         stageLabel: '正在拼接最新分镜成片...',
@@ -2280,6 +2309,9 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     const meta = await mediaStore.getMeta(mediaId);
     if (!meta) {
       throw Object.assign(new Error(`未找到媒体文件：${mediaId}`), { code: 'NOT_FOUND', status: 404 });
+    }
+    if (meta.kind && meta.kind !== 'video') {
+      throw Object.assign(new Error('只能为分镜挂载视频类型的实拍素材'), { code: 'INVALID_ARGUMENTS', status: 400 });
     }
 
     const clipMedia = {

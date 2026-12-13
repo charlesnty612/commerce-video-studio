@@ -134,7 +134,8 @@ function appendAudioMixFilters(
     voiceFx.push(`atempo=${speed.toFixed(2)}`);
   }
   if (normalizeLoudness && hasLoudnorm) {
-    voiceFx.push('loudnorm=I=-16:TP=-1.5:LRA=11');
+    // loudnorm 内部会上采样到 192kHz，后续必须再 resample 回 44.1kHz，避免输出非标准 96kHz AAC
+    voiceFx.push('loudnorm=I=-16:TP=-1.5:LRA=11', 'aresample=44100');
   }
   const voiceBase = voiceFx.join(',');
 
@@ -293,7 +294,7 @@ export function createFfmpeg(context = {}) {
         '-v',
         'error',
         '-show_entries',
-        'stream=codec_type,width,height,avg_frame_rate,duration:format=duration',
+        'stream=codec_type,width,height,avg_frame_rate,duration,sample_rate:format=duration',
         '-of',
         'json',
         String(filePath),
@@ -304,7 +305,7 @@ export function createFfmpeg(context = {}) {
     const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
     const videoStream = streams.find((s) => s.codec_type === 'video');
     const audioStream = streams.find((s) => s.codec_type === 'audio');
-    const duration = Number(parsed.format?.duration ?? videoStream?.duration ?? 0) || 0;
+    const duration = Number(parsed.format?.duration ?? videoStream?.duration ?? audioStream?.duration ?? 0) || 0;
     return {
       bytes: fileInfo.size,
       width: Number(videoStream?.width ?? 0) || 0,
@@ -312,6 +313,7 @@ export function createFfmpeg(context = {}) {
       fps: parseFrameRate(videoStream?.avg_frame_rate),
       duration,
       hasAudio: Boolean(audioStream),
+      audioSampleRate: Number(audioStream?.sample_rate ?? 0) || 0,
     };
   }
 
@@ -711,6 +713,61 @@ export function createFfmpeg(context = {}) {
     return outputPath;
   }
 
+  /** 对单段人声音频执行本地 FFmpeg 语速调整（atempo 0.8–1.4）。 */
+  async function applyAudioSpeed({ audioPath, outputPath, voiceSpeed = 1.0 } = {}) {
+    const num = Number(voiceSpeed);
+    const speed = Number.isFinite(num) ? Math.max(0.8, Math.min(1.4, num)) : 1.0;
+    await runBinary(
+      'ffmpeg',
+      ['-y', '-i', String(audioPath), '-af', `aresample=44100,atempo=${speed.toFixed(2)}`, '-c:a', 'pcm_s16le', String(outputPath)],
+      60_000,
+    );
+    return outputPath;
+  }
+
+  /** 在受 activeChildren / signal / timeout 管控下执行 FFmpeg 黑屏与静音质检探测。 */
+  function detectQualityMetrics(videoPath, hasAudio = true, timeoutMs = 15_000) {
+    return new Promise((resolve) => {
+      const args = ['-hide_banner', '-i', String(videoPath), '-vf', 'blackdetect=d=0.6:pix_th=0.10'];
+      if (hasAudio) {
+        args.push('-af', 'silencedetect=noise=-45dB:d=1.5');
+      } else {
+        args.push('-an');
+      }
+      args.push('-f', 'null', '-');
+
+      let settled = false;
+      const chunks = [];
+      const child = spawn('ffmpeg', args, { shell: false, windowsHide: true });
+      activeChildren.add(child);
+
+      const finish = (ok, stderr) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        activeChildren.delete(child);
+        context.signal?.removeEventListener('abort', onAbort);
+        resolve({ ok, stderr });
+      };
+
+      const timer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch {}
+        finish(false, Buffer.concat(chunks).toString('utf8'));
+      }, timeoutMs);
+      timer.unref?.();
+
+      const onAbort = () => {
+        try { child.kill('SIGKILL'); } catch {}
+        finish(false, Buffer.concat(chunks).toString('utf8'));
+      };
+      context.signal?.addEventListener('abort', onAbort, { once: true });
+
+      child.stderr?.on('data', (c) => chunks.push(c));
+      child.on('error', () => finish(false, ''));
+      child.on('close', (code) => finish(code === 0, Buffer.concat(chunks).toString('utf8')));
+    });
+  }
+
   function dispose() {
     for (const child of activeChildren) {
       try {
@@ -733,6 +790,8 @@ export function createFfmpeg(context = {}) {
     extractThumbnail,
     renderCoverCard,
     transcodeAspectRatio,
+    applyAudioSpeed,
+    detectQualityMetrics,
     dispose,
   };
 }

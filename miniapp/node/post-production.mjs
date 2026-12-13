@@ -461,11 +461,18 @@ export function generateSrtDocument(input = []) {
   if (Array.isArray(input)) {
     cues = input;
   } else if (input && typeof input === 'object') {
-    cues = buildSubtitleCues({
-      shots: input.shots || [],
-      voiceText: input.voiceText || '',
-      totalDuration: input.totalDuration,
-    });
+    const shots = Array.isArray(input.shots) && input.shots.length
+      ? input.shots
+      : (input.voiceText ? [{ voiceover: String(input.voiceText) }] : []);
+    const totalDuration = Number(input.totalDuration ?? input.duration) || 0;
+    cues = buildSubtitleCues(
+      { ...input, shots },
+      {
+        totalDuration,
+        shotDurations: Array.isArray(input.shotDurations) ? input.shotDurations : [],
+        transitionDuration: Number(input.transitionDuration) || 0,
+      },
+    );
   }
   const list = cues.filter((c) => c && String(c.text || '').trim());
   if (!list.length) return '';

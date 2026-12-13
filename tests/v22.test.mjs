@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import { parseQcStderr, runVideoQc } from '../miniapp/node/qc.mjs';
 import { estimateBatchQuota } from '../miniapp/node/batch.mjs';
 import { createFfmpeg } from '../miniapp/node/ffmpeg.mjs';
+import { createStore } from '../miniapp/node/store.mjs';
 import { start } from '../miniapp/node/server.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -171,6 +172,18 @@ test('v2.2 批量矩阵配额预估、HTTP 接口、质检端点与 MCP 批次�
     const skuProj1 = (await fetch(`${base}/api/projects/${doneBatch2.items[0].projectId}`).then((r) => r.json())).project;
     assert.deepEqual(skuProj1.sellingPoints, ['显瘦收腰', '雪纺透气']);
 
+    const badSourceRes = await fetch(`${base}/api/batches`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'single_product_multi_scene',
+        sourceProjectId: 'proj_nonexistent_404',
+        sceneIds: ['drama'],
+        autoGenerate: false,
+      }),
+    });
+    assert.equal(badSourceRes.status, 404);
+
     const getBatchRpc = await mcp('tools/call', {
       name: 'commerce_get_batch',
       arguments: { batchId: batch2.id },
@@ -230,8 +243,104 @@ test('v2.2 批量矩阵配额预估、HTTP 接口、质检端点与 MCP 批次�
     const rerunQc = await fetch(`${base}/api/projects/${sourceId}/qc`, { method: 'POST' }).then((r) => r.json());
     assert.ok(['pass', 'warn'].includes(rerunQc.qcReport.status));
     assert.ok(rerunQc.qcReport.checkedAt);
+
+    // 6. autoGenerate: true batch execution with tier='real_cut'
+    const autoBatchRes = await fetch(`${base}/api/batches`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'multi_sku_template',
+        sceneId: 'apparel',
+        tier: 'real_cut',
+        autoGenerate: true,
+        realClips: [upRes.media],
+        postProduction: { subtitlesEnabled: false, badgeEnabled: false },
+        skus: [{ productName: '自动实拍批量测试款', sellingPoints: '剪裁利落、亲肤透气' }],
+      }),
+    });
+    assert.equal(autoBatchRes.status, 201);
+    const { batch: autoBatch } = await autoBatchRes.json();
+    let doneAuto = autoBatch;
+    for (let i = 0; i < 60 && doneAuto.status === 'running'; i += 1) {
+      await new Promise((r) => setTimeout(r, 150));
+      doneAuto = (await fetch(`${base}/api/batches/${autoBatch.id}`).then((r) => r.json())).batch;
+    }
+    assert.equal(doneAuto.status, 'completed');
+    assert.equal(doneAuto.completedCount, 1);
+    assert.ok(doneAuto.items[0].outputVideo?.id);
+    assert.ok(['pass', 'warn'].includes(doneAuto.items[0].qcStatus));
   } finally {
     await app.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('v2.2.3 批量引擎重启中断恢复（batchManager.restore）与失败项 retry', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'cvs-v22-restore-'));
+  let app2 = null;
+  try {
+    const storeDirect = createStore(dataDir);
+    await storeDirect.saveBatch({
+      id: 'batch_orphan_1',
+      title: '重启恢复测试批次',
+      mode: 'single_product_multi_scene',
+      tier: 'token_plan',
+      productionMode: 'single',
+      concurrency: 1,
+      autoGenerate: false,
+      status: 'running',
+      totalCount: 1,
+      completedCount: 0,
+      failedCount: 0,
+      items: [
+        {
+          itemId: 'item_orphan_1',
+          label: '测试款 · 短剧',
+          sceneId: 'drama',
+          productName: '测试款',
+          projectId: null,
+          jobId: null,
+          status: 'running',
+          outputVideo: null,
+          qcStatus: null,
+          error: null,
+          projectInput: { sceneId: 'drama', productName: '测试款' },
+        },
+      ],
+    });
+
+    app2 = await start({
+      pluginId: 'commerce-video-studio',
+      pluginRoot: process.cwd(),
+      dataDir,
+      listen: { host: '127.0.0.1', port: 0 },
+      logger: { info() {}, warn() {}, error() {} },
+      agent: null,
+    });
+    const base2 = `http://127.0.0.1:${app2.port}`;
+
+    const restored = (await fetch(`${base2}/api/batches/batch_orphan_1`).then((r) => r.json())).batch;
+    assert.equal(restored.status, 'failed');
+    assert.equal(restored.failedCount, 1);
+    assert.equal(restored.items[0].status, 'failed');
+
+    const retryRes = await fetch(`${base2}/api/batches/batch_orphan_1/retry`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(retryRes.status, 200);
+
+    let afterRetry = (await retryRes.json()).batch;
+    for (let i = 0; i < 30 && afterRetry.status === 'running'; i += 1) {
+      await new Promise((r) => setTimeout(r, 80));
+      afterRetry = (await fetch(`${base2}/api/batches/batch_orphan_1`).then((r) => r.json())).batch;
+    }
+    assert.equal(afterRetry.status, 'completed');
+    assert.equal(afterRetry.completedCount, 1);
+    assert.equal(afterRetry.failedCount, 0);
+  } finally {
+    if (app2) await app2.dispose();
     await rm(dataDir, { recursive: true, force: true });
   }
 });

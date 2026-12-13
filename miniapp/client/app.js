@@ -1695,9 +1695,14 @@ function renderStep2(container, proj) {
 
   document.getElementById('previewVoiceBtn')?.addEventListener('click', async () => {
     if (state.busyAction) return;
+    const previewBtn = document.getElementById('previewVoiceBtn');
     const sampleText = (collectShots()[0]?.voiceover || proj.productName || '欢迎试听当前带货配音效果').slice(0, 80);
+    const voiceSpeed = Number(document.getElementById('ppVoiceSpeed')?.value || 1.0);
     state.busyAction = 'tts_preview';
-    render();
+    if (previewBtn) {
+      previewBtn.disabled = true;
+      previewBtn.textContent = '正在合成试听...';
+    }
     try {
       const data = await apiFetch('/api/tts/preview', {
         method: 'POST',
@@ -1708,11 +1713,9 @@ function renderStep2(container, proj) {
           voiceId: proj.voiceId,
           voiceEmotion: proj.voiceEmotion,
           emotion: proj.voiceEmotion,
-          voiceSpeed: Number(document.getElementById('ppVoiceSpeed')?.value || 1.0),
+          voiceSpeed,
         }),
       });
-      state.busyAction = '';
-      render();
       const audioEl = document.getElementById('voicePreviewAudio');
       if (audioEl && data?.audio?.url) {
         audioEl.src = data.audio.url;
@@ -1721,9 +1724,13 @@ function renderStep2(container, proj) {
       }
       toast('音色试听已生成');
     } catch (err) {
-      state.busyAction = '';
-      render();
       toast(err.message, 'error');
+    } finally {
+      state.busyAction = '';
+      if (previewBtn) {
+        previewBtn.disabled = false;
+        previewBtn.textContent = '🔊 试听当前口播音色';
+      }
     }
   });
 
@@ -2421,6 +2428,7 @@ function connectEvents() {
     const payload = JSON.parse(e.data);
     const prevVideoUrl = state.currentProject?.outputVideo?.url || '';
     upsertProject(payload.project);
+    updateWorksBadge();
     if (state.tab === 'workspace' && state.currentProject?.id === payload.project?.id) {
       if ((state.step === 1 || state.step === 2 || state.step === 3) && isEditingWorkspaceForm()) {
         return;

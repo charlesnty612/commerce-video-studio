@@ -173,6 +173,14 @@ test('v2.3.2 AI + Real mixed multi-shot timeline: attach real clip via REST & MC
     const pid = created.project.id;
     assert.equal(created.project.shots.length, 3);
 
+    // Reject non-video media on attach
+    const badAttach = await fetch(`${base}/api/projects/${pid}/shots/shot_1/clip`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mediaId: imgUp.media.id }),
+    });
+    assert.equal(badAttach.status, 400);
+
     // 1) Attach real clip to shot_1 via REST
     const attachRest = await fetch(`${base}/api/projects/${pid}/shots/shot_1/clip`, {
       method: 'POST',
@@ -224,6 +232,146 @@ test('v2.3.2 AI + Real mixed multi-shot timeline: attach real clip via REST & MC
     assert.equal(projAfter.shots[2].clipMedia.id, realUp2.media.id);
 
     const videoRes = await fetch(`${base}${projAfter.outputVideo.url}`);
+    assert.equal(videoRes.status, 200);
+    const videoBytes = Buffer.from(await videoRes.arrayBuffer());
+    assert.equal(videoBytes.subarray(4, 8).toString('latin1'), 'ftyp');
+  } finally {
+    await handle.dispose();
+    mockCdn.close();
+    await rm(tempRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('v2.3.3 All-real multi-shot timeline skips ALL cloud image upload & video submission APIs', async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), 'cvs-v23-allreal-'));
+  const dataDir = join(tempRoot, 'data');
+  const fixtureDir = join(tempRoot, 'fixtures');
+  await mkdir(fixtureDir, { recursive: true });
+
+  const realClipPath = join(fixtureDir, 'real_shot.mp4');
+  const voicePath = join(fixtureDir, 'voice.mp3');
+  await Promise.all([
+    runFfmpeg(['-y', '-f', 'lavfi', '-i', 'color=c=0x16a34a:s=360x640:d=1.2:r=24', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', realClipPath]),
+    runFfmpeg(['-y', '-f', 'lavfi', '-i', 'sine=frequency=480:duration=2', '-c:a', 'libmp3lame', voicePath]),
+  ]);
+  const realClipBytes = await readFile(realClipPath);
+  const voiceBytes = await readFile(voicePath);
+  const iconPngBytes = await readFile(join(PLUGIN_ROOT, 'icon.png'));
+
+  const mockCdn = createServer((req, res) => {
+    const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (reqUrl.pathname === '/voice.mp3') {
+      res.writeHead(200, { 'content-type': 'audio/mpeg' });
+      return res.end(voiceBytes);
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => mockCdn.listen(0, '127.0.0.1', r));
+  const cdnBase = `http://127.0.0.1:${mockCdn.address().port}`;
+
+  let uploadCalls = 0;
+  let submitCalls = 0;
+  const mockTools = [
+    { name: 'matrix__upload_temp_url', toolRef: 'ref_upload', provider: 'matrix' },
+    { name: 'matrix__submit_video_generation', toolRef: 'ref_vid_sub', provider: 'matrix' },
+    { name: 'matrix__query_video_generation', toolRef: 'ref_vid_qry', provider: 'matrix' },
+    { name: 'matrix__synthesize_speech', toolRef: 'ref_tts', provider: 'matrix' },
+    { name: 'matrix__batch_text_to_music', toolRef: 'ref_music', provider: 'matrix' },
+  ];
+
+  const handle = await start({
+    pluginId: 'commerce-video-studio',
+    pluginRoot: PLUGIN_ROOT,
+    dataDir,
+    listen: { host: '127.0.0.1', port: 0 },
+    logger: { info() {}, warn() {}, error() {} },
+    connector: {
+      async list() {
+        return { tools: mockTools, partial: false };
+      },
+      async call(ref) {
+        if (ref === 'ref_upload') {
+          uploadCalls += 1;
+          throw new Error('全实拍多镜时间线绝不能调用 upload_temp_url');
+        }
+        if (ref === 'ref_vid_sub') {
+          submitCalls += 1;
+          throw new Error('全实拍多镜时间线绝不能调用 submit_video_generation');
+        }
+        if (ref === 'ref_tts') {
+          return { kind: 'connector', value: { code: 0, success_items: [{ url: `${cdnBase}/voice.mp3` }] } };
+        }
+        if (ref === 'ref_music') {
+          return { kind: 'connector', value: { code: 0, success_items: [] } };
+        }
+        throw new Error(`Unexpected tool ref ${ref}`);
+      },
+    },
+  });
+
+  try {
+    const base = `http://127.0.0.1:${handle.port}`;
+    const imgUp = await (await fetch(`${base}/api/media/upload?filename=item.png&kind=image`, {
+      method: 'POST',
+      body: iconPngBytes,
+    })).json();
+    const realUp1 = await (await fetch(`${base}/api/media/upload?filename=r1.mp4&kind=video`, {
+      method: 'POST',
+      body: realClipBytes,
+    })).json();
+    const realUp2 = await (await fetch(`${base}/api/media/upload?filename=r2.mp4&kind=video`, {
+      method: 'POST',
+      body: realClipBytes,
+    })).json();
+    const realUp3 = await (await fetch(`${base}/api/media/upload?filename=r3.mp4&kind=video`, {
+      method: 'POST',
+      body: realClipBytes,
+    })).json();
+
+    const created = await (await fetch(`${base}/api/projects`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sceneId: 'drama',
+        productName: '全实拍多镜商品',
+        productionMode: 'multi_shot',
+        productMedia: [imgUp.media],
+      }),
+    })).json();
+    const pid = created.project.id;
+    assert.equal(created.project.shots.length, 3);
+
+    for (const [shotId, media] of [['shot_1', realUp1.media], ['shot_2', realUp2.media], ['shot_3', realUp3.media]]) {
+      const r = await fetch(`${base}/api/projects/${pid}/shots/${shotId}/clip`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ mediaId: media.id }),
+      });
+      assert.equal(r.status, 200);
+    }
+
+    const genRes = await (await fetch(`${base}/api/projects/${pid}/generate-video`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ tier: 'token_plan', productionMode: 'multi_shot' }),
+    })).json();
+    const jobId = genRes.job.id;
+
+    let finalJob = null;
+    for (let i = 0; i < 80; i += 1) {
+      await new Promise((r) => setTimeout(r, 150));
+      const jr = await (await fetch(`${base}/api/jobs/${jobId}`)).json();
+      finalJob = jr.job;
+      if (finalJob?.status === 'completed' || finalJob?.status === 'failed') break;
+    }
+    assert.equal(finalJob.status, 'completed', `All-real multi-shot job failed: ${finalJob?.error}`);
+    assert.equal(uploadCalls, 0, '全实拍多镜不应触发任何云端图片上传');
+    assert.equal(submitCalls, 0, '全实拍多镜不应触发任何云端视频生成提交');
+    assert.ok(finalJob.outputVideo?.url?.startsWith('/api/media/'));
+    assert.ok(finalJob.qcReport && typeof finalJob.qcReport.score === 'number');
+
+    const videoRes = await fetch(`${base}${finalJob.outputVideo.url}`);
     assert.equal(videoRes.status, 200);
     const videoBytes = Buffer.from(await videoRes.arrayBuffer());
     assert.equal(videoBytes.subarray(4, 8).toString('latin1'), 'ftyp');

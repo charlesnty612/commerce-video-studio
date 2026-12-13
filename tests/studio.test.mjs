@@ -2231,6 +2231,8 @@ test('12. v2.1 仅重渲后期 + 多画幅转码 + TTS 试听 + 零依赖 ZIP �
     totalDuration: 4,
   });
   assert.ok(srt.includes(' --> ') && srt.includes('00:00:0'));
+  assert.ok(srt.includes('00:00:03,'), `SRT 应该严格在 4s 内结束，实际：\n${srt}`);
+  assert.ok(!srt.includes('00:00:07,'), `SRT 不应回退为 8s 默认时长，实际：\n${srt}`);
   assert.ok(srt.includes('夏天防晒不搓泥！'));
 
   const zipBuf = createZipBuffer([
@@ -2257,7 +2259,7 @@ test('12. v2.1 仅重渲后期 + 多画幅转码 + TTS 试听 + 零依赖 ZIP �
   const voiceBytes = await readFile(voiceWav);
 
   const mockCdn = createServer((req, res) => {
-    if (req.url === '/voice.wav') {
+    if (req.url === '/voice.wav' || req.url === '/bgm.wav') {
       res.writeHead(200, { 'content-type': 'audio/wav', connection: 'close' });
       return res.end(voiceBytes);
     }
@@ -2265,14 +2267,17 @@ test('12. v2.1 仅重渲后期 + 多画幅转码 + TTS 试听 + 零依赖 ZIP �
     res.end();
   });
   let handle = null;
+  let ff = null;
   try {
     await new Promise((resolve) => mockCdn.listen(0, '127.0.0.1', resolve));
     const cdnBase = `http://127.0.0.1:${mockCdn.address().port}`;
 
     let videoCalls = 0;
     let ttsCalls = 0;
+    let musicCalls = 0;
     const mockTools = [
       { name: 'matrix__synthesize_speech', toolRef: 'ref_tts', provider: 'matrix' },
+      { name: 'matrix__batch_text_to_music', toolRef: 'ref_music', provider: 'matrix' },
       { name: 'matrix__generate_video', toolRef: 'ref_video', provider: 'matrix' },
     ];
     const context = {
@@ -2289,6 +2294,10 @@ test('12. v2.1 仅重渲后期 + 多画幅转码 + TTS 试听 + 零依赖 ZIP �
           if (ref === 'ref_tts') {
             ttsCalls += 1;
             return { kind: 'connector', value: { code: 0, success_items: [{ url: `${cdnBase}/voice.wav` }] } };
+          }
+          if (ref === 'ref_music') {
+            musicCalls += 1;
+            return { kind: 'connector', value: { code: 0, success_items: [{ url: `${cdnBase}/bgm.wav` }] } };
           }
           if (ref === 'ref_video') {
             videoCalls += 1;
@@ -2356,24 +2365,30 @@ test('12. v2.1 仅重渲后期 + 多画幅转码 + TTS 试听 + 零依赖 ZIP �
       ],
     }));
 
-    // 1) TTS Preview endpoint
+    ff = createFfmpeg();
+
+    // 1) TTS Preview endpoint with 1.25x speed
     const previewRes = await fetch(`${base}/api/tts/preview`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ projectId: proj.id, text: '试听一句带货口播', voiceSpeed: 1.15 }),
+      body: JSON.stringify({ projectId: proj.id, text: '试听一句带货口播', voiceSpeed: 1.25 }),
     });
     const previewJson = await previewRes.json();
     assert.equal(previewRes.status, 200);
     assert.equal(previewJson.ok, true);
     assert.ok(previewJson.audio?.url);
     assert.equal(ttsCalls, 1);
+    const previewMeta = await createMediaStore(dataDir).getMeta(previewJson.audio.id);
+    const previewInfo = await ff.probe(previewMeta.filePath);
+    assert.ok(previewInfo.duration > 1.0 && previewInfo.duration < 1.65, `1.25x 语速试听时长应缩短，实际 ${previewInfo.duration}`);
 
-    // 2) Rerender Post-Production WITHOUT invoking cloud AI video
+    // 2) Rerender Post-Production WITHOUT invoking cloud AI video (reuse seeded voice, no BGM yet)
     const rerenderRes = await fetch(`${base}/api/projects/${proj.id}/rerender-post`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         postProduction: { subtitleStyle: 'yellow_stroke', voiceSpeed: 1.15, normalizeLoudness: true, badgeText: '爆款直降' },
+        includeBgm: false,
         reSynthesizeVoice: false,
       }),
     });
@@ -2399,16 +2414,40 @@ test('12. v2.1 仅重渲后期 + 多画幅转码 + TTS 试听 + 零依赖 ZIP �
     };
     const doneJob1 = await waitRerenderDone(rerenderJson.job.id);
     assert.ok(doneJob1.status === 'completed' || doneJob1.status === 'succeeded', `job1 failed: ${doneJob1.error}`);
+    assert.equal(ttsCalls, 1, '复用已合成口播时不应再次调用 TTS');
+    assert.equal(musicCalls, 0);
+    const out1Meta = await createMediaStore(dataDir).getMeta(doneJob1.outputVideo.id);
+    const out1Info = await ff.probe(out1Meta.filePath);
+    assert.equal(out1Info.audioSampleRate, 44100, `开启 loudnorm 后输出音频采样率仍应为 44100Hz，实际 ${out1Info.audioSampleRate}`);
 
-    // MCP commerce_rerender_post
+    // Toggle includeBgm=true while reusing voice: BGM must still be generated!
+    const bgmRes = await fetch(`${base}/api/projects/${proj.id}/rerender-post`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ includeBgm: true, reSynthesizeVoice: false }),
+    });
+    const bgmJson = await bgmRes.json();
+    assert.equal(bgmRes.status, 200);
+    const doneJobBgm = await waitRerenderDone(bgmJson.job.id);
+    assert.ok(doneJobBgm.status === 'completed' || doneJobBgm.status === 'succeeded', `jobBgm failed: ${doneJobBgm.error}`);
+    assert.equal(ttsCalls, 1, '开启 BGM 时仍可复用已合成口播');
+    assert.equal(musicCalls, 1, '复用口播但尚无 BGM 时必须补生成背景音乐');
+
+    // MCP commerce_rerender_post changing voiceId & voiceEmotion MUST trigger re-TTS
     const rerenderMcp = await mcp('tools/call', {
       name: 'commerce_rerender_post',
-      arguments: { projectId: proj.id, postProduction: { subtitleStyle: 'clean_white' } },
+      arguments: {
+        projectId: proj.id,
+        voiceId: 'female-shaonv',
+        voiceEmotion: 'excited',
+        postProduction: { subtitleStyle: 'clean_white' },
+      },
     });
     assert.ok(!rerenderMcp.result.isError, JSON.stringify(rerenderMcp));
     assert.equal(rerenderMcp.result.structuredContent.projectId, proj.id);
     const doneJob2 = await waitRerenderDone(rerenderMcp.result.structuredContent.jobId);
     assert.ok(doneJob2.status === 'completed' || doneJob2.status === 'succeeded', `job2 failed: ${doneJob2.error}`);
+    assert.equal(ttsCalls, 2, '切换音色/情绪后必须重新调用 TTS 合成');
     assert.equal(videoCalls, 0);
 
     // 3) Multi-platform aspect ratio transcode (1:1 & 16:9)
@@ -2421,9 +2460,7 @@ test('12. v2.1 仅重渲后期 + 多画幅转码 + TTS 试听 + 零依赖 ZIP �
     assert.equal(transcodeRes.status, 200);
     assert.equal(transcodeJson.ok, true);
     assert.equal(transcodeJson.ratioExport.ratio, '1:1');
-    const ff = createFfmpeg();
-    const mediaStoreDirect = createMediaStore(dataDir);
-    const sqMeta = await mediaStoreDirect.getMeta(transcodeJson.ratioExport.video.id);
+    const sqMeta = await createMediaStore(dataDir).getMeta(transcodeJson.ratioExport.video.id);
     const sqInfo = await ff.probe(sqMeta.filePath);
     assert.equal(sqInfo.width, 1024);
     assert.equal(sqInfo.height, 1024);
@@ -2454,6 +2491,7 @@ test('12. v2.1 仅重渲后期 + 多画幅转码 + TTS 试听 + 零依赖 ZIP �
     assert.ok(bundleMcp.result.structuredContent.downloadPath.includes('/export-bundle'));
     assert.ok(bundleMcp.result.structuredContent.entryNames.includes('subtitles.srt'));
   } finally {
+    ff?.dispose();
     if (handle) await handle.dispose();
     mockCdn.close();
     await rm(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 120 }).catch(() => {});
