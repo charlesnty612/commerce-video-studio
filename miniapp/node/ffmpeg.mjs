@@ -29,8 +29,8 @@ const SAFE_XFADE_TRANSITIONS = new Set(['fade', 'wipeleft', 'wiperight', 'slidel
 export function escapeFilterPath(filePath) {
   return String(filePath ?? '')
     .replace(/\\/g, '/')
-    .replace(/:/g, '\\:')
-    .replace(/'/g, "\\'");
+    .replace(/'/g, "'\\\\\\''")
+    .replace(/:/g, '\\:');
 }
 
 /**
@@ -139,15 +139,20 @@ function appendAudioMixFilters(filterParts, { voiceIdx, bgmIdx, bgmDucking = tru
   return null;
 }
 
+export function canApplyXfade({ clipDurations = [], transition = 'fade', transitionDuration = 0.35, hasXfade = false } = {}) {
+  const td = Math.max(0.15, Math.min(1.0, Number(transitionDuration) || 0.35));
+  return Array.isArray(clipDurations)
+    && clipDurations.length > 1
+    && transition !== 'none'
+    && SAFE_XFADE_TRANSITIONS.has(transition)
+    && Boolean(hasXfade)
+    && clipDurations.every((d) => Number.isFinite(d) && d >= td * 2 + 0.35);
+}
+
 /** 构造多段视频拼接或 xfade 转场链，返回输出流标签。 */
 function appendVideoConcatOrXfade(filterParts, { vTags, clipDurations = [], transition = 'fade', transitionDuration = 0.35, hasXfade = false }) {
   const td = Math.max(0.15, Math.min(1.0, Number(transitionDuration) || 0.35));
-  const canXfade = vTags.length > 1
-    && transition !== 'none'
-    && SAFE_XFADE_TRANSITIONS.has(transition)
-    && hasXfade
-    && clipDurations.length === vTags.length
-    && clipDurations.every((d) => Number.isFinite(d) && d >= td * 2 + 0.35);
+  const canXfade = canApplyXfade({ clipDurations, transition, transitionDuration: td, hasXfade });
 
   if (!canXfade) {
     filterParts.push(`${vTags.join('')}concat=n=${vTags.length}:v=1:a=0[vconcat]`);
