@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { autoFixComplianceText, checkComplianceText, loadComplianceRules } from './compliance.mjs';
+import { autoFixComplianceText, checkComplianceText, loadComplianceRules, normalizePlatform } from './compliance.mjs';
 import {
   buildCreativePitches,
   buildDeterministicProductDna,
@@ -287,7 +287,8 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
 
   async function evaluateCompliance(project) {
     const rules = await loadComplianceRules(context.pluginRoot);
-    return checkComplianceText(buildCombinedScriptText(project), rules);
+    const platform = normalizePlatform(project?.targetPlatform || 'douyin');
+    return checkComplianceText(buildCombinedScriptText(project), rules, { platform });
   }
 
   async function createProject(input = {}) {
@@ -324,6 +325,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       targetAudience,
       duration: Number(input.duration) || preset?.duration || scene.defaultDuration || 6,
       ratio: input.ratio || scene.defaultRatio || '9:16',
+      targetPlatform: normalizePlatform(input.targetPlatform || 'douyin'),
       style: input.style || scene.defaultStyle || '真实种草',
       tier: input.tier || scene.defaultTier || 'token_plan',
       voiceId: input.voiceId || 'male-qn-qingse',
@@ -425,28 +427,47 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     const project = await store.getProject(projectId);
     if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
 
-    const media = project.productMedia?.[0];
+    const mediaList = (project.productMedia || []).slice(0, 3);
+    const media = mediaList[0];
     if (!media) throw Object.assign(new Error('请先上传至少 1 张商品图片'), { code: 'INVALID_ARGUMENTS' });
 
-    const localMeta = await mediaStore.getMeta(media.id);
-    if (!localMeta) throw Object.assign(new Error('找不到商品图片文件'), { code: 'NOT_FOUND' });
+    const resolvedMetas = [];
+    for (const item of mediaList) {
+      const localMeta = await mediaStore.getMeta(item.id);
+      if (localMeta) resolvedMetas.push({ item, localMeta });
+    }
+    if (!resolvedMetas.length) throw Object.assign(new Error('找不到商品图片文件'), { code: 'NOT_FOUND' });
 
-    let visionDescription = '';
+    let visionNotes = [];
     const canRemoteUnderstand = await uploader.available();
     if (canRemoteUnderstand) {
-      try {
-        const uploaded = await uploader.upload(localMeta.filePath);
-        if (uploaded?.url) {
-          const val = await matrix.understandImage({
-            url: uploaded.url,
-            prompt: '请识别这是什么商品，并用中文简述商品名称、外观颜色/材质、3个最核心的卖点以及适合什么人群购买。',
-          });
-          visionDescription = describeMatrixText(val);
-        }
-      } catch (err) {
-        context.logger?.warn?.('analyze_product_vision_fallback', { message: err?.message });
-      }
+      const settled = await Promise.allSettled(
+        resolvedMetas.map(async ({ item, localMeta }, idx) => {
+          const uploaded = await uploader.upload(localMeta.filePath);
+          if (!uploaded?.url) return null;
+          const prompt = idx === 0
+            ? '请识别这是什么商品，并用中文简述商品名称、外观颜色/材质、3个最核心的卖点以及适合什么人群购买。'
+            : `这是同一商品的第 ${idx + 1} 张细节/多角度图片，请补充说明材质质感、包装/Logo 细节、使用场景或与主图互补的卖点。`;
+          const val = await matrix.understandImage({ url: uploaded.url, prompt });
+          const desc = describeMatrixText(val);
+          return desc ? { idx, mediaId: item.id, filename: item.filename, description: desc } : null;
+        }),
+      );
+      visionNotes = settled
+        .map((r, idx) => {
+          if (r.status === 'rejected') {
+            context.logger?.warn?.('analyze_product_vision_fallback', { index: idx, message: r.reason?.message });
+            return null;
+          }
+          return r.value;
+        })
+        .filter(Boolean)
+        .sort((a, b) => a.idx - b.idx)
+        .map(({ mediaId, filename, description }) => ({ mediaId, filename, description }));
     }
+    const visionDescription = visionNotes.length > 1
+      ? visionNotes.map((n, i) => `图${i + 1}(${n.filename})：${n.description}`).join('\n')
+      : (visionNotes[0]?.description || '');
 
     const scenes = await loadScenes();
     const sceneListHint = scenes.map((s) => `${s.id}(${s.name})`).join('、');
@@ -460,9 +481,9 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     });
 
     const agentPrompt = [
-      '你是经验丰富的短视频带货选品与视觉编导，请基于下面的商品线索输出「Product DNA」，严格返回 JSON 对象，不要任何 markdown 解释：',
-      `文件名：${media.filename}`,
-      visionDescription ? `图片视觉识别结果：${visionDescription}` : '暂未获取云端识图，请结合已有线索合理推断。',
+      '你是经验丰富的短视频带货选品与视觉编导，请基于下面的多图商品线索输出「Product DNA」，严格返回 JSON 对象，不要任何 markdown 解释：',
+      `商品图列表（共 ${resolvedMetas.length} 张）：${resolvedMetas.map((x) => x.item.filename).join('、')}`,
+      visionDescription ? `多图视觉识别结果：\n${visionDescription}` : '暂未获取云端识图，请结合已有线索合理推断。',
       project.productName ? `用户已填商品名：${project.productName}` : '',
       `可选场景 ID：${sceneListHint}`,
       '输出 JSON 字段：'
@@ -502,17 +523,56 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
 
     const creativePitches = buildCreativePitches(productDna, scenes);
     const currentScene = scenes.find((s) => s.id === project.sceneId) ?? scenes[0];
+    const complianceRules = await loadComplianceRules(context.pluginRoot);
 
-    const updated = await store.updateProject(projectId, (cur) => ({
-      ...cur,
-      productName: productDna.productName,
-      sellingPoints: productDna.sellingPoints,
-      targetAudience: productDna.targetAudience,
-      productDna,
-      creativePitches,
-      title: `${productDna.productName} · ${currentScene.name}`,
-      aiAnalysisNote: visionDescription ? '已通过内置视觉模型识别商品图' : '已根据商品线索推断 Product DNA（可随时手动修改）',
-    }));
+    const updated = await store.updateProject(projectId, (cur) => {
+      const sceneForCur = scenes.find((s) => s.id === cur.sceneId) ?? currentScene;
+      const hasGeneratedClips = (cur.shots || []).some((s) => Boolean(s.clipMedia?.id));
+      let dynamicScriptPatch = {};
+      if (!hasGeneratedClips) {
+        const workflowChoice = pickWorkflowOption(sceneForCur, cur.workflowOptionId);
+        const productionMode = normalizeProductionMode(cur.productionMode) || 'single';
+        const dynamicBuilt = buildSceneWorkflowScript({
+          scene: sceneForCur,
+          workflowOptionId: workflowChoice?.id ?? '',
+          productionMode,
+          productName: productDna.productName,
+          sellingPoints: productDna.sellingPoints,
+          targetAudience: productDna.targetAudience,
+          productDna,
+        });
+        const paced = applyPacing(dynamicBuilt.shots);
+        dynamicScriptPatch = {
+          hooks: dynamicBuilt.hooks,
+          shots: paced.shots,
+          pacing: paced.pacing,
+          publishCopy: dynamicBuilt.publishCopy,
+        };
+      }
+
+      const next = {
+        ...cur,
+        ...dynamicScriptPatch,
+        productName: productDna.productName,
+        sellingPoints: productDna.sellingPoints,
+        targetAudience: productDna.targetAudience,
+        productDna,
+        creativePitches,
+        visionNotes,
+        title: `${productDna.productName} · ${sceneForCur.name}`,
+        aiAnalysisNote: visionNotes.length
+          ? `已通过内置视觉模型解读 ${visionNotes.length} 张商品图并同步动态脚本`
+          : '已根据商品线索推断 Product DNA（可随时手动修改）',
+      };
+      next.compliance = checkComplianceText(
+        buildCombinedScriptText(next),
+        complianceRules,
+        { platform: normalizePlatform(cur.targetPlatform || 'douyin') },
+      );
+      return next;
+    });
+    if (!updated) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
+
     emit('project.updated', { project: updated });
     return {
       project: updated,
@@ -520,6 +580,9 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       creativePitches,
       suggestedSceneId: productDna.recommendedSceneId,
       visionDescription,
+      visionNotes,
+      analyzedImageCount: visionNotes.length,
+      imageCount: resolvedMetas.length,
     };
   }
 
@@ -821,6 +884,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       ...project,
       ...patch,
       id: projectId,
+      targetPlatform: normalizePlatform(patch.targetPlatform || project.targetPlatform || 'douyin'),
       postProduction: normalizePostProduction({
         ...(project.postProduction || {}),
         ...(patch.postProduction && typeof patch.postProduction === 'object' ? patch.postProduction : {}),
@@ -862,18 +926,19 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     const project = await store.getProject(projectId);
     if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
     const rules = await loadComplianceRules(context.pluginRoot);
+    const platform = normalizePlatform(project.targetPlatform || 'douyin');
 
     const next = {
       ...project,
-      hooks: (project.hooks || []).map((h) => autoFixComplianceText(h, rules)),
+      hooks: (project.hooks || []).map((h) => autoFixComplianceText(h, rules, { platform })),
       shots: (project.shots || []).map((s) => ({
         ...s,
-        voiceover: autoFixComplianceText(s.voiceover, rules),
-        onScreenText: autoFixComplianceText(s.onScreenText, rules),
+        voiceover: autoFixComplianceText(s.voiceover, rules, { platform }),
+        onScreenText: autoFixComplianceText(s.onScreenText, rules, { platform }),
       })),
       publishCopy: {
         ...project.publishCopy,
-        title: autoFixComplianceText(project.publishCopy?.title || '', rules),
+        title: autoFixComplianceText(project.publishCopy?.title || '', rules, { platform }),
       },
     };
     const paced = applyPacing(next.shots);
@@ -2515,12 +2580,181 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     return withProjectStartLock(projectId, () => generateAbHookVariantsUnlocked(projectId, opts));
   }
 
+  const ASSET_TYPES = new Set(['product', 'model', 'brand']);
+
+  async function collectProtectedMediaIds({ excludeProjectId = '', excludeAssetId = '' } = {}) {
+    const [projects, assets] = await Promise.all([store.listProjects(), store.listAssets()]);
+    const protectedIds = new Set();
+    const addId = (id) => {
+      const clean = String(id || '').trim();
+      if (clean) protectedIds.add(clean);
+    };
+
+    for (const p of projects) {
+      if (!p || p.id === excludeProjectId) continue;
+      for (const m of (p.productMedia || [])) addId(m?.id);
+      addId(p.lockFrame?.id);
+      addId(p.endLockFrame?.id);
+      addId(p.referenceVideo?.id);
+      for (const c of (p.realClips || [])) addId(c?.id);
+      for (const s of (p.shots || [])) addId(s?.clipMedia?.id);
+      addId(p.outputVideo?.id);
+      addId(p.rawOutputVideo?.id);
+      addId(p.outputThumbnail?.id);
+      for (const v of (p.abVariants || [])) {
+        addId(v?.video?.id);
+        addId(v?.thumbnail?.id);
+      }
+    }
+
+    for (const a of assets) {
+      if (!a || a.id === excludeAssetId) continue;
+      const pl = a.payload || {};
+      for (const m of (pl.productMedia || [])) addId(m?.id);
+      addId(pl.lockFrame?.id);
+    }
+    return protectedIds;
+  }
+
+  async function cloneMediaItem(item, ownerTag) {
+    if (!item || typeof item !== 'object' || !item.id) return item ?? null;
+    const cloned = await mediaStore.cloneMedia(item.id, { projectId: ownerTag });
+    return cloned ? { ...item, ...cloned } : item;
+  }
+
+  async function deleteProject(projectId) {
+    const ok = await store.deleteProject(projectId);
+    if (ok) {
+      const protectedIds = await collectProtectedMediaIds({ excludeProjectId: projectId });
+      await mediaStore.deleteByProject(projectId, protectedIds).catch(() => {});
+    }
+    return ok;
+  }
+
+  async function listAssets(type = '') {
+    const clean = String(type || '').trim().toLowerCase();
+    return store.listAssets(ASSET_TYPES.has(clean) ? clean : '');
+  }
+
+  async function saveAsset(input = {}) {
+    const type = String(input.type || 'product').trim().toLowerCase();
+    if (!ASSET_TYPES.has(type)) {
+      throw Object.assign(new Error('资产类型仅支持 product / model / brand'), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
+    const sourceProject = input.projectId ? await store.getProject(input.projectId) : null;
+    const id = String(input.id || '').trim() || `asset_${type}_${Date.now().toString(36)}_${randomUUID().slice(0, 5)}`;
+    const assetOwner = `asset:${id}`;
+
+    let payload = {};
+    let defaultName = '';
+    if (type === 'product') {
+      const productName = String(input.productName ?? sourceProject?.productName ?? '').trim();
+      defaultName = productName || '未命名商品资产';
+      const rawMedia = Array.isArray(input.productMedia) ? input.productMedia : (sourceProject?.productMedia || []);
+      const rawLock = input.lockFrame ?? sourceProject?.lockFrame ?? null;
+      const clonedMedia = await Promise.all(rawMedia.map((m) => cloneMediaItem(m, assetOwner)));
+      const clonedLock = rawLock ? await cloneMediaItem(rawLock, assetOwner) : null;
+      payload = {
+        productName,
+        sellingPoints: Array.isArray(input.sellingPoints) ? input.sellingPoints : (sourceProject?.sellingPoints || []),
+        targetAudience: String(input.targetAudience ?? sourceProject?.targetAudience ?? '').trim(),
+        productMedia: clonedMedia.filter(Boolean),
+        productDna: input.productDna ?? sourceProject?.productDna ?? null,
+        lockFrame: clonedLock,
+      };
+    } else if (type === 'model') {
+      defaultName = String(input.name || input.modelName || '专属出镜人设').trim();
+      const rawLock = input.lockFrame ?? sourceProject?.lockFrame ?? null;
+      const clonedLock = rawLock ? await cloneMediaItem(rawLock, assetOwner) : null;
+      payload = {
+        voiceId: String(input.voiceId ?? sourceProject?.voiceId ?? 'male-qn-qingse').trim(),
+        voiceEmotion: String(input.voiceEmotion ?? sourceProject?.voiceEmotion ?? 'happy').trim(),
+        style: String(input.style ?? sourceProject?.style ?? '真实种草').trim(),
+        appearanceNotes: String(input.appearanceNotes ?? sourceProject?.modelAppearanceNotes ?? '').trim(),
+        lockFrame: clonedLock,
+      };
+    } else {
+      defaultName = String(input.name || input.brandName || '品牌视觉规范').trim();
+      payload = {
+        targetPlatform: normalizePlatform(input.targetPlatform || sourceProject?.targetPlatform || 'douyin'),
+        postProduction: normalizePostProduction(input.postProduction ?? sourceProject?.postProduction ?? {}),
+        hashtags: Array.isArray(input.hashtags) ? input.hashtags : (sourceProject?.publishCopy?.hashtags || []),
+      };
+    }
+
+    const saved = await store.saveAsset({
+      id,
+      type,
+      name: String(input.name || defaultName).trim(),
+      payload,
+    });
+    emit('assets.updated', { assets: await store.listAssets() });
+    return saved;
+  }
+
+  async function deleteAsset(assetId) {
+    const ok = await store.deleteAsset(assetId);
+    if (ok) {
+      const protectedIds = await collectProtectedMediaIds({ excludeAssetId: assetId });
+      await mediaStore.deleteByProject(`asset:${assetId}`, protectedIds).catch(() => {});
+      emit('assets.updated', { assets: await store.listAssets() });
+    }
+    return ok;
+  }
+
+  async function applyAssetToProject(projectId, assetId) {
+    const project = await store.getProject(projectId);
+    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
+    const asset = await store.getAsset(assetId);
+    if (!asset) throw Object.assign(new Error('资产不存在'), { code: 'NOT_FOUND' });
+
+    const p = asset.payload || {};
+    const patch = {};
+    if (asset.type === 'product') {
+      if (p.productName) {
+        patch.productName = p.productName;
+        const scenes = await loadScenes();
+        const sceneName = (scenes.find((s) => s.id === project.sceneId) ?? scenes[0])?.name || '带货';
+        patch.title = `${p.productName} · ${sceneName}`;
+      }
+      if (Array.isArray(p.sellingPoints) && p.sellingPoints.length) patch.sellingPoints = p.sellingPoints;
+      if (p.targetAudience) patch.targetAudience = p.targetAudience;
+      if (Array.isArray(p.productMedia) && p.productMedia.length) patch.productMedia = p.productMedia;
+      if (p.productDna) patch.productDna = p.productDna;
+      if (p.lockFrame) patch.lockFrame = p.lockFrame;
+    } else if (asset.type === 'model') {
+      if (p.voiceId) patch.voiceId = p.voiceId;
+      if (p.voiceEmotion) patch.voiceEmotion = p.voiceEmotion;
+      if (p.style) patch.style = p.style;
+      if (p.appearanceNotes) patch.modelAppearanceNotes = p.appearanceNotes;
+      if (p.lockFrame) patch.lockFrame = p.lockFrame;
+    } else if (asset.type === 'brand') {
+      if (p.targetPlatform) patch.targetPlatform = normalizePlatform(p.targetPlatform);
+      if (p.postProduction) {
+        patch.postProduction = normalizePostProduction({
+          ...(project.postProduction || {}),
+          ...p.postProduction,
+        });
+      }
+      if (Array.isArray(p.hashtags) && p.hashtags.length) {
+        patch.publishCopy = {
+          ...(project.publishCopy || {}),
+          hashtags: p.hashtags,
+        };
+      }
+    }
+
+    const updated = await updateScript(projectId, patch);
+    return { project: updated, asset };
+  }
+
   return {
     loadScenes,
     loadPresets,
     subscribeSse,
     emit,
     createProject,
+    deleteProject,
     analyzeProduct,
     applyCreativePitch,
     analyzeReferenceVideo,
@@ -2534,6 +2768,10 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     reorderShots,
     trimShot,
     generateAbHookVariants,
+    listAssets,
+    saveAsset,
+    deleteAsset,
+    applyAssetToProject,
     pollPendingJobsOnce,
     restore,
     dispose,

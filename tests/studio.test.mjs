@@ -456,7 +456,7 @@ test('5. Full HTTP, Media Range, Mock Matrix Pipeline (with real ffmpeg muxing),
     assert.equal(initRpc.result.serverInfo.name, 'commerce-video-studio');
 
     const toolsRpc = await mcpCall('tools/list');
-    assert.equal(toolsRpc.result.tools.length, 12);
+    assert.equal(toolsRpc.result.tools.length, 15);
 
     const listScenesRpc = await mcpCall('tools/call', { name: 'commerce_list_scenes', arguments: {} });
     assert.equal(listScenesRpc.result.structuredContent.scenes.length, 8);
@@ -1189,7 +1189,7 @@ test('7. v2.0 end-to-end: dual lock-frame FL2VA, multi-shot assembly with real f
     assert.equal(initRpc.result.serverInfo.version, '2.0.0');
 
     const toolsRpc = await mcp('tools/list');
-    assert.equal(toolsRpc.result.tools.length, 12);
+    assert.equal(toolsRpc.result.tools.length, 15);
     const toolNames = toolsRpc.result.tools.map((t) => t.name);
     assert.deepEqual(toolNames, [
       'commerce_list_scenes',
@@ -1204,6 +1204,9 @@ test('7. v2.0 end-to-end: dual lock-frame FL2VA, multi-shot assembly with real f
       'commerce_regenerate_shot',
       'commerce_edit_shots',
       'commerce_generate_ab_variants',
+      'commerce_list_assets',
+      'commerce_save_asset',
+      'commerce_apply_asset',
     ]);
 
     const analyzeRpc = await mcp('tools/call', { name: 'commerce_analyze_product', arguments: { projectId: pidA } });
@@ -1943,6 +1946,263 @@ test('10. Phase 2: shot reorder, trimStart/trimEnd FFmpeg assembly, multi-Hook A
   } finally {
     await handle.dispose();
     mockAudioServer.close();
+    await rm(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 120 }).catch(() => {});
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* Test 11 — 阶段三：可复用资产库、多图视觉驱动脚本、分平台合规规则    */
+/* ------------------------------------------------------------------ */
+
+test('11. Phase 3: reusable asset library, multi-image vision analysis & platform-segmented compliance', async () => {
+  // 11.1 Platform-segmented compliance rules
+  const rules = await loadComplianceRules(PLUGIN_ROOT);
+  const xhsText = '姐妹们直接评论区扣1，点击小黄车入手！';
+  const xhsReport = checkComplianceText(xhsText, rules, { platform: 'xiaohongshu' });
+  const douyinReport = checkComplianceText(xhsText, rules, { platform: 'douyin' });
+  assert.equal(xhsReport.platform, 'xiaohongshu');
+  assert.equal(xhsReport.passed, false);
+  assert.ok(xhsReport.hits.some((h) => h.word.includes('评论区扣1') || h.word.includes('点击小黄车')));
+  assert.equal(douyinReport.passed, true, '小红书专属敏感词不应在抖音规则下误报');
+
+  const channelsText = '这款抖音同款假一赔十，放心买！';
+  const channelsReport = checkComplianceText(channelsText, rules, { platform: 'channels' });
+  assert.equal(channelsReport.passed, false);
+  const channelsFixed = autoFixComplianceText(channelsText, rules, { platform: 'channels' });
+  assert.equal(checkComplianceText(channelsFixed, rules, { platform: 'channels' }).passed, true);
+
+  // P1 non-contradiction: global redirect fix under xiaohongshu must not re-introduce '小黄车'
+  const xhsRedirectFixed = autoFixComplianceText('加微信领福利', rules, { platform: 'xiaohongshu' });
+  assert.ok(!xhsRedirectFixed.includes('小黄车'), `小红书合规修复不应替换为小黄车: ${xhsRedirectFixed}`);
+  assert.equal(checkComplianceText(xhsRedirectFixed, rules, { platform: 'xiaohongshu' }).passed, true);
+
+  // 11.2 Full HTTP + MCP integration: multi-image vision + asset library CRUD & apply
+  const tempRoot = await mkdtemp(join(tmpdir(), 'cvs-phase3-'));
+  const dataDir = join(tempRoot, 'data');
+  let understoodUrls = [];
+
+  const mockCdn = createServer(async (req, res) => {
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (u.pathname === '/upload' && req.method === 'POST') {
+      for await (const _ of req) { /* drain */ }
+      res.writeHead(200);
+      return res.end('ok');
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => mockCdn.listen(0, '127.0.0.1', r));
+  const cdnBase = `http://127.0.0.1:${mockCdn.address().port}`;
+
+  const mockTools = [
+    { name: 'matrix__upload_temp_url', toolRef: 'ref_upload', provider: 'matrix' },
+    { name: 'matrix__describe_images', toolRef: 'ref_img_understand', provider: 'matrix' },
+  ];
+  const context = {
+    pluginId: 'commerce-video-studio',
+    pluginRoot: PLUGIN_ROOT,
+    dataDir,
+    listen: { host: '127.0.0.1', port: 0 },
+    logger: { info() {}, warn() {}, error() {} },
+    connector: {
+      async list() {
+        return { tools: mockTools, partial: false };
+      },
+      async call(ref, args) {
+        if (ref === 'ref_upload') {
+          return {
+            kind: 'connector',
+            value: {
+              code: 0,
+              upload_host: `${cdnBase}/upload`,
+              temp_url: `${cdnBase}/uploaded/${args.filename}`,
+              fields: { token: 'mock' },
+            },
+          };
+        }
+        if (ref === 'ref_img_understand') {
+          const url = Array.isArray(args.image_urls) ? args.image_urls[0] : (args.image_url || args.url || '');
+          understoodUrls.push(url);
+          return {
+            kind: 'connector',
+            value: { code: 0, description: `识别角度${understoodUrls.length}：冰感防晒衣，轻薄透气冰丝面料，带隐藏防晒帽檐` },
+          };
+        }
+        throw new Error(`unexpected toolRef: ${ref}`);
+      },
+    },
+  };
+
+  const handle = await start(context);
+  const base = `http://127.0.0.1:${handle.port}`;
+
+  try {
+    const bootRes = await fetch(`${base}/api/bootstrap`);
+    const boot = await bootRes.json();
+    assert.ok(Array.isArray(boot.assets));
+    assert.ok(Array.isArray(boot.compliancePlatforms) && boot.compliancePlatforms.length >= 4);
+
+    // Create project A with 2 product images and run multi-image analyze-product
+    const pARes = await fetch(`${base}/api/projects`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sceneId: 'apparel',
+        productName: '冰感防晒衣',
+        targetPlatform: 'xiaohongshu',
+        postProduction: { subtitleStyle: 'clean_white', badgeText: 'UPF50+冰感' },
+      }),
+    });
+    const { project: projA } = await pARes.json();
+    assert.equal(projA.targetPlatform, 'xiaohongshu');
+
+    const iconBytes = await readFile(join(PLUGIN_ROOT, 'icon.png'));
+    const uploadedImgs = [];
+    for (const fname of ['front.png', 'detail.png']) {
+      const up = await fetch(`${base}/api/media/upload?kind=image&filename=${fname}&projectId=${projA.id}`, {
+        method: 'POST',
+        headers: { 'content-type': 'image/png' },
+        body: iconBytes,
+      });
+      const { media } = await up.json();
+      uploadedImgs.push(media);
+    }
+    await fetch(`${base}/api/projects/${projA.id}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ productMedia: uploadedImgs }),
+    });
+
+    const analyzeRes = await fetch(`${base}/api/projects/${projA.id}/analyze-product`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(analyzeRes.status, 200);
+    const analyzed = await analyzeRes.json();
+    assert.equal(analyzed.analyzedImageCount, 2, '多图识图应覆盖 2 张商品图');
+    assert.equal(understoodUrls.length, 2);
+    assert.ok(analyzed.visionDescription.includes('图1') && analyzed.visionDescription.includes('图2'));
+    assert.ok(analyzed.project.shots.length >= 1);
+
+    // Save product & brand assets via REST and MCP, then apply to Project B
+    const saveProdAssetRes = await fetch(`${base}/api/assets`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ type: 'product', projectId: projA.id, name: '冰感防晒衣主推款' }),
+    });
+    const { asset: prodAsset } = await saveProdAssetRes.json();
+    assert.equal(prodAsset.type, 'product');
+    assert.equal(prodAsset.payload.productName, '冰感防晒衣');
+
+    const mcp = async (method, params = {}, id = 1) => {
+      const r = await fetch(`${base}/mcp/commerce`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+      });
+      return r.json();
+    };
+    const saveBrandMcp = await mcp('tools/call', {
+      name: 'commerce_save_asset',
+      arguments: { type: 'brand', projectId: projA.id, name: '小红书高质感品牌规范' },
+    });
+    assert.ok(!saveBrandMcp.result.isError);
+    const brandAssetId = saveBrandMcp.result.structuredContent.asset.id;
+
+    const listAssetsMcp = await mcp('tools/call', { name: 'commerce_list_assets', arguments: {} });
+    assert.equal(listAssetsMcp.result.structuredContent.assets.length, 2);
+
+    // Create empty Project B and apply both product & brand assets
+    const pBRes = await fetch(`${base}/api/projects`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sceneId: 'ugc' }),
+    });
+    const { project: projB } = await pBRes.json();
+
+    const applyProdRes = await fetch(`${base}/api/projects/${projB.id}/apply-asset`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ assetId: prodAsset.id }),
+    });
+    assert.equal(applyProdRes.status, 200);
+    const { project: projBAfterProd } = await applyProdRes.json();
+    assert.equal(projBAfterProd.productName, '冰感防晒衣');
+    assert.ok(projBAfterProd.title.includes('冰感防晒衣'), `套用商品资产应更新项目标题: ${projBAfterProd.title}`);
+    assert.equal(projBAfterProd.productMedia.length, 2);
+    assert.notEqual(projBAfterProd.productMedia[0].id, uploadedImgs[0].id, '资产媒体应独立克隆保存');
+
+    // P0 media survival: deleting source Project A must NOT break Asset or Project B's productMedia!
+    const delProjARes = await fetch(`${base}/api/projects/${projA.id}`, { method: 'DELETE' });
+    assert.equal((await delProjARes.json()).ok, true);
+    for (const m of projBAfterProd.productMedia) {
+      const imgRes = await fetch(`${base}${m.url}`);
+      assert.equal(imgRes.status, 200, `源项目删除后，资产/复用项目图片 ${m.url} 必须仍可访问`);
+      assert.ok((await imgRes.arrayBuffer()).byteLength > 100);
+    }
+
+    // Create Project C, apply prodAsset again after Project A deletion, and verify still readable
+    const pCRes = await fetch(`${base}/api/projects`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sceneId: 'apparel' }),
+    });
+    const { project: projC } = await pCRes.json();
+    await fetch(`${base}/api/projects/${projC.id}/apply-asset`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ assetId: prodAsset.id }),
+    });
+    const imgCRes = await fetch(`${base}${prodAsset.payload.productMedia[0].url}`);
+    assert.equal(imgCRes.status, 200);
+
+    // P2 model asset appearanceNotes roundtrip + compileVideoPrompt integration
+    const saveModelMcp = await mcp('tools/call', {
+      name: 'commerce_save_asset',
+      arguments: {
+        type: 'model',
+        name: '干练职场女主播',
+        voiceId: 'female-tianmei',
+        voiceEmotion: 'happy',
+        appearanceNotes: '25岁短发干练职场女生，米白色西装外套',
+      },
+    });
+    assert.ok(!saveModelMcp.result.isError);
+    const modelAssetId = saveModelMcp.result.structuredContent.asset.id;
+    const applyModelMcp = await mcp('tools/call', {
+      name: 'commerce_apply_asset',
+      arguments: { projectId: projB.id, assetId: modelAssetId },
+    });
+    assert.ok(!applyModelMcp.result.isError);
+    const projBAfterModel = applyModelMcp.result.structuredContent.project;
+    assert.equal(projBAfterModel.modelAppearanceNotes, '25岁短发干练职场女生，米白色西装外套');
+    assert.ok(compileVideoPrompt({ project: projBAfterModel }).includes('25岁短发干练职场女生'));
+
+    const applyBrandMcp = await mcp('tools/call', {
+      name: 'commerce_apply_asset',
+      arguments: { projectId: projB.id, assetId: brandAssetId },
+    });
+    assert.ok(!applyBrandMcp.result.isError);
+    assert.equal(applyBrandMcp.result.structuredContent.project.targetPlatform, 'xiaohongshu');
+    assert.equal(applyBrandMcp.result.structuredContent.project.postProduction.subtitleStyle, 'clean_white');
+
+    // MCP platform-segmented compliance check
+    const compMcp = await mcp('tools/call', {
+      name: 'commerce_check_compliance',
+      arguments: { text: '评论区扣1领福利', platform: 'xiaohongshu' },
+    });
+    assert.equal(compMcp.result.structuredContent.passed, false);
+    assert.equal(compMcp.result.structuredContent.platform, 'xiaohongshu');
+
+    // Delete asset via REST: Project B & Project C media must STILL remain accessible (protectedIds!)
+    const delRes = await fetch(`${base}/api/assets/${prodAsset.id}`, { method: 'DELETE' });
+    assert.equal((await delRes.json()).ok, true);
+    const surviveAfterAssetDel = await fetch(`${base}${projBAfterProd.productMedia[0].url}`);
+    assert.equal(surviveAfterAssetDel.status, 200, '删除资产后仍被项目引用的图片文件不应被误删');
+  } finally {
+    await handle.dispose();
+    mockCdn.close();
     await rm(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 120 }).catch(() => {});
   }
 });

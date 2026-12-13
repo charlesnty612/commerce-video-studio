@@ -2232,6 +2232,8 @@ export function compileVideoPrompt({
   const firstVisual = toText(firstShot?.visualCn);
   const lastVisual = toText(lastShot?.visualCn);
   const firstCamera = toText(firstShot?.cameraHint) || '缓慢推近';
+  const appearanceNotes = toText(p.modelAppearanceNotes);
+  const modelLine = appearanceNotes ? `出镜人设：${appearanceNotes}。` : '';
 
   const fl2vaLine = useFirstLast
     ? `FL2VA 首尾帧衔接：以首帧（${firstVisual || `${ctx.product}定妆特写`}）为起点，镜头${firstCamera}平滑运动，自然过渡到尾帧（${lastVisual || meta.lastFrame}），动作连贯不跳切，光位、色温与背景保持一致，商品形变为零`
@@ -2243,6 +2245,7 @@ export function compileVideoPrompt({
       : `For the target video, ${ctx.product} must follow the attached reference exactly: silhouette, color, material, logo and packaging text stay unchanged.`;
     const description = [
       `${orientationLabel(ratio)}${ratio}电商带货短片，总时长约${totalSeconds}秒，${style}风格，主体为${ctx.product}（${ctx.lockShort}）。`,
+      modelLine,
       shots.map((item, index) => buildShotLine(item, index, { withDialogueTag: true })).join(' '),
       fl2vaLine,
     ].filter(Boolean).join(' ');
@@ -2265,6 +2268,7 @@ export function compileVideoPrompt({
     return [
       singleShotNote,
       `${orientationLabel(ratio)}${ratio}，${totalSeconds}秒，${style}带货短视频。`,
+      modelLine,
       compactShotLines,
       '镜头运动连贯，推拉摇移平滑有呼吸感，动作之间不跳切。',
       `质感：${meta.texture}；商品${ctx.lockShort}全程稳定不变形、不闪烁、不重绘。`,
@@ -2276,6 +2280,7 @@ export function compileVideoPrompt({
   return [
     singleShotNote,
     fill(guide, ctx),
+    modelLine,
     compactShotLines,
     `画面干净，主体居中偏下，节奏利落；商品${ctx.lockShort}保持不变形。`,
     fl2vaLine,

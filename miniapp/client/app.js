@@ -910,6 +910,28 @@ function renderStep1(container, proj) {
             </div>
           </div>
 
+          <div class="field">
+            <label>目标发布平台（按平台规则扫描违禁词与导流词）</label>
+            <div class="pill-group">
+              ${(state.compliancePlatforms || [{ id: 'douyin', label: '抖音' }, { id: 'xiaohongshu', label: '小红书' }, { id: 'channels', label: '微信视频号' }, { id: 'all', label: '全平台严格' }]).map((p) => `<button class="pill-btn ${(proj.targetPlatform || 'douyin') === p.id ? 'active' : ''}" data-platform="${esc(p.id)}">${esc(p.label)}</button>`).join('')}
+            </div>
+          </div>
+
+          <div class="field">
+            <label>📦 资产库一键复用（商品 / 出镜人设 / 品牌包装）</label>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+              <select class="select" id="assetApplySelect" style="flex:1;min-width:180px;">
+                <option value="">选择已有资产一键填入...</option>
+                ${(state.assets || []).map((a) => `<option value="${esc(a.id)}">[${a.type === 'product' ? '商品' : a.type === 'model' ? '人设' : '品牌'}] ${esc(a.name)}</option>`).join('')}
+              </select>
+              <button class="btn btn-sm" id="applyAssetBtn">套用资产</button>
+              <button class="btn btn-sm" id="deleteAssetBtn" title="删除当前选中资产">🗑️</button>
+              <button class="btn btn-sm" id="saveProductAssetBtn">💾 存为商品</button>
+              <button class="btn btn-sm" id="saveModelAssetBtn">👤 存为人设</button>
+              <button class="btn btn-sm" id="saveBrandAssetBtn">🎨 存为品牌</button>
+            </div>
+          </div>
+
           <div class="field" style="margin-bottom:0;">
             <label>选择出片方式</label>
             <div class="tier-grid">
@@ -1037,6 +1059,72 @@ function renderStep1(container, proj) {
       }
     });
   });
+  container.querySelectorAll('[data-platform]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try {
+        await persistCurrentProject({ ...collectInputs(), targetPlatform: btn.dataset.platform });
+        toast('已切换目标平台合规规则');
+        render();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+  document.getElementById('applyAssetBtn')?.addEventListener('click', async () => {
+    const assetId = document.getElementById('assetApplySelect')?.value;
+    if (!assetId) return toast('请先选择一条资产', 'error');
+    try {
+      const data = await apiFetch(`/api/projects/${proj.id}/apply-asset`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ assetId }),
+      });
+      if (data?.project) upsertProject(data.project);
+      toast(`已套用资产「${data?.asset?.name || ''}」`);
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+  document.getElementById('deleteAssetBtn')?.addEventListener('click', async () => {
+    const assetId = document.getElementById('assetApplySelect')?.value;
+    if (!assetId) return toast('请先选择要删除的资产', 'error');
+    try {
+      await apiFetch(`/api/assets/${assetId}`, { method: 'DELETE' });
+      state.assets = (state.assets || []).filter((a) => a.id !== assetId);
+      toast('已从资产库移除');
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+  const saveQuickAsset = async (type, label) => {
+    try {
+      const inputs = collectInputs();
+      await persistCurrentProject(inputs);
+      const pName = inputs.productName || proj.productName || '';
+      const name = type === 'brand'
+        ? `${pName ? `${pName} · ` : ''}品牌规范`
+        : type === 'model'
+          ? `${proj.style || '自然种草'} · 出镜人设`
+          : (pName || '未命名商品资产');
+      const data = await apiFetch('/api/assets', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ type, name, projectId: proj.id }),
+      });
+      if (data?.asset) {
+        state.assets = [data.asset, ...(state.assets || []).filter((a) => a.id !== data.asset.id)];
+      }
+      toast(`已保存${label}「${data?.asset?.name || ''}」到资产库`);
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+  document.getElementById('saveProductAssetBtn')?.addEventListener('click', () => saveQuickAsset('product', '商品资产'));
+  document.getElementById('saveModelAssetBtn')?.addEventListener('click', () => saveQuickAsset('model', '出镜人设'));
+  document.getElementById('saveBrandAssetBtn')?.addEventListener('click', () => saveQuickAsset('brand', '品牌规范'));
   container.querySelectorAll('[data-tier]').forEach((card) => {
     card.addEventListener('click', async () => {
       try {
@@ -1389,7 +1477,7 @@ function renderStep2(container, proj) {
 
         <div class="compliance-box ${comp.passed ? 'ok' : 'warn'}">
           <div>
-            <strong>${comp.passed ? '✅ 违禁词预检通过（100 分安全）' : `⚠️ 发现 ${comp.hits.length} 处限流/违规风险词`}</strong>
+            <strong>${comp.passed ? `✅ [${esc((state.compliancePlatforms || []).find((p) => p.id === (proj.targetPlatform || 'douyin'))?.label || '抖音')}] 违禁词预检通过（100 分安全）` : `⚠️ [${esc((state.compliancePlatforms || []).find((p) => p.id === (proj.targetPlatform || 'douyin'))?.label || '抖音')}] 发现 ${comp.hits.length} 处限流/违规风险词`}</strong>
             <div class="section-sub">
               ${comp.passed ? '未检测到广告法极限词、医疗功效红线或站外导流词' : comp.hits.map((h) => `「${esc(h.word)}」(${esc(h.category)}) → 建议改：${esc(h.suggestion)}`).join('；')}
             </div>
@@ -2077,6 +2165,15 @@ function connectEvents() {
       render();
     }
   });
+  es.addEventListener('assets.updated', (e) => {
+    const payload = JSON.parse(e.data);
+    if (Array.isArray(payload.assets)) {
+      state.assets = payload.assets;
+      if (state.tab === 'workspace' && state.step === 1 && !isEditingWorkspaceForm()) {
+        render();
+      }
+    }
+  });
 }
 
 function setupHostUi() {
@@ -2105,6 +2202,13 @@ async function init() {
     state.scenes = boot.scenes || [];
     state.presets = boot.presets || [];
     state.customTemplates = boot.customTemplates || [];
+    state.assets = boot.assets || [];
+    state.compliancePlatforms = boot.compliancePlatforms || [
+      { id: 'douyin', label: '抖音' },
+      { id: 'xiaohongshu', label: '小红书' },
+      { id: 'channels', label: '微信视频号' },
+      { id: 'all', label: '全平台严格' },
+    ];
     state.projects = boot.projects || [];
     state.jobs = boot.jobs || [];
     state.tiers = boot.tiers || [];

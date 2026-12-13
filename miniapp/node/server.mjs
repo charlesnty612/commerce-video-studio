@@ -3,6 +3,7 @@ import { readFile, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 
+import { COMPLIANCE_PLATFORMS } from './compliance.mjs';
 import { createFfmpeg } from './ffmpeg.mjs';
 import { DEFAULT_POST_PRODUCTION, SUBTITLE_STYLES, TRANSITION_TYPES } from './post-production.mjs';
 import { createMatrixClient, VIDEO_TIERS } from './matrix-client.mjs';
@@ -188,10 +189,11 @@ export async function start(context) {
 
     // 4. Bootstrap & discovery endpoints
     if (path === '/api/bootstrap' && req.method === 'GET') {
-      const [scenes, presets, customTemplates, projects, jobs, caps, ff, ffCaps] = await Promise.all([
+      const [scenes, presets, customTemplates, assets, projects, jobs, caps, ff, ffCaps] = await Promise.all([
         pipeline.loadScenes(),
         pipeline.loadPresets(),
         store.listCustomTemplates(),
+        store.listAssets(),
         store.listProjects(),
         store.listJobs(),
         matrix.inspectCapabilities(),
@@ -202,6 +204,8 @@ export async function start(context) {
         scenes,
         presets,
         customTemplates,
+        assets,
+        compliancePlatforms: COMPLIANCE_PLATFORMS,
         projects,
         jobs,
         tiers: VIDEO_TIERS,
@@ -232,6 +236,22 @@ export async function start(context) {
     }
 
     // 5. Custom templates CRUD
+    // 5.5 Reusable asset library (product / model / brand)
+    if (path === '/api/assets' && req.method === 'GET') {
+      const type = url.searchParams.get('type') || '';
+      return sendJson(res, 200, { assets: await pipeline.listAssets(type) });
+    }
+    if (path === '/api/assets' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const asset = await pipeline.saveAsset(body);
+      return sendJson(res, 200, { asset });
+    }
+    const assetDelMatch = /^\/api\/assets\/([A-Za-z0-9_-]+)$/.exec(path);
+    if (assetDelMatch && req.method === 'DELETE') {
+      const ok = await pipeline.deleteAsset(assetDelMatch[1]);
+      return sendJson(res, 200, { ok });
+    }
+
     if (path === '/api/templates' && req.method === 'GET') {
       return sendJson(res, 200, { templates: await store.listCustomTemplates() });
     }
@@ -324,8 +344,7 @@ export async function start(context) {
         return sendJson(res, 200, { project });
       }
       if (req.method === 'DELETE') {
-        const ok = await store.deleteProject(id);
-        if (ok) await mediaStore.deleteByProject(id).catch(() => {});
+        const ok = await pipeline.deleteProject(id);
         return sendJson(res, 200, { ok });
       }
     }
@@ -371,6 +390,10 @@ export async function start(context) {
           hookIndices: Array.isArray(body.hookIndices) ? body.hookIndices : undefined,
         });
         return sendJson(res, 200, { job: result.job, project: result.project });
+      }
+      if (action === 'apply-asset') {
+        const result = await pipeline.applyAssetToProject(projectId, body.assetId);
+        return sendJson(res, 200, result);
       }
       if (action === 'compliance-fix') {
         const project = await pipeline.fixProjectCompliance(projectId);

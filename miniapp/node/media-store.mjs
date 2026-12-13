@@ -192,13 +192,39 @@ export function createMediaStore(dataDir) {
     }
   }
 
-  async function deleteByProject(projectId) {
+  async function cloneMedia(id, { projectId = '' } = {}) {
+    const meta = await getMeta(id);
+    if (!meta) return null;
+    try {
+      const buf = await readFile(meta.filePath);
+      const saved = await saveBuffer(buf, {
+        filename: meta.filename,
+        kind: meta.kind,
+        projectId,
+        mimeType: meta.mimeType,
+      });
+      return {
+        id: saved.id,
+        kind: saved.kind,
+        filename: saved.filename,
+        mimeType: saved.mimeType,
+        bytes: saved.bytes,
+        url: saved.url,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async function deleteByProject(projectId, protectedIds = null) {
     const target = String(projectId ?? '').trim();
     if (!target) return 0;
+    const protectedSet = protectedIds ? new Set(protectedIds) : null;
     const removedPaths = await mutateIndex((idx) => {
       const paths = [];
       for (const [id, entry] of Object.entries(idx)) {
         if (entry?.projectId !== target) continue;
+        if (protectedSet && protectedSet.has(id)) continue;
         const filePath = resolve(join(mediaDir, entry.storedName));
         if (filePath.startsWith(mediaDirPrefix)) paths.push(filePath);
         delete idx[id];
@@ -220,6 +246,7 @@ export function createMediaStore(dataDir) {
     saveBuffer,
     saveFromLocalPath,
     saveFromUrl,
+    cloneMedia,
     getMeta,
     statAsset,
     createAssetStream,
