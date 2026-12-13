@@ -6,7 +6,6 @@ import {
   dedupe,
   speakableChars,
   fill,
-  round1,
   normalizeSceneId,
   SCENE_META,
   MULTI_SECONDS,
@@ -14,11 +13,8 @@ import {
   FALLBACK_HOOKS,
   buildContext,
   cleanHook,
-  pickHookFormula,
   evaluateShotPacing,
   evaluateProjectPacing,
-  trimSentence,
-  normalizePoints,
   buildDeterministicProductDna,
 } from './dna.mjs';
 
