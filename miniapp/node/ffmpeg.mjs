@@ -725,6 +725,49 @@ export function createFfmpeg(context = {}) {
     return outputPath;
   }
 
+  /** 在受 activeChildren / signal / timeout 管控下执行 FFmpeg 黑屏与静音质检探测。 */
+  function detectQualityMetrics(videoPath, hasAudio = true, timeoutMs = 15_000) {
+    return new Promise((resolve) => {
+      const args = ['-hide_banner', '-i', String(videoPath), '-vf', 'blackdetect=d=0.6:pix_th=0.10'];
+      if (hasAudio) {
+        args.push('-af', 'silencedetect=noise=-45dB:d=1.5');
+      } else {
+        args.push('-an');
+      }
+      args.push('-f', 'null', '-');
+
+      let settled = false;
+      const chunks = [];
+      const child = spawn('ffmpeg', args, { shell: false, windowsHide: true });
+      activeChildren.add(child);
+
+      const finish = (ok, stderr) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        activeChildren.delete(child);
+        context.signal?.removeEventListener('abort', onAbort);
+        resolve({ ok, stderr });
+      };
+
+      const timer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch {}
+        finish(false, Buffer.concat(chunks).toString('utf8'));
+      }, timeoutMs);
+      timer.unref?.();
+
+      const onAbort = () => {
+        try { child.kill('SIGKILL'); } catch {}
+        finish(false, Buffer.concat(chunks).toString('utf8'));
+      };
+      context.signal?.addEventListener('abort', onAbort, { once: true });
+
+      child.stderr?.on('data', (c) => chunks.push(c));
+      child.on('error', () => finish(false, ''));
+      child.on('close', (code) => finish(code === 0, Buffer.concat(chunks).toString('utf8')));
+    });
+  }
+
   function dispose() {
     for (const child of activeChildren) {
       try {
@@ -748,6 +791,7 @@ export function createFfmpeg(context = {}) {
     renderCoverCard,
     transcodeAspectRatio,
     applyAudioSpeed,
+    detectQualityMetrics,
     dispose,
   };
 }

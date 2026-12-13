@@ -21,6 +21,7 @@ import {
   normalizePostProduction,
 } from './post-production.mjs';
 import { buildPublishCopyText, createZipBuffer } from './zip-bundle.mjs';
+import { runVideoQc } from './qc.mjs';
 
 const VIDEO_POLL_MS = 10_000;
 /** 多镜模式一次最多提交的分镜数量，控制额度消耗与排队时长。 */
@@ -1279,12 +1280,23 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       }
     }
 
+    let qcReport = null;
+    try {
+      const finalFile = await mediaStore.getMeta(finalVideo.id);
+      if (finalFile?.filePath) {
+        qcReport = await runVideoQc({ videoPath: finalFile.filePath, project, ffmpeg });
+      }
+    } catch {
+      qcReport = null;
+    }
+
     const completedJob = await store.updateJob(job.id, {
       status: 'completed',
       progress: 100,
       stageLabel: '成片已就绪，可预览与导出',
       outputVideo: { id: finalVideo.id, url: finalVideo.url },
       outputThumbnail: thumbMeta ? { id: thumbMeta.id, url: thumbMeta.url } : null,
+      qcReport,
     });
 
     const updatedProject = await store.updateProject(project.id, (cur) => ({
@@ -1292,6 +1304,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       outputVideo: { id: finalVideo.id, url: finalVideo.url, updatedAt: new Date().toISOString() },
       ...(skipVisualPost ? {} : { rawOutputVideo: { id: rawVideoMeta.id, url: rawVideoMeta.url } }),
       outputThumbnail: thumbMeta ? { id: thumbMeta.id, url: thumbMeta.url } : cur.outputThumbnail,
+      qcReport,
     }));
 
     emit('job.updated', { job: completedJob });
@@ -1326,6 +1339,16 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       }
     }
 
+    let qcReport = null;
+    try {
+      const finalFile = await mediaStore.getMeta(finalVideo.id);
+      if (finalFile?.filePath) {
+        qcReport = await runVideoQc({ videoPath: finalFile.filePath, project, ffmpeg });
+      }
+    } catch {
+      qcReport = null;
+    }
+
     const completedJob = await store.updateJob(job.id, {
       status: 'completed',
       progress: 100,
@@ -1333,12 +1356,14 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       error: null,
       outputVideo: { id: finalVideo.id, url: finalVideo.url },
       outputThumbnail: thumbMeta ? { id: thumbMeta.id, url: thumbMeta.url } : null,
+      qcReport,
     });
 
     const updatedProject = await store.updateProject(project.id, (cur) => ({
       ...cur,
       outputVideo: { id: finalVideo.id, url: finalVideo.url, updatedAt: new Date().toISOString() },
       outputThumbnail: thumbMeta ? { id: thumbMeta.id, url: thumbMeta.url } : cur.outputThumbnail,
+      qcReport,
       shots: (cur.shots || []).map((s) => (
         s.clipMedia?.id && s.clipStatus !== 'done' ? { ...s, clipStatus: 'done', clipError: null } : s
       )),
@@ -3175,6 +3200,34 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     };
   }
 
+  /** 对已生成成片手动或重新执行自动化质检并回写 project.qcReport。 */
+  async function runProjectQc(projectId) {
+    const project = await store.getProject(projectId);
+    if (!project) {
+      const err = new Error('未找到对应的带货项目');
+      err.status = 404;
+      throw err;
+    }
+    if (!project.outputVideo?.id) {
+      const err = new Error('当前项目尚未生成成片，无法执行质检');
+      err.status = 400;
+      throw err;
+    }
+    const meta = await mediaStore.getMeta(project.outputVideo.id);
+    if (!meta?.filePath) {
+      const err = new Error('未找到成片本地文件，请重新生成成片后再质检');
+      err.status = 404;
+      throw err;
+    }
+    const qcReport = await runVideoQc({ videoPath: meta.filePath, project, ffmpeg });
+    const updated = await store.updateProject(projectId, (cur) => ({
+      ...cur,
+      qcReport,
+    }));
+    emit('project.updated', { project: updated });
+    return { project: updated, qcReport };
+  }
+
   return {
     loadScenes,
     loadPresets,
@@ -3203,6 +3256,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     rerenderPostProduction,
     transcodeProjectRatio,
     exportDeliveryBundle,
+    runProjectQc,
     pollPendingJobsOnce,
     restore,
     dispose,
