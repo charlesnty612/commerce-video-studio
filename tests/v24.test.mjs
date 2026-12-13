@@ -253,9 +253,61 @@ test('v2.4.2 Digital Human IP end-to-end: H3 Image optimize -> save model asset 
     assert.equal(calls.submitVideo.length, 1);
     assert.equal(calls.synthesizeSpeech.length, 0, 'flagship_h3 nativeAudio must skip duplicate TTS');
     assert.match(calls.submitVideo[0].prompt, /@图片1 是出镜数字人IP本人定妆形象/);
-    assert.equal(calls.submitVideo[0].mode || 'collection', 'collection');
+    assert.equal(calls.submitVideo[0].input_image, undefined, 'collection mode must not send input_image');
     assert.ok(calls.submitVideo[0].reference_images?.length >= 1);
     assert.ok(calls.submitVideo[0].reference_audios?.length === 1);
+
+    // 回归：compileVideoPrompt 显式 hasIpAvatar: false 与 useFirstLast: true 不得输出悬空 @图片1 / @音频1
+    const { compileVideoPrompt } = await import('../miniapp/node/creative-engine.mjs');
+    const projWithIp = {
+      productName: '防晒冰丝开衫',
+      ipAvatar: { name: '老陈', avatarMedia: { id: 'm_avatar' } },
+      shots: [{ order: 1, seconds: 5, visualCn: '出镜口播', voiceover: '大家好' }],
+    };
+    const noIpPrompt = compileVideoPrompt({ project: projWithIp, tierId: 'flagship_h3', refCount: 1, hasIpAvatar: false, hasVoiceSample: false });
+    assert.doesNotMatch(noIpPrompt, /@图片1 是出镜数字人IP/);
+    const flPrompt = compileVideoPrompt({ project: projWithIp, tierId: 'flagship_h3', refCount: 1, useFirstLast: true, hasIpAvatar: true, hasVoiceSample: true });
+    assert.doesNotMatch(flPrompt, /@图片1|@音频1/);
+
+    // 回归：空 sourceMediaIds / 非法类型调用 generateIpAvatar 必须返回 400
+    const badGenRes = await fetch(`${base}/api/ip-avatars/generate`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sourceMediaIds: [] }),
+    });
+    assert.equal(badGenRes.status, 400);
+
+    // 回归：bind-ip-avatar 传入 product 资产必须返回 400
+    const prodAssetRes = await fetch(`${base}/api/assets`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ type: 'product', name: '普通商品资产', productName: '冰丝开衫' }),
+    }).then((r) => r.json());
+    const badBindRes = await fetch(`${base}/api/projects/${projectId}/bind-ip-avatar`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ assetId: prodAssetRes.asset.id }),
+    });
+    assert.equal(badBindRes.status, 400);
+
+    // 回归：旧版 model 资产（仅 lockFrame 无数字人字段）不应被误升级为 ipAvatar
+    const legacyModelAsset = await fetch(`${base}/api/assets`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ type: 'model', name: '旧版人设', lockFrame: upPhoto.media, appearanceNotes: '日常穿搭' }),
+    }).then((r) => r.json());
+    const proj2Res = await fetch(`${base}/api/projects`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sceneId: 'ip', productName: '防晒冰丝开衫' }),
+    }).then((r) => r.json());
+    const applyLegacy = await fetch(`${base}/api/projects/${proj2Res.project.id}/apply-asset`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ assetId: legacyModelAsset.asset.id }),
+    }).then((r) => r.json());
+    assert.equal(applyLegacy.project.ipAvatar ?? null, null);
+    assert.equal(applyLegacy.project.lockFrame?.id, legacyModelAsset.asset.payload.lockFrame.id);
   } finally {
     await app.dispose();
     await new Promise((r) => mediaSrv.close(r));
