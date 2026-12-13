@@ -580,6 +580,41 @@ export const MCP_TOOLS = [
       required: ['projectId'],
     },
   },
+  {
+    name: 'commerce_autopilot_campaign',
+    description:
+      '一键 Autopilot 营销战役编排（默认零云端视频积分）：单次调用批量创建 1-4 个带货场景项目，自动绑定可选品牌规范与数字人 IP、执行合规自检与自动修复、输出四平台差异化发布文案包，并可选渲染 3:4 小红书图文轮播卡。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        productName: { type: 'string', description: '商品名称（必填）' },
+        sellingPoints: { type: 'array', items: { type: 'string' }, description: '核心卖点列表' },
+        targetAudience: { type: 'string', description: '目标人群' },
+        sceneIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '目标带货场景 ID 数组（最多 4 个，默认 ["talking_head", "ugc"]）',
+        },
+        targetPlatform: {
+          type: 'string',
+          enum: ['douyin', 'xiaohongshu', 'channels', 'all'],
+          description: '目标主发平台，默认 douyin',
+        },
+        ratio: { type: 'string', description: '画幅比例，默认 9:16' },
+        productionMode: { type: 'string', enum: ['single', 'multi_shot'], description: '单镜或完整多镜模式' },
+        ipAvatarAssetId: { type: 'string', description: '可选：绑定的数字人 IP（model）资产 ID' },
+        brandAssetId: { type: 'string', description: '可选：套用的品牌规范（brand）资产 ID' },
+        applyAbRoll: { type: 'boolean', description: '绑定数字人 IP 时是否注入防站桩 A/B-Roll 提示（默认 true）' },
+        autoFixCompliance: { type: 'boolean', description: '命中违禁词时是否自动合规修复（默认 true）' },
+        includePlatformCopy: { type: 'boolean', description: '是否输出四平台差异化发布文案包（默认 true）' },
+        includeCarouselCards: { type: 'boolean', description: '是否零积分渲染小红书 3:4 图文轮播卡（默认 false）' },
+        carouselTheme: { type: 'string', enum: ['warm', 'minimal', 'dark'], description: '图文轮播卡主题' },
+        carouselCount: { type: 'number', description: '图文轮播卡张数（3-4，默认 4）' },
+      },
+      required: ['productName'],
+    },
+  },
 ];
 
 function jsonRpcResult(res, id, result) {
@@ -999,6 +1034,13 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
           carouselCards: result.carouselCards,
           project: result.project,
           note: `已零积分生成 ${result.carouselCards.length} 张 3:4 小红书图文轮播卡（${result.themeLabel}），并已纳入一键投放 ZIP 交付包。`,
+        }));
+      }
+      if (toolName === 'commerce_autopilot_campaign') {
+        const result = await pipeline.runAutopilotCampaign(args ?? {});
+        return jsonRpcResult(res, id, toolSuccess({
+          ...result,
+          note: result.summary,
         }));
       }
     } catch (err) {
