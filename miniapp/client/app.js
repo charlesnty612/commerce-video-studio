@@ -2225,6 +2225,99 @@ function abVariantsCardHtml(proj) {
   `;
 }
 
+function localizeCardHtml(proj) {
+  const locales = state.supportedLocales && state.supportedLocales.length
+    ? state.supportedLocales
+    : [
+        { code: 'en', label: '英语 (English)' },
+        { code: 'ja', label: '日语 (日本語)' },
+        { code: 'ko', label: '韩语 (한국어)' },
+        { code: 'es', label: '西班牙语 (Español)' },
+        { code: 'th', label: '泰语 (ไทย)' },
+      ];
+  const exportsList = proj.localizedExports || [];
+  const hasVideo = Boolean(proj.outputVideo?.url || proj.rawOutputVideo?.url);
+  return `
+    <div class="card">
+      <div class="card-title">
+        <span>🌍 一键多语种出海转译（零视频积分）</span>
+        <span class="mini-chip">复用原片底片</span>
+      </div>
+      <div class="muted" style="font-size:12px;margin-bottom:10px;">直接复用当前成品画面，翻译脚本与发布文案，自动切换外语音色与按词换行字幕，无需重跑云端视频。</div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <select class="select" id="localizeLangSelect" style="flex:1;min-width:150px;">
+          ${locales.map((l) => `<option value="${esc(l.code)}">${esc(l.label)}</option>`).join('')}
+        </select>
+        <button class="btn btn-primary btn-sm" id="runLocalizeBtn" ${!hasVideo || state.busyAction === 'localize' ? 'disabled' : ''}>
+          ${state.busyAction === 'localize' ? '正在转译重渲...' : '🚀 一键生成外语成片'}
+        </button>
+      </div>
+      ${exportsList.length ? `
+        <div style="display:flex;flex-direction:column;gap:8px;margin-top:12px;">
+          ${exportsList.map((item) => `
+            <div style="padding:10px;border:1px solid var(--border);border-radius:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <div>
+                <div style="font-weight:700;font-size:13px;">${esc(item.label || item.lang)} <span class="mini-chip">${esc(item.translationSource === 'agent' ? 'AI 翻译' : '本地转译')}</span></div>
+                <div class="muted" style="font-size:12px;">${esc(item.publishCopy?.title || '')}</div>
+              </div>
+              ${item.video?.url ? `<a class="btn btn-sm" href="${esc(item.video.url)}?download=${encodeURIComponent((proj.productName || '成片') + '_' + item.lang + '.mp4')}" download>⬇️ 下载成片</a>` : ''}
+            </div>
+          `).join('')}
+        </div>
+      ` : ''}
+    </div>
+  `;
+}
+
+function metricsCardHtml(proj) {
+  const m = proj.metrics || {};
+  const variants = proj.abVariants || [];
+  const winnerTag = m.winningVariantTag || '';
+  return `
+    <div class="card">
+      <div class="card-title">
+        <span>📈 投流效果回填与爆款复刻</span>
+        ${m.score != null ? `<span class="mini-chip" style="color:var(--brand);font-weight:700;">综合分 ${esc(m.score)}</span>` : ''}
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:10px;">
+        <div class="field" style="margin:0;">
+          <label>曝光量</label>
+          <input class="input" id="metricsImpressions" type="number" min="0" value="${esc(m.impressions ?? '')}" placeholder="如 12000" />
+        </div>
+        <div class="field" style="margin:0;">
+          <label>3秒完播率（%）</label>
+          <input class="input" id="metricsRetention3s" type="number" min="0" max="100" step="0.1" value="${esc(m.retention3s ?? '')}" placeholder="如 48.5" />
+        </div>
+        <div class="field" style="margin:0;">
+          <label>点击率 CTR（%）</label>
+          <input class="input" id="metricsCtr" type="number" min="0" max="100" step="0.1" value="${esc(m.ctr ?? '')}" placeholder="如 6.2" />
+        </div>
+        <div class="field" style="margin:0;">
+          <label>成交订单数</label>
+          <input class="input" id="metricsOrders" type="number" min="0" value="${esc(m.orders ?? '')}" placeholder="如 35" />
+        </div>
+      </div>
+      ${variants.length ? `
+        <div class="field" style="margin-bottom:10px;">
+          <label>胜出 Hook 变体（可选）</label>
+          <select class="select" id="metricsWinnerVariant">
+            <option value="">默认主成片</option>
+            ${variants.map((v) => `<option value="${esc(v.variantTag)}" ${winnerTag === v.variantTag ? 'selected' : ''}>变体 ${esc(v.variantTag)}：${esc((v.hookText || '').slice(0, 24))}</option>`).join('')}
+          </select>
+        </div>
+      ` : ''}
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn btn-sm btn-primary" id="saveMetricsBtn" ${state.busyAction === 'metrics' ? 'disabled' : ''}>
+          ${state.busyAction === 'metrics' ? '正在保存...' : '💾 保存投流数据'}
+        </button>
+        <button class="btn btn-sm btn-soft" id="cloneWinnerBtn" ${state.busyAction === 'clone_winner' ? 'disabled' : ''}>
+          ${state.busyAction === 'clone_winner' ? '正在复刻...' : '🏆 按胜出配方复刻新项目'}
+        </button>
+      </div>
+    </div>
+  `;
+}
+
 function renderStep3(container, proj) {
   const scene = sceneOf(proj.sceneId);
   const job = jobOf(proj);
@@ -2339,6 +2432,8 @@ function renderStep3(container, proj) {
 
         ${showClipTrack ? clipTrackHtml(proj) : ''}
         ${abVariantsCardHtml(proj)}
+        ${localizeCardHtml(proj)}
+        ${metricsCardHtml(proj)}
 
         <div class="card">
           <div class="card-title"><span>✍️ 配套发布文案</span></div>
@@ -2631,6 +2726,79 @@ function renderStep3(container, proj) {
     render();
   };
 
+  document.getElementById('runLocalizeBtn')?.addEventListener('click', async () => {
+    if (state.busyAction) return;
+    const targetLang = document.getElementById('localizeLangSelect')?.value || 'en';
+    state.busyAction = 'localize';
+    render();
+    try {
+      const data = await apiFetch(`/api/projects/${proj.id}/localize`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ targetLang }),
+      });
+      if (data?.project) upsertProject(data.project);
+      toast(`已生成 ${data?.localizedExport?.label || targetLang} 出海成片`);
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      state.busyAction = '';
+      render();
+    }
+  });
+
+  document.getElementById('saveMetricsBtn')?.addEventListener('click', async () => {
+    if (state.busyAction) return;
+    state.busyAction = 'metrics';
+    render();
+    try {
+      const body = {
+        impressions: Number(document.getElementById('metricsImpressions')?.value || 0),
+        retention3s: Number(document.getElementById('metricsRetention3s')?.value || 0),
+        ctr: Number(document.getElementById('metricsCtr')?.value || 0),
+        orders: Number(document.getElementById('metricsOrders')?.value || 0),
+        winningVariantTag: document.getElementById('metricsWinnerVariant')?.value || '',
+      };
+      const data = await apiFetch(`/api/projects/${proj.id}/metrics`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (data?.project) upsertProject(data.project);
+      toast(`投流数据已保存（综合分 ${data?.metrics?.score ?? 0}）`);
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      state.busyAction = '';
+      render();
+    }
+  });
+
+  document.getElementById('cloneWinnerBtn')?.addEventListener('click', async () => {
+    if (state.busyAction) return;
+    state.busyAction = 'clone_winner';
+    render();
+    try {
+      const variantTag = document.getElementById('metricsWinnerVariant')?.value || proj.metrics?.winningVariantTag || '';
+      const data = await apiFetch(`/api/projects/${proj.id}/clone-winner`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ variantTag }),
+      });
+      if (data?.project) {
+        upsertProject(data.project);
+        state.currentProject = data.project;
+        state.step = 2;
+        toast('已按胜出配方复刻新项目，可直接微调脚本');
+      }
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      state.busyAction = '';
+      render();
+    }
+  });
+
   document.getElementById('fallbackTokenBtn')?.addEventListener('click', () => triggerGenerate('token_plan'));
   document.getElementById('regenVideoNowBtn')?.addEventListener('click', () => triggerGenerate(proj.tier));
 }
@@ -2760,6 +2928,7 @@ async function init() {
     state.jobs = boot.jobs || [];
     state.batches = boot.batches || [];
     state.ipAvatarStyles = boot.ipAvatarStyles || [];
+    state.supportedLocales = boot.supportedLocales || [];
     state.tiers = boot.tiers || [];
     state.postProductionOptions = boot.postProductionOptions || null;
     state.capabilities = boot.capabilities || null;
