@@ -108,6 +108,12 @@ export function createBatchManager({ store, pipeline, emit }) {
       if (!projectId) {
         const created = await pipeline.createProject(item.projectInput);
         projectId = created.id;
+        if (batch.ipAvatarAssetId && typeof pipeline.bindIpAvatar === 'function') {
+          await pipeline.bindIpAvatar(projectId, { assetId: batch.ipAvatarAssetId, applyAbRoll: true });
+        }
+        if (batch.brandAssetId && typeof pipeline.applyAssetToProject === 'function') {
+          await pipeline.applyAssetToProject(projectId, batch.brandAssetId);
+        }
         await updateBatchItem(batch.id, item.itemId, { projectId });
       }
 
@@ -291,11 +297,16 @@ export function createBatchManager({ store, pipeline, emit }) {
         ? `${baseFields.productName || '单品'} · ${items.length} 场景矩阵`
         : `多 SKU 批量矩阵（${items.length} 款）`);
 
+    const ipAvatarAssetId = String(input.ipAvatarAssetId || '').trim() || null;
+    const brandAssetId = String(input.brandAssetId || '').trim() || null;
+
     const batch = await store.saveBatch({
       id: batchId,
       title,
       mode,
       sourceProjectId: sourceProject?.id ?? null,
+      ipAvatarAssetId,
+      brandAssetId,
       tier,
       productionMode,
       concurrency,
