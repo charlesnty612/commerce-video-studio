@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 
 import { COMPLIANCE_PLATFORMS } from './compliance.mjs';
+import { IP_AVATAR_STYLES } from './ip-avatar.mjs';
 import { createFfmpeg } from './ffmpeg.mjs';
 import { DEFAULT_POST_PRODUCTION, SUBTITLE_STYLES, TRANSITION_TYPES } from './post-production.mjs';
 import { createMatrixClient, VIDEO_TIERS } from './matrix-client.mjs';
@@ -209,6 +210,7 @@ export async function start(context) {
         customTemplates,
         assets,
         compliancePlatforms: COMPLIANCE_PLATFORMS,
+        ipAvatarStyles: IP_AVATAR_STYLES,
         projects,
         jobs,
         batches,
@@ -298,6 +300,16 @@ export async function start(context) {
     if (path === '/api/tts/preview' && req.method === 'POST') {
       const body = await readJsonBody(req);
       const result = await pipeline.previewVoiceover(body);
+      return sendJson(res, 200, result);
+    }
+
+    // 5.9 Digital Human IP studio (v2.4)
+    if (path === '/api/ip-avatars/styles' && req.method === 'GET') {
+      return sendJson(res, 200, { styles: IP_AVATAR_STYLES });
+    }
+    if (path === '/api/ip-avatars/generate' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = await pipeline.generateIpAvatar(body ?? {});
       return sendJson(res, 200, result);
     }
 
@@ -404,6 +416,10 @@ export async function start(context) {
       }
       if (action === 'apply-asset') {
         const result = await pipeline.applyAssetToProject(projectId, body.assetId);
+        return sendJson(res, 200, result);
+      }
+      if (action === 'bind-ip-avatar') {
+        const result = await pipeline.bindIpAvatar(projectId, body ?? {});
         return sendJson(res, 200, result);
       }
       if (action === 'compliance-fix') {
