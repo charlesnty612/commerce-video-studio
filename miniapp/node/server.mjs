@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 
 import { createFfmpeg } from './ffmpeg.mjs';
+import { DEFAULT_POST_PRODUCTION, SUBTITLE_STYLES, TRANSITION_TYPES } from './post-production.mjs';
 import { createMatrixClient, VIDEO_TIERS } from './matrix-client.mjs';
 import { createMediaStore, parseByteRange } from './media-store.mjs';
 import { handleMcpRequest, MCP_PATH } from './mcp.mjs';
@@ -187,7 +188,7 @@ export async function start(context) {
 
     // 4. Bootstrap & discovery endpoints
     if (path === '/api/bootstrap' && req.method === 'GET') {
-      const [scenes, presets, customTemplates, projects, jobs, caps, ff] = await Promise.all([
+      const [scenes, presets, customTemplates, projects, jobs, caps, ff, ffCaps] = await Promise.all([
         pipeline.loadScenes(),
         pipeline.loadPresets(),
         store.listCustomTemplates(),
@@ -195,6 +196,7 @@ export async function start(context) {
         store.listJobs(),
         matrix.inspectCapabilities(),
         ffmpeg.checkAvailable(),
+        ffmpeg.checkCapabilities(),
       ]);
       return sendJson(res, 200, {
         scenes,
@@ -203,11 +205,17 @@ export async function start(context) {
         projects,
         jobs,
         tiers: VIDEO_TIERS,
+        postProductionOptions: {
+          defaults: DEFAULT_POST_PRODUCTION,
+          subtitleStyles: Object.values(SUBTITLE_STYLES).map(({ id, label }) => ({ id, label })),
+          transitions: TRANSITION_TYPES,
+        },
         capabilities: {
           agentAvailable: Boolean(context.agent),
           ...caps,
           ffmpegAvailable: ff.available,
           ffmpegReason: ff.reason ?? null,
+          ffmpegFilters: ffCaps,
         },
       });
     }

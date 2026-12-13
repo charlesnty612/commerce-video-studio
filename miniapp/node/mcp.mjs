@@ -105,6 +105,10 @@ export const MCP_TOOLS = [
         sellingPoints: { type: 'array', items: { type: 'string' }, description: '核心卖点数组' },
         targetAudience: { type: 'string', description: '目标人群' },
         duration: { type: 'number', description: '目标时长（秒），如 6 或 10' },
+        postProduction: {
+          type: 'object',
+          description: '可选：商业后期包装配置（subtitlesEnabled/subtitleStyle/badgeEnabled/badgeText/priceTag/transition/bgmDucking/coverCardEnabled/coverTitle）',
+        },
       },
       additionalProperties: false,
     },
@@ -158,6 +162,10 @@ export const MCP_TOOLS = [
         publishCopy: {
           type: 'object',
           description: '发布文案对象 { title, hashtags, cta }',
+        },
+        postProduction: {
+          type: 'object',
+          description: '可选：商业后期包装配置（字幕开关/样式、卖点角标、价格签、转场、BGM人声闪避、爆款大字封面）',
         },
       },
       required: ['projectId'],
@@ -362,6 +370,7 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
         if (args.selectedHookIndex !== undefined) patch.selectedHookIndex = args.selectedHookIndex;
         if (args.shots !== undefined) patch.shots = args.shots;
         if (args.publishCopy !== undefined) patch.publishCopy = args.publishCopy;
+        if (args.postProduction !== undefined) patch.postProduction = args.postProduction;
         const project = await pipeline.updateScript(args.projectId, patch);
         return jsonRpcResult(res, id, toolSuccess({ project }));
       }
