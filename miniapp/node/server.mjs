@@ -23,6 +23,15 @@ const MAX_UPLOAD_BYTES = 256 * 1024 * 1024;
 export const CLIENT_FILES = new Map([
   ['/app.js', { file: 'app.js', type: 'text/javascript; charset=utf-8' }],
   ['/styles.css', { file: 'styles.css', type: 'text/css; charset=utf-8' }],
+  ['/js/main.js', { file: 'js/main.js', type: 'text/javascript; charset=utf-8' }],
+  ['/js/state.js', { file: 'js/state.js', type: 'text/javascript; charset=utf-8' }],
+  ['/js/api.js', { file: 'js/api.js', type: 'text/javascript; charset=utf-8' }],
+  ['/js/helpers.js', { file: 'js/helpers.js', type: 'text/javascript; charset=utf-8' }],
+  ['/js/views-home.js', { file: 'js/views-home.js', type: 'text/javascript; charset=utf-8' }],
+  ['/js/views-works.js', { file: 'js/views-works.js', type: 'text/javascript; charset=utf-8' }],
+  ['/js/views-step1.js', { file: 'js/views-step1.js', type: 'text/javascript; charset=utf-8' }],
+  ['/js/views-step2.js', { file: 'js/views-step2.js', type: 'text/javascript; charset=utf-8' }],
+  ['/js/views-step3.js', { file: 'js/views-step3.js', type: 'text/javascript; charset=utf-8' }],
 ]);
 
 function sendJson(res, status, payload) {
@@ -152,6 +161,7 @@ export async function start(context) {
     const html = (await readAsset('index.html')).toString('utf8');
     return html
       .replace('./styles.css', `./styles.css?v=${build}`)
+      .replace('./js/main.js', `./js/main.js?v=${build}`)
       .replace('./app.js', `./app.js?v=${build}`);
   }
 
@@ -575,6 +585,18 @@ export async function start(context) {
       const batch = await batchManager.getBatch(batchIdMatch[1]);
       if (!batch) return sendJson(res, 404, { error: '未找到对应的批量矩阵任务' });
       return sendJson(res, 200, { batch });
+    }
+
+    if (path === '/api/storage/stats' && req.method === 'GET') {
+      const protectedIds = await pipeline.collectProtectedMediaIds();
+      const stats = await mediaStore.getStorageStats(protectedIds);
+      return sendJson(res, 200, { ok: true, stats });
+    }
+
+    if (path === '/api/storage/prune' && req.method === 'POST') {
+      const protectedIds = await pipeline.collectProtectedMediaIds();
+      const result = await mediaStore.pruneOrphanMedia(protectedIds);
+      return sendJson(res, 200, { ok: true, ...result });
     }
 
     const jobMatch = /^\/api\/jobs\/([A-Za-z0-9_-]+)$/.exec(path);

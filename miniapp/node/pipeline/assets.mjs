@@ -11,7 +11,7 @@ const ASSET_TYPES = new Set(['product', 'model', 'brand']);
  */
 export function createAssetHandlers({ store, mediaStore, loadScenes, updateScript, emit }) {
   async function collectProtectedMediaIds({ excludeProjectId = '', excludeAssetId = '' } = {}) {
-    const [projects, assets] = await Promise.all([store.listProjects(), store.listAssets()]);
+    const [projects, assets, jobs] = await Promise.all([store.listProjects(), store.listAssets(), typeof store.listJobs === 'function' ? store.listJobs() : []]);
     const protectedIds = new Set();
     const addId = (id) => {
       const clean = String(id || '').trim();
@@ -68,6 +68,15 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
         addId(pl.postProduction.customBgmMedia?.id);
         addId(pl.postProduction.watermarkMedia?.id);
       }
+    }
+    for (const j of jobs) {
+      if (!j || (j.status !== 'running' && j.status !== 'polling')) continue;
+      if (excludeProjectId && j.projectId === excludeProjectId) continue;
+      addId(j.voiceMediaId);
+      addId(j.bgmMediaId);
+      addId(j.outputVideo?.id);
+      addId(j.outputThumbnail?.id);
+      for (const st of (j.shotTasks || [])) addId(st?.mediaId);
     }
     return protectedIds;
   }
