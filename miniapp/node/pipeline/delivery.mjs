@@ -8,6 +8,7 @@ import {
   generateSrtDocument,
   normalizePostProduction,
 } from '../post-production.mjs';
+import { localizeProjectContent, wrapLocalizedCaption } from '../localization.mjs';
 import { runVideoQc } from '../qc.mjs';
 import { buildPublishCopyText, createZipBuffer } from '../zip-bundle.mjs';
 import { buildVoiceoverText } from './helpers.mjs';
@@ -767,6 +768,137 @@ export function createDeliveryHandlers({
     };
   }
 
+/** v2.6：零云端视频额度多语种出海本地化（翻译脚本/字幕/文案 + 目标语种 TTS + 本地 FFmpeg 重渲） */
+  async function localizeProject(projectId, { targetLang, voiceId, voiceEmotion } = {}) {
+    const project = await store.getProject(projectId);
+    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
+
+    const ffStatus = await ffmpeg.checkAvailable();
+    if (!ffStatus.available) {
+      throw Object.assign(new Error('本机未检测到 ffmpeg，无法执行多语种本地化重渲'), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
+
+    const sourceId = project.rawOutputVideo?.id || project.outputVideo?.id;
+    if (!sourceId) {
+      throw Object.assign(new Error('请先生成至少一条成片后，再一键本地化导出多语种版本'), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
+    const sourceMeta = await mediaStore.getMeta(sourceId);
+    if (!sourceMeta?.filePath) {
+      throw Object.assign(new Error('找不到本地成片视频文件'), { code: 'NOT_FOUND', status: 404 });
+    }
+
+    const localized = await localizeProjectContent({
+      project,
+      targetLang,
+      agent: context.agent,
+    });
+    const { locale } = localized;
+
+    // 按词边界包装多语种字幕文本，避免拉丁/韩文单词截断
+    const wrappedShots = localized.shots.map((s) => ({
+      ...s,
+      voiceover: wrapLocalizedCaption(s.voiceover, locale.maxCharsPerLine, locale.wordWrap).join(' '),
+    }));
+
+    const postCfg = normalizePostProduction({
+      ...(project.postProduction || {}),
+      badgeText: localized.badgeText,
+      coverTitle: localized.coverTitle,
+    });
+    const localizedProject = {
+      ...project,
+      productName: localized.productName,
+      shots: wrappedShots,
+      publishCopy: localized.publishCopy,
+      postProduction: postCfg,
+    };
+
+    const chosenVoiceId = String(voiceId || locale.defaultVoiceId).trim();
+    const chosenEmotion = String(voiceEmotion || project.voiceEmotion || 'happy').trim();
+    const voiceText = buildVoiceoverText(wrappedShots);
+    let voiceMedia = null;
+    if (voiceText) {
+      try {
+        voiceMedia = await matrix.synthesizeSpeech({
+          text: voiceText,
+          voiceId: chosenVoiceId,
+          emotion: chosenEmotion,
+          projectId: project.id,
+        });
+      } catch (err) {
+        context.logger?.warn?.('localize_tts_skip', { lang: locale.code, message: err?.message });
+      }
+    }
+
+    const latestJob = project.latestJobId ? await store.getJob(project.latestJobId) : null;
+    const bgmMediaId = postCfg.customBgmMedia?.id ?? latestJob?.bgmMediaId ?? null;
+    const [voiceMeta, bgmMeta, wmMeta, probe] = await Promise.all([
+      voiceMedia?.id ? mediaStore.getMeta(voiceMedia.id) : null,
+      bgmMediaId ? mediaStore.getMeta(bgmMediaId) : null,
+      postCfg.watermarkMedia?.id ? mediaStore.getMeta(postCfg.watermarkMedia.id) : null,
+      ffmpeg.probe(sourceMeta.filePath).catch(() => ({ width: 0, height: 0, duration: 0 })),
+    ]);
+
+    const dims = RATIO_DIMENSIONS[project.ratio || '9:16'] ?? RATIO_DIMENSIONS['9:16'];
+    const post = await preparePostProductionAss(localizedProject, {
+      totalDuration: probe.duration || Number(project.duration) || 8,
+      width: probe.width || dims.width,
+      height: probe.height || dims.height,
+    });
+
+    const tempOut = join(mediaStore.mediaDirPath(), `loc_${locale.code}_${randomUUID().slice(0, 6)}.mp4`);
+    let localizedVideo = null;
+    try {
+      await ffmpeg.muxVideoWithAudio({
+        videoPath: sourceMeta.filePath,
+        voicePath: voiceMeta?.filePath ?? null,
+        bgmPath: bgmMeta?.filePath ?? null,
+        outputPath: tempOut,
+        assPath: post.assPath,
+        bgmDucking: post.cfg.bgmDucking,
+        voiceSpeed: post.cfg.voiceSpeed,
+        normalizeLoudness: post.cfg.normalizeLoudness,
+        watermarkPath: wmMeta?.filePath ?? null,
+        watermarkPosition: post.cfg.watermarkPosition,
+        watermarkOpacity: post.cfg.watermarkOpacity,
+      });
+      localizedVideo = await mediaStore.saveFromLocalPath(tempOut, {
+        filename: `${project.productName || '带货成片'}_${locale.code.toUpperCase()}.mp4`,
+        kind: 'video',
+        projectId: project.id,
+      });
+    } finally {
+      await post.cleanup();
+      await unlink(tempOut).catch(() => {});
+    }
+
+    const thumbMeta = await renderProjectThumbnail(localizedProject, sourceMeta.filePath, {
+      timestampSec: postCfg.coverTimestamp ?? 0.5,
+    }).catch(() => null);
+
+    const exportItem = {
+      lang: locale.code,
+      label: locale.label,
+      voiceId: chosenVoiceId,
+      usedAgent: localized.usedAgent,
+      video: { id: localizedVideo.id, url: localizedVideo.url },
+      thumbnail: thumbMeta ? { id: thumbMeta.id, url: thumbMeta.url } : null,
+      publishCopy: localized.publishCopy,
+      shots: wrappedShots.map((s) => ({ id: s.id, voiceover: s.voiceover, onScreenText: s.onScreenText })),
+      createdAt: new Date().toISOString(),
+    };
+
+    const updated = await store.updateProject(projectId, (cur) => {
+      const prev = Array.isArray(cur.localizedExports) ? cur.localizedExports : [];
+      return {
+        ...cur,
+        localizedExports: [exportItem, ...prev.filter((item) => item.lang !== locale.code)],
+      };
+    });
+    emit('project.updated', { project: updated });
+    return { ok: true, localizedExport: exportItem, project: updated };
+  }
+
   return {
     generateAbHookVariants,
     previewVoiceover,
@@ -774,6 +906,7 @@ export function createDeliveryHandlers({
     transcodeProjectRatio,
     exportDeliveryBundle,
     extractCustomCoverFrame,
+    localizeProject,
     runProjectQc,
   };
 }

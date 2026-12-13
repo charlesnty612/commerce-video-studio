@@ -5,6 +5,7 @@ import { join } from 'node:path';
 
 import { COMPLIANCE_PLATFORMS } from './compliance.mjs';
 import { IP_AVATAR_STYLES } from './ip-avatar.mjs';
+import { SUPPORTED_LOCALES } from './localization.mjs';
 import { createFfmpeg } from './ffmpeg.mjs';
 import { DEFAULT_POST_PRODUCTION, SUBTITLE_STYLES, TRANSITION_TYPES } from './post-production.mjs';
 import { createMatrixClient, VIDEO_TIERS } from './matrix-client.mjs';
@@ -211,6 +212,7 @@ export async function start(context) {
         assets,
         compliancePlatforms: COMPLIANCE_PLATFORMS,
         ipAvatarStyles: IP_AVATAR_STYLES,
+        supportedLocales: SUPPORTED_LOCALES,
         projects,
         jobs,
         batches,
@@ -441,6 +443,20 @@ export async function start(context) {
         const result = await pipeline.extractCustomCoverFrame(projectId, body);
         return sendJson(res, 200, result);
       }
+      if (action === 'localize') {
+        const result = await pipeline.localizeProject(projectId, {
+          targetLang: body.targetLang || body.lang || 'en',
+          voiceId: body.voiceId,
+          voiceEmotion: body.voiceEmotion,
+        });
+        return sendJson(res, 200, result);
+      }
+      if (action === 'clone-winner') {
+        const result = await pipeline.cloneWinnerProject(projectId, {
+          variantTag: body.variantTag || '',
+        });
+        return sendJson(res, 200, result);
+      }
       if (action === 'qc') {
         const result = await pipeline.runProjectQc(projectId);
         return sendJson(res, 200, result);
@@ -458,6 +474,14 @@ export async function start(context) {
         ].join('\n');
         return sendJson(res, 200, { copyText });
       }
+    }
+
+    const metricsMatch = /^\/api\/projects\/([A-Za-z0-9_-]+)\/metrics$/.exec(path);
+    if (metricsMatch && req.method === 'PUT') {
+      const [, projectId] = metricsMatch;
+      const body = await readJsonBody(req);
+      const result = await pipeline.updateProjectMetrics(projectId, body);
+      return sendJson(res, 200, result);
     }
 
     const shotReorderMatch = /^\/api\/projects\/([A-Za-z0-9_-]+)\/shots\/reorder$/.exec(path);
