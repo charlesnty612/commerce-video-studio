@@ -366,6 +366,12 @@ export async function start(context) {
         const result = await pipeline.reassembleMultiShot(projectId);
         return sendJson(res, 200, { job: result.job, project: result.project });
       }
+      if (action === 'ab-variants') {
+        const result = await pipeline.generateAbHookVariants(projectId, {
+          hookIndices: Array.isArray(body.hookIndices) ? body.hookIndices : undefined,
+        });
+        return sendJson(res, 200, { job: result.job, project: result.project });
+      }
       if (action === 'compliance-fix') {
         const project = await pipeline.fixProjectCompliance(projectId);
         return sendJson(res, 200, { project });
@@ -383,6 +389,25 @@ export async function start(context) {
         ].join('\n');
         return sendJson(res, 200, { copyText });
       }
+    }
+
+    const shotReorderMatch = /^\/api\/projects\/([A-Za-z0-9_-]+)\/shots\/reorder$/.exec(path);
+    if (shotReorderMatch && req.method === 'POST') {
+      const [, projectId] = shotReorderMatch;
+      const body = await readJsonBody(req);
+      const project = await pipeline.reorderShots(projectId, body.shotIds);
+      return sendJson(res, 200, { project });
+    }
+
+    const shotTrimMatch = /^\/api\/projects\/([A-Za-z0-9_-]+)\/shots\/([A-Za-z0-9_-]+)\/trim$/.exec(path);
+    if (shotTrimMatch && req.method === 'PUT') {
+      const [, projectId, shotId] = shotTrimMatch;
+      const body = await readJsonBody(req);
+      const project = await pipeline.trimShot(projectId, shotId, {
+        trimStart: body.trimStart,
+        trimEnd: body.trimEnd,
+      });
+      return sendJson(res, 200, { project });
     }
 
     const shotRegenerateMatch = /^\/api\/projects\/([A-Za-z0-9_-]+)\/shots\/([A-Za-z0-9_-]+)\/regenerate$/.exec(path);

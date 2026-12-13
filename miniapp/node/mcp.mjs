@@ -231,6 +231,45 @@ export const MCP_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'commerce_edit_shots',
+    description: '轻量剪辑项目分镜：支持按 shotIds 重排分镜顺序，以及按 trims 设置单镜入点/出点裁剪（trimStart/trimEnd，单位秒）；不消耗视频生成额度。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: '项目 ID' },
+        shotIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：重排后的完整分镜 ID 顺序列表',
+        },
+        trims: {
+          type: 'array',
+          items: { type: 'object' },
+          description: '可选：单镜裁剪数组，每项为 { shotId, trimStart, trimEnd }',
+        },
+      },
+      required: ['projectId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'commerce_generate_ab_variants',
+    description: '复用已生成的视频或全部分镜素材，批量替换不同黄金 3 秒 Hook 开头（含独立配音、动态字幕与爆款封面），一键生成最多 3 版 A/B 测款成片。本地 FFmpeg 合成，不消耗视频生成额度（仅可能调用 TTS 配音）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: '项目 ID（需已有成片或全部多镜素材）' },
+        hookIndices: {
+          type: 'array',
+          items: { type: 'number' },
+          description: '可选：要生成的开头索引数组（如 [0, 1, 2]），默认生成前 3 条开头',
+        },
+      },
+      required: ['projectId'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 function jsonRpcResult(res, id, result) {
@@ -425,6 +464,44 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
           projectId: args.projectId,
           shotId: args.shotId,
           note: '该分镜已重新提交渲染（会消耗视频额度），其余分镜素材保持不动；完成后会自动重新拼接成片，请用 commerce_get_project 查看进度。',
+        }));
+      }
+
+      if (toolName === 'commerce_edit_shots') {
+        if (!Array.isArray(args.shotIds) && !Array.isArray(args.trims)) {
+          return jsonRpcResult(res, id, toolFailure('请至少提供 shotIds 或 trims 参数之一'));
+        }
+        let project = null;
+        if (Array.isArray(args.shotIds)) {
+          project = await pipeline.reorderShots(args.projectId, args.shotIds);
+        }
+        if (Array.isArray(args.trims)) {
+          for (const item of args.trims) {
+            if (!item || typeof item !== 'object' || !item.shotId) {
+              return jsonRpcResult(res, id, toolFailure('trims 每项必须包含 shotId'));
+            }
+            project = await pipeline.trimShot(args.projectId, String(item.shotId), {
+              trimStart: item.trimStart ?? 0,
+              trimEnd: item.trimEnd ?? null,
+            });
+          }
+        }
+        return jsonRpcResult(res, id, toolSuccess({
+          project,
+          note: '分镜顺序/裁剪已保存，可在成片页点击重新拼接或直接生成 A/B 测款变体。',
+        }));
+      }
+
+      if (toolName === 'commerce_generate_ab_variants') {
+        const result = await pipeline.generateAbHookVariants(args.projectId, {
+          hookIndices: args.hookIndices,
+        });
+        return jsonRpcResult(res, id, toolSuccess({
+          jobId: result.job.id,
+          status: result.job.status,
+          stageLabel: result.job.stageLabel,
+          projectId: args.projectId,
+          note: '已开始在本地批量合成多版黄金 3 秒 Hook A/B 测款成片，完成后可通过 commerce_get_project 读取 project.abVariants。',
         }));
       }
     } catch (err) {
