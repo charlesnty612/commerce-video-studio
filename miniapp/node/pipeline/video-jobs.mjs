@@ -1,3 +1,4 @@
+import { selectIpPoseForShot } from '../ip-avatar.mjs';
 import { randomUUID } from 'node:crypto';
 import { unlink } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -241,8 +242,17 @@ export function createVideoJobHandlers({
     const hasAiShots = targets.some((shot) => !realMetaByShotId.has(shot.id));
 
     let shotRefUrl = '';
+    let productUrls = [];
+    const ipPoseUrlCache = new Map();
+    const resolveIpPoseUrl = async (media) => {
+      if (!media?.id) return '';
+      if (ipPoseUrlCache.has(media.id)) return ipPoseUrlCache.get(media.id);
+      const url = await uploadFrameUrl(media.id);
+      ipPoseUrlCache.set(media.id, url || '');
+      return url || '';
+    };
     if (hasAiShots) {
-      const productUrls = await uploadProjectImagesToProvider(project);
+      productUrls = await uploadProjectImagesToProvider(project);
       shotRefUrl = await uploadFrameUrl(project.lockFrame?.id);
       if (!shotRefUrl) shotRefUrl = productUrls[0] || '';
     }
@@ -276,6 +286,14 @@ export function createVideoJobHandlers({
         20 + Math.round((i / targets.length) * 38),
         `正在提交第 ${shot.order} 镜渲染任务（${i + 1}/${targets.length}）...`,
       );
+      const selectedPose = project.ipAvatar
+        ? selectIpPoseForShot(project.ipAvatar, shot, i, targets.length)
+        : { poseId: 'talking_head', media: null };
+      const shotIpUrl = selectedPose.media ? await resolveIpPoseUrl(selectedPose.media) : '';
+      const effectiveFirstFrame = shotIpUrl || shotRefUrl;
+      const effectiveRefs = shotIpUrl
+        ? [shotIpUrl, ...productUrls.filter((u) => u && u !== shotIpUrl)]
+        : (shotRefUrl ? [shotRefUrl] : []);
       const prompt = compileVideoPrompt({
         project,
         scene,
@@ -283,9 +301,9 @@ export function createVideoJobHandlers({
         workflowOption: project.workflowChoice ?? null,
         tierId: tier.id,
         shot,
-        refCount: shotRefUrl ? 1 : 0,
+        refCount: shotIpUrl ? productUrls.filter((u) => u && u !== shotIpUrl).length : (shotRefUrl ? 1 : 0),
         useFirstLast: false,
-        hasIpAvatar: false,
+        hasIpAvatar: Boolean(shotIpUrl),
         hasVoiceSample: false,
       });
       const submitted = await matrix.submitVideo({
@@ -295,8 +313,8 @@ export function createVideoJobHandlers({
         resolution: tier.defaultResolution,
         ratio: project.ratio || '9:16',
         mode: 'keyframe',
-        firstFrameUrl: shotRefUrl,
-        referenceImageUrls: shotRefUrl ? [shotRefUrl] : [],
+        firstFrameUrl: effectiveFirstFrame,
+        referenceImageUrls: effectiveRefs,
       });
       shotTasks.push({
         shotId: shot.id,
@@ -304,6 +322,7 @@ export function createVideoJobHandlers({
         seconds: shotSubmitDuration(shot.seconds, tier),
         taskId: submitted.taskId,
         model: submitted.model,
+        ipPoseId: shotIpUrl ? selectedPose.poseId : null,
         clipSource: 'ai',
         status: 'polling',
         mediaId: null,
