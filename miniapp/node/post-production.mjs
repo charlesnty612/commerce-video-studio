@@ -180,6 +180,27 @@ export function detectCjkFont() {
   return cachedCjkFont;
 }
 
+export function detectFontForLocale(targetLang = '') {
+  const lang = String(targetLang || '').trim().toLowerCase().split(/[-_]/)[0];
+  if (lang === 'th') {
+    const thaiCandidates = [
+      { file: '/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf', name: 'Noto Sans Thai' },
+      { file: '/usr/share/fonts/truetype/tlwg/Loma.ttf', name: 'Loma' },
+      { file: '/System/Library/Fonts/Thonburi.ttc', name: 'Thonburi' },
+      { file: 'C:\\Windows\\Fonts\\leelawui.ttf', name: 'Leelawadee UI' },
+      { file: 'C:\\Windows\\Fonts\\tahoma.ttf', name: 'Tahoma' },
+    ];
+    for (const item of thaiCandidates) {
+      try {
+        if (existsSync(item.file)) return item;
+      } catch {
+        // ignore fs access error
+      }
+    }
+  }
+  return detectCjkFont();
+}
+
 export function escapeAssText(text) {
   return String(text ?? '')
     .replace(/\\/g, '\\\\')
@@ -201,13 +222,14 @@ export function formatAssTime(seconds) {
   return `${hr}:${pad2(min)}:${pad2(sec)}.${pad2(cs)}`;
 }
 
-/** 按中文标点与单行最大字数切分短句，保证每条字幕 1 行或 2 行清晰易读。 */
-export function splitCaptionSegments(text, maxCharsPerCue = 14) {
+/** 按标点与单行最大字数切分短句；wordWrap=true 时按词边界折行，避免英文等单词被截断。 */
+export function splitCaptionSegments(text, maxCharsPerCue = 14, { wordWrap = false } = {}) {
   const cleaned = String(text ?? '')
     .replace(/\s+/g, ' ')
     .replace(/[""「」『』【】]/g, '')
     .trim();
   if (!cleaned) return [];
+  const safeMax = Math.max(4, Number(maxCharsPerCue) || 14);
 
   const rawParts = cleaned
     .split(/(?<=[。！？!?；;，,、])/u)
@@ -216,16 +238,42 @@ export function splitCaptionSegments(text, maxCharsPerCue = 14) {
 
   const segments = [];
   for (const part of rawParts) {
-    if (part.length <= maxCharsPerCue) {
-      if (segments.length && segments[segments.length - 1].length + part.length + 1 <= maxCharsPerCue) {
+    if (part.length <= safeMax) {
+      if (segments.length && segments[segments.length - 1].length + part.length + 1 <= safeMax) {
         segments[segments.length - 1] = `${segments[segments.length - 1]} ${part}`;
       } else {
         segments.push(part);
       }
       continue;
     }
-    // 过长子句按 maxCharsPerCue 均匀切分
-    const chunks = Math.ceil(part.length / maxCharsPerCue);
+    if (wordWrap && part.includes(' ')) {
+      const words = part.split(/\s+/).filter(Boolean);
+      let cur = '';
+      for (const w of words) {
+        if (w.length > safeMax) {
+          if (cur) {
+            segments.push(cur);
+            cur = '';
+          }
+          for (let i = 0; i < w.length; i += safeMax) {
+            segments.push(w.slice(i, i + safeMax));
+          }
+          continue;
+        }
+        if (!cur) {
+          cur = w;
+        } else if ((cur.length + 1 + w.length) <= safeMax) {
+          cur = `${cur} ${w}`;
+        } else {
+          segments.push(cur);
+          cur = w;
+        }
+      }
+      if (cur) segments.push(cur);
+      continue;
+    }
+    // 过长子句按 safeMax 均匀切分
+    const chunks = Math.ceil(part.length / safeMax);
     const chunkLen = Math.ceil(part.length / chunks);
     for (let i = 0; i < part.length; i += chunkLen) {
       const slice = part.slice(i, i + chunkLen).trim();
@@ -286,7 +334,10 @@ export function highlightAssKeywords(text, keywords = [], highlightColour = '&H0
  * - 多镜模式按 `shotDurations` 精确对齐每镜时间窗口（并扣除 xfade 重叠时长）；
  * - 单镜模式按每句字数比例铺满 `totalDuration`。
  */
-export function buildSubtitleCues(project = {}, { totalDuration = 0, shotDurations = [], transitionDuration = 0 } = {}) {
+export function buildSubtitleCues(
+  project = {},
+  { totalDuration = 0, shotDurations = [], transitionDuration = 0, maxCharsPerCue = 14, wordWrap = false } = {},
+) {
   const shots = Array.isArray(project.shots) ? project.shots : [];
   const cues = [];
   const td = Math.max(0, Number(transitionDuration) || 0);
@@ -300,7 +351,7 @@ export function buildSubtitleCues(project = {}, { totalDuration = 0, shotDuratio
       const startWin = i === 0 ? 0 : Math.max(0, cursor - td);
       const endWin = startWin + dur;
       const text = String(shot?.voiceover || shot?.onScreenText || '').trim();
-      const segs = splitCaptionSegments(text, 14);
+      const segs = splitCaptionSegments(text, maxCharsPerCue, { wordWrap });
       if (segs.length) {
         const totalChars = segs.reduce((sum, s) => sum + Math.max(1, s.length), 0);
         let segCursor = startWin + 0.08;
@@ -326,8 +377,8 @@ export function buildSubtitleCues(project = {}, { totalDuration = 0, shotDuratio
   const fullText = shots
     .map((s) => String(s?.voiceover || s?.onScreenText || '').trim())
     .filter(Boolean)
-    .join('，');
-  const segs = splitCaptionSegments(fullText, 14);
+    .join(wordWrap ? ' ' : '，');
+  const segs = splitCaptionSegments(fullText, maxCharsPerCue, { wordWrap });
   if (!segs.length) return [];
 
   const duration = Math.max(2, Number(totalDuration) || Number(project.duration) || 8);
@@ -359,10 +410,11 @@ export function generateAssDocument({
   height = 1280,
   totalDuration = 10,
   fontName = '',
+  targetLang = '',
 } = {}) {
   const cfg = normalizePostProduction(postProduction);
   const styleDef = SUBTITLE_STYLES[cfg.subtitleStyle] ?? SUBTITLE_STYLES.commerce_pop;
-  const resolvedFont = fontName || detectCjkFont().name || 'Sans';
+  const resolvedFont = fontName || detectFontForLocale(targetLang).name || 'Sans';
   const highlights = extractCommerceHighlights(project);
 
   const isPortrait = height >= width;
@@ -430,16 +482,19 @@ export function generateCoverCardAss({
   width = 720,
   height = 1280,
   fontName = '',
+  maxCharsPerCue = 10,
+  wordWrap = false,
+  targetLang = '',
 } = {}) {
   const cfg = normalizePostProduction(postProduction);
-  const resolvedFont = fontName || detectCjkFont().name || 'Sans';
+  const resolvedFont = fontName || detectFontForLocale(targetLang).name || 'Sans';
   const highlights = extractCommerceHighlights(project);
 
   const selectedHook = Array.isArray(project.hooks)
     ? String(project.hooks[project.selectedHookIndex || 0] ?? '').replace(/^[^：]+：\s*"?|"?$/g, '').trim()
     : '';
   const rawTitle = cfg.coverTitle || selectedHook || String(project.productName || '爆款好物推荐').trim();
-  const titleLines = splitCaptionSegments(rawTitle, 10).slice(0, 2);
+  const titleLines = splitCaptionSegments(rawTitle, maxCharsPerCue, { wordWrap }).slice(0, 2);
   const titleText = titleLines.length ? titleLines.map(escapeAssText).join('\\N') : escapeAssText(rawTitle.slice(0, 18));
   const badgeText = cfg.badgeText || highlights.autoBadgeText;
   const priceTag = cfg.priceTag || highlights.autoPriceTag;

@@ -43,6 +43,7 @@ import {
 } from './ip-avatar.mjs';
 import { createAssetHandlers } from './pipeline/assets.mjs';
 import { createDeliveryHandlers } from './pipeline/delivery.mjs';
+import { buildWinnerClonePayload, normalizeMetrics } from './metrics.mjs';
 
 export { isJobPollExpired };
 
@@ -1020,7 +1021,16 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
 
   async function preparePostProductionAss(
     project,
-    { totalDuration = 0, shotDurations = [], transitionDuration = null, width = 720, height = 1280 } = {},
+    {
+      totalDuration = 0,
+      shotDurations = [],
+      transitionDuration = null,
+      width = 720,
+      height = 1280,
+      maxCharsPerCue = 14,
+      wordWrap = false,
+      targetLang = '',
+    } = {},
   ) {
     const cfg = normalizePostProduction(project?.postProduction);
     if (!cfg.subtitlesEnabled && !cfg.badgeEnabled) {
@@ -1030,7 +1040,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       ? Math.max(0, Number(transitionDuration) || 0)
       : (cfg.transition !== 'none' && shotDurations.length > 1 ? cfg.transitionDuration : 0);
     const cues = cfg.subtitlesEnabled
-      ? buildSubtitleCues(project, { totalDuration, shotDurations, transitionDuration: td })
+      ? buildSubtitleCues(project, { totalDuration, shotDurations, transitionDuration: td, maxCharsPerCue, wordWrap })
       : [];
     const assText = generateAssDocument({
       project,
@@ -1039,6 +1049,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       width,
       height,
       totalDuration: Math.max(2, Number(totalDuration) || Number(project?.duration) || 8),
+      targetLang,
     });
     if (!assText) return { cfg, assPath: null, cleanup: async () => {} };
     const assPath = join(mediaStore.mediaDirPath(), `post_${randomUUID().slice(0, 8)}.ass`);
@@ -1050,7 +1061,11 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     };
   }
 
-  async function renderProjectThumbnail(project, videoFilePath, { timestampSec = null } = {}) {
+  async function renderProjectThumbnail(
+    project,
+    videoFilePath,
+    { timestampSec = null, maxCharsPerCue = 10, wordWrap = false, targetLang = '' } = {},
+  ) {
     const cfg = normalizePostProduction(project?.postProduction);
     const effectiveTs = timestampSec !== null && timestampSec !== undefined ? timestampSec : cfg.coverTimestamp;
     const dims = RATIO_DIMENSIONS[project?.ratio || '9:16'] ?? RATIO_DIMENSIONS['9:16'];
@@ -1063,6 +1078,9 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
           postProduction: cfg,
           width: dims.width,
           height: dims.height,
+          maxCharsPerCue,
+          wordWrap,
+          targetLang,
         });
         coverAssPath = join(mediaStore.mediaDirPath(), `cover_${randomUUID().slice(0, 8)}.ass`);
         await writeFile(coverAssPath, assText, 'utf8');
@@ -2592,6 +2610,53 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     return { ok: true, project: latest, asset: boundAsset, ipAvatar: latest?.ipAvatar ?? ipAvatar };
   }
 
+  async function updateProjectMetrics(projectId, input = {}) {
+    const project = await store.getProject(projectId);
+    if (!project) {
+      throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
+    }
+    const metrics = normalizeMetrics(input, project.metrics);
+    const updated = await store.updateProject(projectId, (cur) => ({ ...cur, metrics }));
+    emit('project.updated', { project: updated });
+    return { ok: true, metrics, project: updated };
+  }
+
+  async function cloneWinnerProject(projectId, { variantTag = '' } = {}) {
+    const project = await store.getProject(projectId);
+    if (!project) {
+      throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
+    }
+    const payload = buildWinnerClonePayload(project, { variantTag });
+    const created = await createProject(payload);
+    const patch = {
+      mode: payload.mode || created.mode,
+      includeBgm: payload.includeBgm !== false,
+      realClips: Array.isArray(payload.realClips) ? payload.realClips : [],
+      referenceVideo: payload.referenceVideo ?? null,
+      lockFrame: payload.lockFrame ?? null,
+      endLockFrame: payload.endLockFrame ?? null,
+      ipAvatar: payload.ipAvatar ?? created.ipAvatar ?? null,
+      clonedFromProjectId: payload.clonedFromProjectId,
+      clonedWinningVariant: payload.clonedWinningVariant,
+    };
+    if (Array.isArray(payload.hooks) && payload.hooks.length) {
+      patch.hooks = payload.hooks;
+      patch.selectedHookIndex = payload.selectedHookIndex ?? 0;
+    }
+    if (Array.isArray(payload.shots) && payload.shots.length) {
+      patch.shots = payload.shots;
+    }
+    if (payload.publishCopy) {
+      patch.publishCopy = payload.publishCopy;
+    }
+    if (payload.postProduction) {
+      patch.postProduction = normalizePostProduction(payload.postProduction);
+    }
+    const hydrated = await updateScript(created.id, patch);
+    emit('project.updated', { project: hydrated });
+    return { ok: true, project: hydrated, sourceProjectId: projectId, variantTag: payload.clonedWinningVariant };
+  }
+
   return {
     loadScenes,
     loadPresets,
@@ -2624,6 +2689,9 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     transcodeProjectRatio: deliveryHandlers.transcodeProjectRatio,
     exportDeliveryBundle: deliveryHandlers.exportDeliveryBundle,
     extractCustomCoverFrame: deliveryHandlers.extractCustomCoverFrame,
+    localizeProject: deliveryHandlers.localizeProject,
+    updateProjectMetrics,
+    cloneWinnerProject,
     runProjectQc: deliveryHandlers.runProjectQc,
     pollPendingJobsOnce,
     restore,
