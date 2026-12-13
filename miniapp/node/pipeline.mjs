@@ -530,18 +530,26 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       const hasGeneratedClips = (cur.shots || []).some((s) => Boolean(s.clipMedia?.id));
       let dynamicScriptPatch = {};
       if (!hasGeneratedClips) {
-        const workflowChoice = pickWorkflowOption(sceneForCur, cur.workflowOptionId);
-        const productionMode = normalizeProductionMode(cur.productionMode) || 'single';
+        const workflowChoice = pickWorkflowOption(sceneForCur, cur.workflowChoice?.optionId);
+        const productionMode = normalizeProductionMode(cur.productionMode)
+          || normalizeProductionMode(sceneForCur.recommendedProductionMode)
+          || 'single';
         const dynamicBuilt = buildSceneWorkflowScript({
+          project: {
+            ...cur,
+            productName: productDna.productName,
+            sellingPoints: productDna.sellingPoints,
+            targetAudience: productDna.targetAudience,
+            workflowChoice,
+            productionMode,
+          },
           scene: sceneForCur,
-          workflowOptionId: workflowChoice?.id ?? '',
-          productionMode,
-          productName: productDna.productName,
-          sellingPoints: productDna.sellingPoints,
-          targetAudience: productDna.targetAudience,
           productDna,
+          workflowOption: workflowChoice,
+          productionMode,
+          hookIndex: cur.selectedHookIndex ?? 0,
         });
-        const paced = applyPacing(dynamicBuilt.shots);
+        const paced = applyPacing(dynamicBuilt.shots.map(normalizeShot));
         dynamicScriptPatch = {
           hooks: dynamicBuilt.hooks,
           shots: paced.shots,
