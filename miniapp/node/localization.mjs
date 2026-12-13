@@ -63,10 +63,11 @@ export function getLocaleConfig(lang) {
 export function wrapLocalizedCaption(text, maxChars = 24, wordWrap = true) {
   const clean = String(text || '').replace(/\s+/g, ' ').trim();
   if (!clean) return [];
+  const safeMax = Math.max(4, Number(maxChars) || 24);
   if (!wordWrap || !clean.includes(' ')) {
     const out = [];
-    for (let i = 0; i < clean.length; i += maxChars) {
-      out.push(clean.slice(i, i + maxChars));
+    for (let i = 0; i < clean.length; i += safeMax) {
+      out.push(clean.slice(i, i + safeMax));
     }
     return out;
   }
@@ -74,9 +75,19 @@ export function wrapLocalizedCaption(text, maxChars = 24, wordWrap = true) {
   const lines = [];
   let cur = '';
   for (const w of words) {
+    if (w.length > safeMax) {
+      if (cur) {
+        lines.push(cur);
+        cur = '';
+      }
+      for (let i = 0; i < w.length; i += safeMax) {
+        lines.push(w.slice(i, i + safeMax));
+      }
+      continue;
+    }
     if (!cur) {
       cur = w;
-    } else if ((cur.length + 1 + w.length) <= maxChars) {
+    } else if ((cur.length + 1 + w.length) <= safeMax) {
       cur = `${cur} ${w}`;
     } else {
       lines.push(cur);
@@ -140,7 +151,7 @@ export async function localizeProjectContent({ project, targetLang, agent = null
       hashtags: Array.isArray(project?.publishCopy?.hashtags) ? project.publishCopy.hashtags : [],
       cta: project?.publishCopy?.cta || '',
     },
-    badgeText: project?.postProduction?.badgeText || project?.sellingPoints?.[0] || '',
+    badgeText: project?.postProduction?.badgeText || (Array.isArray(project?.sellingPoints) ? (project.sellingPoints[0] || '') : ''),
     coverTitle: project?.postProduction?.coverTitle || '',
     shots: shots.map((s) => ({
       id: s.id,

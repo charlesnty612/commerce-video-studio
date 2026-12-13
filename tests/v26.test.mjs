@@ -13,6 +13,7 @@ import {
   wrapLocalizedCaption,
 } from '../miniapp/node/localization.mjs';
 import { buildWinnerClonePayload, normalizeMetrics } from '../miniapp/node/metrics.mjs';
+import { buildSubtitleCues, generateAssDocument } from '../miniapp/node/post-production.mjs';
 import { createAssetHandlers } from '../miniapp/node/pipeline/assets.mjs';
 import { createStore } from '../miniapp/node/store.mjs';
 import { start } from '../miniapp/node/server.mjs';
@@ -41,8 +42,8 @@ test('v2.6 unit: localization helpers, metrics scoring & winner clone payload', 
   const localized = await localizeProjectContent({
     project: {
       productName: '冰丝防晒衣',
-      sellingPoints: 'UPF50+ 冰感透气',
-      shots: [{ id: 's1', voiceover: '夏天穿它冰凉透气不闷汗', caption: 'UPF50+冰感防晒' }],
+      sellingPoints: ['UPF50+ 冰感透气', '到手价 99元'],
+      shots: [{ id: 's1', voiceover: '夏天穿它冰凉透气不闷汗', onScreenText: 'UPF50+冰感防晒' }],
       publishCopy: { title: '夏天防晒就选它', hashtags: ['#防晒衣'], cta: '点击小黄车' },
     },
     targetLang: 'en',
@@ -50,6 +51,44 @@ test('v2.6 unit: localization helpers, metrics scoring & winner clone payload', 
   assert.equal(localized.locale.code, 'en');
   assert.equal(localized.shots.length, 1);
   assert.ok(localized.publishCopy.title.length > 0);
+
+  // 回归：英文字幕按词边界换行不得在单词中间截断，且不泄露中文价格角标
+  const enCues = buildSubtitleCues(
+    {
+      shots: [{ id: 's1', voiceover: 'Ultra breathable summer cooling jacket for daily outdoor commute' }],
+      duration: 6,
+    },
+    { totalDuration: 6, maxCharsPerCue: 28, wordWrap: true },
+  );
+  assert.ok(enCues.length >= 2);
+  assert.ok(enCues.every((c) => !/breat$|summ$|jack$/.test(c.text)));
+  const enAss = generateAssDocument({
+    project: {
+      productName: 'UV Cooling Jacket',
+      sellingPoints: ['UPF50+ Breathable'],
+      hooks: ['Stay cool all summer'],
+      postProduction: { badgeText: 'UPF50+ Breathable' },
+    },
+    cues: enCues,
+    targetLang: 'en',
+  });
+  assert.doesNotMatch(enAss, /99元|冰感透气/);
+
+  // 回归：normalizeMetrics 尊重显式指定的 winningVariantTag 与清空操作
+  const metricsExplicit = normalizeMetrics({
+    impressions: 20000,
+    retention3s: 52,
+    ctr: 7.5,
+    orders: 60,
+    winningVariantTag: 'A',
+    variantMetrics: [
+      { variantTag: 'A', impressions: 8000, retention3s: 38, ctr: 4.1, orders: 12 },
+      { variantTag: 'B', impressions: 12000, retention3s: 58, ctr: 8.2, orders: 48 },
+    ],
+  });
+  assert.equal(metricsExplicit.winningVariantTag, 'A');
+  const metricsCleared = normalizeMetrics({ winningVariantTag: '', variantMetrics: metricsExplicit.variantMetrics });
+  assert.equal(metricsCleared.winningVariantTag, null);
 
   const metrics = normalizeMetrics({
     impressions: 20000,
@@ -112,6 +151,34 @@ test('v2.6 integration: zero-credit localize + metrics loop + clone-winner + MCP
     '-c:a', 'aac', '-shortest',
     sampleMp4,
   ]);
+  const sampleMp3 = join(synthDir, 'tts.mp3');
+  await runFf(['-y', '-f', 'lavfi', '-i', 'sine=frequency=660:duration=1.5', '-c:a', 'libmp3lame', sampleMp3]);
+  const sampleMp3Buf = await readFile(sampleMp3);
+
+  let ttsShouldFail = false;
+  const { createServer } = await import('node:http');
+  const mediaSrv = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'audio/mpeg' });
+    res.end(sampleMp3Buf);
+  });
+  await new Promise((r) => mediaSrv.listen(0, '127.0.0.1', r));
+  const mediaPort = mediaSrv.address().port;
+
+  const connector = {
+    async list() {
+      return {
+        tools: [{ toolRef: 'ref_tts', name: 'matrix__synthesize_speech' }],
+        partial: false,
+      };
+    },
+    async call(ref) {
+      if (ref === 'ref_tts') {
+        if (ttsShouldFail) throw new Error('mock tts outage');
+        return { kind: 'connector', value: { code: 0, success_items: [{ url: `http://127.0.0.1:${mediaPort}/tts.mp3` }] } };
+      }
+      return { kind: 'connector', value: { code: 0, success_items: [] } };
+    },
+  };
 
   const handle = await start({
     pluginRoot: PLUGIN_ROOT,
@@ -119,6 +186,20 @@ test('v2.6 integration: zero-credit localize + metrics loop + clone-winner + MCP
     host: '127.0.0.1',
     port: 0,
     env: {},
+    connector,
+    agent: {
+      async run() {
+        return {
+          text: JSON.stringify({
+            productName: 'Ice Silk UV Sleeves',
+            badgeText: 'UPF50+ Cooling',
+            coverTitle: 'Beat Summer Sunburn',
+            publishCopy: { title: 'Keep arms cool while driving', hashtags: ['#uvsleeves'], cta: 'Shop now' },
+            shots: [{ id: 's1', voiceover: 'Driving in summer sun? Stay cool instantly!', onScreenText: 'UPF50+ Cool' }],
+          }),
+        };
+      },
+    },
   });
 
   const base = `http://127.0.0.1:${handle.port}`;
@@ -159,8 +240,9 @@ test('v2.6 integration: zero-credit localize + metrics loop + clone-winner + MCP
       rawOutputVideo: uploadedVideo,
       outputVideo: uploadedVideo,
       shots: [
-        { id: 's1', index: 1, title: '痛点钩子', seconds: 2, voiceover: '开车晒黑胳膊？试试这双冰丝袖套', caption: '开车防晒必备' },
+        { id: 's1', index: 1, title: '痛点钩子', seconds: 2, voiceover: '开车晒黑胳膊？试试这双冰丝袖套', onScreenText: '开车防晒必备', clipSource: 'real', trimStart: 0.2, trimEnd: 1.8 },
       ],
+      includeBgm: false,
       abVariants: [
         { variantTag: 'A', hookText: '普通钩子A', caption: '普通A' },
         { variantTag: 'B', hookText: '爆款钩子B：3秒降温5度', caption: '3秒降温5度' },
@@ -168,7 +250,7 @@ test('v2.6 integration: zero-credit localize + metrics loop + clone-winner + MCP
       publishCopy: { title: '开车不怕晒黑的秘密', hashtags: ['#防晒袖套'], cta: '点左下角' },
     }));
 
-    // 1. POST /api/projects/:id/localize (zero cloud video credits)
+    // 1. POST /api/projects/:id/localize (zero cloud video credits + agent translation)
     const locRes = await fetch(`${base}/api/projects/${project.id}/localize`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -178,8 +260,33 @@ test('v2.6 integration: zero-credit localize + metrics loop + clone-winner + MCP
     const locData = await locRes.json();
     assert.equal(locData.ok, true);
     assert.equal(locData.localizedExport.lang, 'en');
+    assert.equal(locData.localizedExport.usedAgent, true);
     assert.ok(locData.localizedExport.video?.id);
     assert.ok(locData.localizedExport.video?.url);
+
+    // 1b. Invalid targetLang returns 400; missing project returns 404
+    const badLangRes = await fetch(`${base}/api/projects/${project.id}/localize`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ targetLang: 'xx' }),
+    });
+    assert.equal(badLangRes.status, 400);
+    const missingProjRes = await fetch(`${base}/api/projects/no_such_proj/localize`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ targetLang: 'en' }),
+    });
+    assert.equal(missingProjRes.status, 404);
+
+    // 1c. TTS failure must NOT silently mix Chinese audio
+    ttsShouldFail = true;
+    const ttsFailRes = await fetch(`${base}/api/projects/${project.id}/localize`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ targetLang: 'es' }),
+    });
+    assert.equal(ttsFailRes.status, 502);
+    ttsShouldFail = false;
 
     // Verify localized video is downloadable via /api/media/:id
     const dlRes = await fetch(`${base}${locData.localizedExport.video.url}`);
@@ -218,6 +325,11 @@ test('v2.6 integration: zero-credit localize + metrics loop + clone-winner + MCP
     assert.equal(cloneData.project.clonedFromProjectId, project.id);
     assert.equal(cloneData.project.clonedWinningVariant, 'B');
     assert.equal(cloneData.project.shots[0].voiceover, '3秒降温5度');
+    assert.equal(cloneData.project.shots[0].clipSource, null);
+    assert.equal(cloneData.project.shots[0].trimStart, 0);
+    assert.equal(cloneData.project.includeBgm, false);
+    assert.ok(cloneData.project.pacing);
+    assert.ok(cloneData.project.compliance);
 
     // 4. MCP tool #26: commerce_localize_project (Japanese)
     const mcpRes = await fetch(`${base}/mcp/commerce`, {
@@ -241,6 +353,7 @@ test('v2.6 integration: zero-credit localize + metrics loop + clone-winner + MCP
     assert.ok(parsedMcp.localizedExport?.video?.id);
   } finally {
     await handle.dispose();
+    await new Promise((r) => mediaSrv.close(r));
     await rm(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 120 }).catch(() => {});
   }
 });

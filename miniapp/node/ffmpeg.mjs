@@ -186,10 +186,11 @@ export function canApplyXfade({ clipDurations = [], transition = 'fade', transit
 /** 构造透明 PNG 品牌水印叠加滤镜（按画面宽度 18% 等比缩放并应用透明度与安全区边距）。 */
 function appendWatermarkOverlay(
   filterParts,
-  { videoMap, watermarkIdx = -1, width = 720, position = 'top_right', opacity = 0.85 },
+  { videoMap, watermarkIdx = -1, width = 720, height = 1280, position = 'top_right', opacity = 0.85 },
 ) {
   if (watermarkIdx < 0) return videoMap;
   const wmWidth = Math.max(64, Math.round((Number(width) || 720) * 0.18));
+  const wmMaxHeight = Math.max(64, Math.round((Number(height) || 1280) * 0.18));
   const safeOp = Number.isFinite(Number(opacity)) ? Math.max(0.15, Math.min(1.0, Number(opacity))) : 0.85;
   const marginX = 'main_w*0.04';
   const marginY = 'main_h*0.04';
@@ -201,7 +202,7 @@ function appendWatermarkOverlay(
         ? `x=main_w-overlay_w-${marginX}:y=main_h-overlay_h-${marginY}`
         : `x=main_w-overlay_w-${marginX}:y=${marginY}`;
   const srcTag = videoMap === '0:v:0' ? '[0:v]' : videoMap;
-  filterParts.push(`[${watermarkIdx}:v]scale=${wmWidth}:-1,format=rgba,colorchannelmixer=aa=${safeOp.toFixed(2)}[wm_scaled]`);
+  filterParts.push(`[${watermarkIdx}:v]scale=w=${wmWidth}:h=${wmMaxHeight}:force_original_aspect_ratio=decrease,format=rgba,colorchannelmixer=aa=${safeOp.toFixed(2)}[wm_scaled]`);
   filterParts.push(`${srcTag}[wm_scaled]overlay=${posExpr}:eof_action=repeat:format=auto,format=yuv420p[vwm]`);
   return '[vwm]';
 }
@@ -568,6 +569,12 @@ export function createFfmpeg(context = {}) {
       });
     }
 
+    const td = Math.max(0.15, Math.min(1.0, Number(transitionDuration) || 0.35));
+    const appliedXfade = canApplyXfade({ clipDurations: effectiveDurations, transition, transitionDuration: td, hasXfade: caps.xfade });
+    const rawTotalDur = effectiveDurations.reduce((a, b) => a + b, 0);
+    const netTargetDur = appliedXfade
+      ? Math.max(0.5, rawTotalDur - (effectiveDurations.length - 1) * td)
+      : rawTotalDur;
     const audioMap = appendAudioMixFilters(filterParts, {
       voiceIdx,
       bgmIdx,
@@ -578,7 +585,7 @@ export function createFfmpeg(context = {}) {
       normalizeLoudness,
       hasLoudnorm: caps.loudnorm,
       hasAtempo: caps.atempo,
-      targetDuration: effectiveDurations.reduce((a, b) => a + b, 0),
+      targetDuration: netTargetDur,
     });
 
     args.push('-filter_complex', filterParts.join(';'));
@@ -700,6 +707,12 @@ export function createFfmpeg(context = {}) {
       });
     }
 
+    const td2 = Math.max(0.15, Math.min(1.0, Number(transitionDuration) || 0.35));
+    const appliedXfade2 = canApplyXfade({ clipDurations: effectiveDurations, transition, transitionDuration: td2, hasXfade: caps.xfade });
+    const rawTotalDur2 = effectiveDurations.reduce((a, b) => a + b, 0);
+    const netTargetDur2 = appliedXfade2
+      ? Math.max(0.5, rawTotalDur2 - (effectiveDurations.length - 1) * td2)
+      : rawTotalDur2;
     const audioMap = appendAudioMixFilters(filterParts, {
       voiceIdx,
       bgmIdx,
@@ -710,7 +723,7 @@ export function createFfmpeg(context = {}) {
       normalizeLoudness,
       hasLoudnorm: caps.loudnorm,
       hasAtempo: caps.atempo,
-      targetDuration: effectiveDurations.reduce((a, b) => a + b, 0),
+      targetDuration: netTargetDur2,
     });
 
     args.push('-filter_complex', filterParts.join(';'));
@@ -771,7 +784,7 @@ export function createFfmpeg(context = {}) {
       );
       return outputPath;
     } catch {
-      return extractThumbnail(videoPath, outputPath);
+      return extractThumbnail(videoPath, outputPath, timestampSec);
     }
   }
 

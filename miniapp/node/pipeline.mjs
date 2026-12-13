@@ -1017,7 +1017,16 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
 
   async function preparePostProductionAss(
     project,
-    { totalDuration = 0, shotDurations = [], transitionDuration = null, width = 720, height = 1280 } = {},
+    {
+      totalDuration = 0,
+      shotDurations = [],
+      transitionDuration = null,
+      width = 720,
+      height = 1280,
+      maxCharsPerCue = 14,
+      wordWrap = false,
+      targetLang = '',
+    } = {},
   ) {
     const cfg = normalizePostProduction(project?.postProduction);
     if (!cfg.subtitlesEnabled && !cfg.badgeEnabled) {
@@ -1027,7 +1036,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       ? Math.max(0, Number(transitionDuration) || 0)
       : (cfg.transition !== 'none' && shotDurations.length > 1 ? cfg.transitionDuration : 0);
     const cues = cfg.subtitlesEnabled
-      ? buildSubtitleCues(project, { totalDuration, shotDurations, transitionDuration: td })
+      ? buildSubtitleCues(project, { totalDuration, shotDurations, transitionDuration: td, maxCharsPerCue, wordWrap })
       : [];
     const assText = generateAssDocument({
       project,
@@ -1036,6 +1045,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       width,
       height,
       totalDuration: Math.max(2, Number(totalDuration) || Number(project?.duration) || 8),
+      targetLang,
     });
     if (!assText) return { cfg, assPath: null, cleanup: async () => {} };
     const assPath = join(mediaStore.mediaDirPath(), `post_${randomUUID().slice(0, 8)}.ass`);
@@ -1047,7 +1057,11 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     };
   }
 
-  async function renderProjectThumbnail(project, videoFilePath, { timestampSec = null } = {}) {
+  async function renderProjectThumbnail(
+    project,
+    videoFilePath,
+    { timestampSec = null, maxCharsPerCue = 10, wordWrap = false, targetLang = '' } = {},
+  ) {
     const cfg = normalizePostProduction(project?.postProduction);
     const effectiveTs = timestampSec !== null && timestampSec !== undefined ? timestampSec : cfg.coverTimestamp;
     const dims = RATIO_DIMENSIONS[project?.ratio || '9:16'] ?? RATIO_DIMENSIONS['9:16'];
@@ -1060,6 +1074,9 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
           postProduction: cfg,
           width: dims.width,
           height: dims.height,
+          maxCharsPerCue,
+          wordWrap,
+          targetLang,
         });
         coverAssPath = join(mediaStore.mediaDirPath(), `cover_${randomUUID().slice(0, 8)}.ass`);
         await writeFile(coverAssPath, assText, 'utf8');
@@ -1099,16 +1116,16 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       ? await mediaStore.getMeta(postCfg.watermarkMedia.id).catch(() => null)
       : null;
     const needsVisualPost = !skipVisualPost && (postCfg.subtitlesEnabled || postCfg.badgeEnabled || Boolean(wmMeta));
+    const effectiveBgmId = bgmMedia?.id || (!skipVisualPost && project.includeBgm !== false ? postCfg.customBgmMedia?.id : null);
     const rawMeta = await mediaStore.getMeta(rawVideoMeta.id);
 
-    if (ffStatus.available && rawMeta && (voiceMedia || bgmMedia || needsVisualPost)) {
+    if (ffStatus.available && rawMeta && (voiceMedia || effectiveBgmId || needsVisualPost)) {
       await updateJobProgress(
         job.id,
         85,
         needsVisualPost ? '正在烧录动态字幕、品牌水印角标并合成配音音乐...' : '正在用本地 FFmpeg 合成口播配音与背景音乐...',
       );
       const voiceMeta = voiceMedia ? await mediaStore.getMeta(voiceMedia.id) : null;
-      const effectiveBgmId = bgmMedia?.id || (project.includeBgm !== false ? postCfg.customBgmMedia?.id : null);
       const bgmMeta = effectiveBgmId ? await mediaStore.getMeta(effectiveBgmId) : null;
       let post = { cfg: postCfg, assPath: null, cleanup: async () => {} };
       if (needsVisualPost) {
@@ -1609,7 +1626,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     const refUrls = [];
     for (const mid of sourceMediaIds) {
       const meta = await mediaStore.getMeta(mid);
-      if (!meta) continue;
+      if (!meta || meta.kind !== 'image') continue;
       sourcePhotos.push({
         id: meta.id,
         kind: meta.kind,
@@ -1620,6 +1637,25 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       });
       const uploadedUrl = await uploadFrameUrl(meta.id);
       if (uploadedUrl) refUrls.push(uploadedUrl);
+    }
+    if (!sourcePhotos.length || !refUrls.length) {
+      throw Object.assign(new Error('请先上传至少 1 张有效的本人照片'), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
+
+    let voiceSampleMedia = null;
+    if (input.voiceSampleMediaId) {
+      const vm = await mediaStore.getMeta(String(input.voiceSampleMediaId).trim());
+      if (!vm || vm.kind !== 'audio') {
+        throw Object.assign(new Error('音色样本必须是已上传的音频文件'), { code: 'INVALID_ARGUMENTS', status: 400 });
+      }
+      voiceSampleMedia = {
+        id: vm.id,
+        kind: vm.kind,
+        filename: vm.filename,
+        mimeType: vm.mimeType,
+        bytes: vm.bytes,
+        url: vm.url || `/api/media/${vm.id}`,
+      };
     }
 
     const style = getIpAvatarStyle(input.styleId || 'studio_founder');
@@ -1656,21 +1692,6 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
         pose,
         variantIndex: i,
       });
-    }
-
-    let voiceSampleMedia = null;
-    if (input.voiceSampleMediaId) {
-      const vm = await mediaStore.getMeta(String(input.voiceSampleMediaId).trim());
-      if (vm) {
-        voiceSampleMedia = {
-          id: vm.id,
-          kind: vm.kind,
-          filename: vm.filename,
-          mimeType: vm.mimeType,
-          bytes: vm.bytes,
-          url: vm.url || `/api/media/${vm.id}`,
-        };
-      }
     }
 
     let asset = null;
@@ -1714,11 +1735,24 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     let ipAvatar = null;
     let boundAsset = null;
     if (input.assetId) {
+      const targetAsset = await store.getAsset(input.assetId);
+      if (!targetAsset) {
+        throw Object.assign(new Error('数字人 IP 资产不存在'), { code: 'NOT_FOUND', status: 404 });
+      }
+      if (targetAsset.type !== 'model') {
+        throw Object.assign(new Error('仅支持绑定数字人/出镜人设（model）类型资产'), { code: 'INVALID_ARGUMENTS', status: 400 });
+      }
       const res = await assetHandlers.applyAssetToProject(projectId, input.assetId);
       boundAsset = res.asset;
       ipAvatar = res.project?.ipAvatar ?? null;
     } else if (input.ipAvatar && typeof input.ipAvatar === 'object') {
       ipAvatar = normalizeIpAvatar(input.ipAvatar);
+      if (ipAvatar.avatarMedia?.id && !(await mediaStore.getMeta(ipAvatar.avatarMedia.id))) {
+        throw Object.assign(new Error('数字人定妆照媒体不存在'), { code: 'INVALID_ARGUMENTS', status: 400 });
+      }
+      if (ipAvatar.voiceSampleMedia?.id && !(await mediaStore.getMeta(ipAvatar.voiceSampleMedia.id))) {
+        throw Object.assign(new Error('数字人音色样本媒体不存在'), { code: 'INVALID_ARGUMENTS', status: 400 });
+      }
       const patch = {
         ipAvatar,
         voiceId: ipAvatar.voiceId || project.voiceId,
@@ -1760,16 +1794,31 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     }
     const payload = buildWinnerClonePayload(project, { variantTag });
     const created = await createProject(payload);
-    const hydrated = await store.updateProject(created.id, (cur) => ({
-      ...cur,
-      hooks: payload.hooks ?? cur.hooks,
-      selectedHookIndex: payload.selectedHookIndex ?? 0,
-      shots: payload.shots ?? cur.shots,
-      ipAvatar: payload.ipAvatar ?? cur.ipAvatar,
-      postProduction: payload.postProduction ?? cur.postProduction,
+    const patch = {
+      mode: payload.mode || created.mode,
+      includeBgm: payload.includeBgm !== false,
+      realClips: Array.isArray(payload.realClips) ? payload.realClips : [],
+      referenceVideo: payload.referenceVideo ?? null,
+      lockFrame: payload.lockFrame ?? null,
+      endLockFrame: payload.endLockFrame ?? null,
+      ipAvatar: payload.ipAvatar ?? created.ipAvatar ?? null,
       clonedFromProjectId: payload.clonedFromProjectId,
       clonedWinningVariant: payload.clonedWinningVariant,
-    }));
+    };
+    if (Array.isArray(payload.hooks) && payload.hooks.length) {
+      patch.hooks = payload.hooks;
+      patch.selectedHookIndex = payload.selectedHookIndex ?? 0;
+    }
+    if (Array.isArray(payload.shots) && payload.shots.length) {
+      patch.shots = payload.shots;
+    }
+    if (payload.publishCopy) {
+      patch.publishCopy = payload.publishCopy;
+    }
+    if (payload.postProduction) {
+      patch.postProduction = normalizePostProduction(payload.postProduction);
+    }
+    const hydrated = await updateScript(created.id, patch);
     emit('project.updated', { project: hydrated });
     return { ok: true, project: hydrated, sourceProjectId: projectId, variantTag: payload.clonedWinningVariant };
   }

@@ -106,7 +106,7 @@ export function createDeliveryHandlers({
     void (async () => {
       const variants = [];
       const postBaseCfg = normalizePostProduction(project.postProduction);
-      const bgmMediaId = postBaseCfg.customBgmMedia?.id ?? job.bgmMediaId ?? null;
+      const bgmMediaId = project.includeBgm === false ? null : (postBaseCfg.customBgmMedia?.id ?? job.bgmMediaId ?? null);
       const bgmMeta = bgmMediaId ? await mediaStore.getMeta(bgmMediaId) : null;
       const wmMeta = postBaseCfg.watermarkMedia?.id ? await mediaStore.getMeta(postBaseCfg.watermarkMedia.id) : null;
       const dims = RATIO_DIMENSIONS[project.ratio || '9:16'] ?? RATIO_DIMENSIONS['9:16'];
@@ -361,6 +361,7 @@ export function createDeliveryHandlers({
       || (options.voiceEmotion !== undefined && String(options.voiceEmotion).trim() !== prevVoiceEmotion)
     );
 
+    const prevCustomBgmId = project.postProduction?.customBgmMedia?.id ?? null;
     const patch = {};
     if (options.postProduction && typeof options.postProduction === 'object') {
       patch.postProduction = normalizePostProduction({
@@ -374,6 +375,7 @@ export function createDeliveryHandlers({
     if (Object.keys(patch).length) {
       project = await updateScript(projectId, patch);
     }
+    const nextCustomBgmId = project.postProduction?.customBgmMedia?.id ?? null;
 
     const shots = Array.isArray(project.shots) ? project.shots : [];
     const orderedShots = [...shots].sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
@@ -429,7 +431,9 @@ export function createDeliveryHandlers({
       voiceMediaId: canReuseVoice ? latestJob.voiceMediaId : null,
       voiceText: canReuseVoice ? currentVoiceText : '',
       voiceSignature,
-      bgmMediaId: project.includeBgm === false ? null : (project.postProduction?.customBgmMedia?.id ?? latestJob?.bgmMediaId ?? null),
+      bgmMediaId: project.includeBgm === false
+        ? null
+        : (nextCustomBgmId ?? (latestJob?.bgmMediaId && latestJob.bgmMediaId !== prevCustomBgmId ? latestJob.bgmMediaId : null)),
       outputVideo: null,
       outputThumbnail: null,
     });
@@ -724,9 +728,10 @@ export function createDeliveryHandlers({
     let project = await store.getProject(projectId);
     if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
 
-    const tsNum = Number(timestampSec);
-    if (!Number.isFinite(tsNum) || tsNum < 0) {
-      throw Object.assign(new Error('请提供有效的抽帧秒数 timestampSec（>= 0）'), { code: 'INVALID_ARGUMENTS', status: 400 });
+    const rawTsMissing = timestampSec === '' || timestampSec === null || timestampSec === undefined;
+    const tsNum = rawTsMissing ? NaN : Number(timestampSec);
+    if (!Number.isFinite(tsNum) || tsNum < 0 || tsNum > 600) {
+      throw Object.assign(new Error('请提供有效的抽帧秒数 timestampSec（0 - 600）'), { code: 'INVALID_ARGUMENTS', status: 400 });
     }
     const sourceId = project.rawOutputVideo?.id || project.outputVideo?.id;
     if (!sourceId) {
@@ -778,13 +783,53 @@ export function createDeliveryHandlers({
       throw Object.assign(new Error('本机未检测到 ffmpeg，无法执行多语种本地化重渲'), { code: 'INVALID_ARGUMENTS', status: 400 });
     }
 
-    const sourceId = project.rawOutputVideo?.id || project.outputVideo?.id;
-    if (!sourceId) {
-      throw Object.assign(new Error('请先生成至少一条成片后，再一键本地化导出多语种版本'), { code: 'INVALID_ARGUMENTS', status: 400 });
+    const baseCfg = normalizePostProduction(project.postProduction);
+    let tempCleanBase = null;
+    let baseVideoPath = null;
+    if (project.rawOutputVideo?.id) {
+      const rawMeta = await mediaStore.getMeta(project.rawOutputVideo.id);
+      if (rawMeta?.filePath) baseVideoPath = rawMeta.filePath;
     }
-    const sourceMeta = await mediaStore.getMeta(sourceId);
-    if (!sourceMeta?.filePath) {
-      throw Object.assign(new Error('找不到本地成片视频文件'), { code: 'NOT_FOUND', status: 404 });
+    if (!baseVideoPath && project.productionMode === 'multi_shot') {
+      const orderedShots = [...(project.shots || [])].sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
+      if (orderedShots.length && orderedShots.every((s) => Boolean(s.clipMedia?.id))) {
+        const metas = await Promise.all(orderedShots.map((s) => mediaStore.getMeta(s.clipMedia.id)));
+        if (metas.every((m) => Boolean(m?.filePath))) {
+          tempCleanBase = join(mediaStore.mediaDirPath(), `loc_base_${randomUUID().slice(0, 6)}.mp4`);
+          await ffmpeg.assembleMultiShotVideo({
+            clipPaths: metas.map((m) => m.filePath),
+            outputPath: tempCleanBase,
+            ratio: project.ratio || '9:16',
+            shotDurations: orderedShots.map((s) => Number(s.seconds) || 0),
+            shotTrims: orderedShots.map((s) => (s.trimStart || s.trimEnd ? { start: s.trimStart, end: s.trimEnd } : null)),
+            transition: baseCfg.transition,
+            transitionDuration: baseCfg.transitionDuration,
+          });
+          baseVideoPath = tempCleanBase;
+        }
+      }
+    }
+    if (!baseVideoPath && project.tier === 'real_cut' && Array.isArray(project.realClips) && project.realClips.length) {
+      const metas = await Promise.all(project.realClips.map((c) => (c?.id ? mediaStore.getMeta(c.id) : null)));
+      const clipPaths = metas.map((m) => m?.filePath).filter(Boolean);
+      if (clipPaths.length) {
+        tempCleanBase = join(mediaStore.mediaDirPath(), `loc_base_${randomUUID().slice(0, 6)}.mp4`);
+        await ffmpeg.concatRealClips({
+          clipPaths,
+          outputPath: tempCleanBase,
+          ratio: project.ratio || '9:16',
+          transition: baseCfg.transition,
+          transitionDuration: baseCfg.transitionDuration,
+        });
+        baseVideoPath = tempCleanBase;
+      }
+    }
+    if (!baseVideoPath && project.outputVideo?.id) {
+      const outMeta = await mediaStore.getMeta(project.outputVideo.id);
+      if (outMeta?.filePath) baseVideoPath = outMeta.filePath;
+    }
+    if (!baseVideoPath) {
+      throw Object.assign(new Error('请先生成至少一条成片后，再一键本地化导出多语种版本'), { code: 'INVALID_ARGUMENTS', status: 400 });
     }
 
     const localized = await localizeProjectContent({
@@ -794,28 +839,29 @@ export function createDeliveryHandlers({
     });
     const { locale } = localized;
 
-    // 按词边界包装多语种字幕文本，避免拉丁/韩文单词截断
-    const wrappedShots = localized.shots.map((s) => ({
-      ...s,
-      voiceover: wrapLocalizedCaption(s.voiceover, locale.maxCharsPerLine, locale.wordWrap).join(' '),
-    }));
-
+    const cleanPriceTag = locale.code !== 'ja' && /[\u4e00-\u9fff]/.test(baseCfg.priceTag || '')
+      ? ''
+      : baseCfg.priceTag;
     const postCfg = normalizePostProduction({
-      ...(project.postProduction || {}),
+      ...baseCfg,
       badgeText: localized.badgeText,
       coverTitle: localized.coverTitle,
+      priceTag: cleanPriceTag,
     });
     const localizedProject = {
       ...project,
       productName: localized.productName,
-      shots: wrappedShots,
+      sellingPoints: localized.badgeText ? [localized.badgeText] : [],
+      hooks: localized.coverTitle ? [localized.coverTitle] : [],
+      selectedHookIndex: 0,
+      shots: localized.shots,
       publishCopy: localized.publishCopy,
       postProduction: postCfg,
     };
 
     const chosenVoiceId = String(voiceId || locale.defaultVoiceId).trim();
     const chosenEmotion = String(voiceEmotion || project.voiceEmotion || 'happy').trim();
-    const voiceText = buildVoiceoverText(wrappedShots);
+    const voiceText = buildVoiceoverText(localized.shots);
     let voiceMedia = null;
     if (voiceText) {
       try {
@@ -826,17 +872,21 @@ export function createDeliveryHandlers({
           projectId: project.id,
         });
       } catch (err) {
-        context.logger?.warn?.('localize_tts_skip', { lang: locale.code, message: err?.message });
+        if (tempCleanBase) await unlink(tempCleanBase).catch(() => {});
+        throw Object.assign(
+          new Error(`外语配音合成失败，无法生成出海版本：${err?.message || 'TTS 不可用'}`),
+          { code: 'TTS_FAILED', status: 502 },
+        );
       }
     }
 
     const latestJob = project.latestJobId ? await store.getJob(project.latestJobId) : null;
-    const bgmMediaId = postCfg.customBgmMedia?.id ?? latestJob?.bgmMediaId ?? null;
+    const bgmMediaId = project.includeBgm === false ? null : (postCfg.customBgmMedia?.id ?? latestJob?.bgmMediaId ?? null);
     const [voiceMeta, bgmMeta, wmMeta, probe] = await Promise.all([
       voiceMedia?.id ? mediaStore.getMeta(voiceMedia.id) : null,
       bgmMediaId ? mediaStore.getMeta(bgmMediaId) : null,
       postCfg.watermarkMedia?.id ? mediaStore.getMeta(postCfg.watermarkMedia.id) : null,
-      ffmpeg.probe(sourceMeta.filePath).catch(() => ({ width: 0, height: 0, duration: 0 })),
+      ffmpeg.probe(baseVideoPath).catch(() => ({ width: 0, height: 0, duration: 0 })),
     ]);
 
     const dims = RATIO_DIMENSIONS[project.ratio || '9:16'] ?? RATIO_DIMENSIONS['9:16'];
@@ -844,13 +894,17 @@ export function createDeliveryHandlers({
       totalDuration: probe.duration || Number(project.duration) || 8,
       width: probe.width || dims.width,
       height: probe.height || dims.height,
+      maxCharsPerCue: locale.maxCharsPerLine,
+      wordWrap: locale.wordWrap,
+      targetLang: locale.code,
     });
 
     const tempOut = join(mediaStore.mediaDirPath(), `loc_${locale.code}_${randomUUID().slice(0, 6)}.mp4`);
     let localizedVideo = null;
+    let thumbMeta = null;
     try {
       await ffmpeg.muxVideoWithAudio({
-        videoPath: sourceMeta.filePath,
+        videoPath: baseVideoPath,
         voicePath: voiceMeta?.filePath ?? null,
         bgmPath: bgmMeta?.filePath ?? null,
         outputPath: tempOut,
@@ -867,14 +921,17 @@ export function createDeliveryHandlers({
         kind: 'video',
         projectId: project.id,
       });
+      thumbMeta = await renderProjectThumbnail(localizedProject, baseVideoPath, {
+        timestampSec: postCfg.coverTimestamp ?? 0.5,
+        maxCharsPerCue: Math.max(12, Math.min(20, locale.maxCharsPerLine)),
+        wordWrap: locale.wordWrap,
+        targetLang: locale.code,
+      }).catch(() => null);
     } finally {
       await post.cleanup();
       await unlink(tempOut).catch(() => {});
+      if (tempCleanBase) await unlink(tempCleanBase).catch(() => {});
     }
-
-    const thumbMeta = await renderProjectThumbnail(localizedProject, sourceMeta.filePath, {
-      timestampSec: postCfg.coverTimestamp ?? 0.5,
-    }).catch(() => null);
 
     const exportItem = {
       lang: locale.code,
@@ -884,7 +941,7 @@ export function createDeliveryHandlers({
       video: { id: localizedVideo.id, url: localizedVideo.url },
       thumbnail: thumbMeta ? { id: thumbMeta.id, url: thumbMeta.url } : null,
       publishCopy: localized.publishCopy,
-      shots: wrappedShots.map((s) => ({ id: s.id, voiceover: s.voiceover, onScreenText: s.onScreenText })),
+      shots: localized.shots.map((s) => ({ id: s.id, voiceover: s.voiceover, onScreenText: s.onScreenText })),
       createdAt: new Date().toISOString(),
     };
 
