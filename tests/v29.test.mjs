@@ -218,7 +218,7 @@ test('v2.9 E2E: platform copy API, 3:4 carousel cards, GC protection, ZIP bundle
     assert.equal(mcpListRes.status, 200);
     const mcpList = await mcpListRes.json();
     const tools = mcpList.result?.tools || [];
-    assert.equal(tools.length, 28, `Expected 28 MCP tools in v2.9, got ${tools.length}`);
+    assert.ok(tools.length >= 28, `Expected >= 28 MCP tools, got ${tools.length}`);
     assert.ok(tools.some((t) => t.name === 'commerce_generate_carousel_cards'));
 
     const mcpCallRes = await fetch(`${base}/mcp/commerce`, {

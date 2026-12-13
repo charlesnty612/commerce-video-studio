@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { unlink, writeFile } from 'node:fs/promises';
+import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 /**
@@ -227,6 +227,7 @@ export async function generateCarouselCardsForProject({
       ? null
       : (bgPaths.length ? bgPaths[i % bgPaths.length] : null);
     const uid = randomUUID().slice(0, 6);
+    await mkdir(mediaStore.mediaDirPath(), { recursive: true });
     const assPath = join(mediaStore.mediaDirPath(), `carousel_${uid}_${plan.index}.ass`);
     const outPath = join(mediaStore.mediaDirPath(), `carousel_${uid}_${plan.index}.jpg`);
     try {
