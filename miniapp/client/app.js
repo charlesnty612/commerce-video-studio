@@ -10,6 +10,7 @@ const state = {
   projects: [],
   jobs: [],
   tiers: [],
+  postProductionOptions: null,
   capabilities: null,
   currentProject: null,
   showSafeZone: true,
@@ -1290,6 +1291,85 @@ function lockFrameCardHtml(proj, scene) {
   `;
 }
 
+function postProductionCardHtml(proj) {
+  const pp = {
+    subtitlesEnabled: true,
+    subtitleStyle: 'commerce_pop',
+    badgeEnabled: true,
+    badgeText: '',
+    priceTag: '',
+    transition: 'fade',
+    bgmDucking: true,
+    coverCardEnabled: true,
+    coverTitle: '',
+    ...(proj?.postProduction || {}),
+  };
+  const styles = state.postProductionOptions?.subtitleStyles || [
+    { id: 'commerce_pop', label: '带货爆款（白字黑边+金词高亮）' },
+    { id: 'yellow_stroke', label: '抖音经典（亮黄粗描边）' },
+    { id: 'clean_white', label: '极简种草（半透明黑底白字）' },
+  ];
+  const transitions = state.postProductionOptions?.transitions || [
+    { id: 'fade', label: '淡入淡出（推荐）' },
+    { id: 'wipeleft', label: '向左擦除' },
+    { id: 'slideleft', label: '流畅左滑' },
+    { id: 'smoothleft', label: '柔光切换' },
+    { id: 'none', label: '硬切（无转场）' },
+  ];
+  return `
+    <div class="card" id="postProductionCard">
+      <div class="card-title">
+        <span>✨ 商业后期包装</span>
+        <span class="mini-chip">字幕 · 角标 · 转场 · 闪避</span>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;font-size:13px;">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input type="checkbox" id="ppSubtitles" ${pp.subtitlesEnabled ? 'checked' : ''} />
+          动态口播字幕
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input type="checkbox" id="ppBadge" ${pp.badgeEnabled ? 'checked' : ''} />
+          卖点/价格角标
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input type="checkbox" id="ppDucking" ${pp.bgmDucking ? 'checked' : ''} />
+          BGM 人声闪避
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input type="checkbox" id="ppCover" ${pp.coverCardEnabled ? 'checked' : ''} />
+          爆款大字封面
+        </label>
+      </div>
+      <div class="field">
+        <label>字幕花字风格</label>
+        <select class="select" id="ppSubtitleStyle">
+          ${styles.map((s) => `<option value="${esc(s.id)}" ${pp.subtitleStyle === s.id ? 'selected' : ''}>${esc(s.label)}</option>`).join('')}
+        </select>
+      </div>
+      <div class="field">
+        <label>多镜转场特效</label>
+        <select class="select" id="ppTransition">
+          ${transitions.map((t) => `<option value="${esc(t.id)}" ${pp.transition === t.id ? 'selected' : ''}>${esc(t.label)}</option>`).join('')}
+        </select>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div class="field" style="margin-bottom:8px;">
+          <label>左上角卖点角标（留空自动取首条卖点）</label>
+          <input class="input" id="ppBadgeText" maxlength="28" placeholder="例如：买一送一 / 锁水保湿" value="${esc(pp.badgeText || '')}" />
+        </div>
+        <div class="field" style="margin-bottom:8px;">
+          <label>右上角价格签（留空自动识别）</label>
+          <input class="input" id="ppPriceTag" maxlength="18" placeholder="例如：¥99 / 限时5折" value="${esc(pp.priceTag || '')}" />
+        </div>
+      </div>
+      <div class="field" style="margin-bottom:0;">
+        <label>封面大字标题（留空自动取黄金 3 秒开头）</label>
+        <input class="input" id="ppCoverTitle" maxlength="32" placeholder="例如：29块拿下专柜同款质感" value="${esc(pp.coverTitle || '')}" />
+      </div>
+    </div>
+  `;
+}
+
 function renderStep2(container, proj) {
   const scene = sceneOf(proj.sceneId);
   const comp = proj.compliance ?? { passed: true, score: 100, hits: [] };
@@ -1373,6 +1453,7 @@ function renderStep2(container, proj) {
 
       <div>
         ${lockFrameCardHtml(proj, scene)}
+        ${postProductionCardHtml(proj)}
 
         <div class="card">
           <div class="card-title"><span>💬 让右侧 AI 助手帮你精修</span></div>
@@ -1403,6 +1484,18 @@ function renderStep2(container, proj) {
       };
     });
   };
+
+  const collectPostProduction = () => ({
+    subtitlesEnabled: Boolean(document.getElementById('ppSubtitles')?.checked),
+    subtitleStyle: document.getElementById('ppSubtitleStyle')?.value || 'commerce_pop',
+    badgeEnabled: Boolean(document.getElementById('ppBadge')?.checked),
+    badgeText: (document.getElementById('ppBadgeText')?.value || '').trim(),
+    priceTag: (document.getElementById('ppPriceTag')?.value || '').trim(),
+    transition: document.getElementById('ppTransition')?.value || 'fade',
+    bgmDucking: Boolean(document.getElementById('ppDucking')?.checked),
+    coverCardEnabled: Boolean(document.getElementById('ppCover')?.checked),
+    coverTitle: (document.getElementById('ppCoverTitle')?.value || '').trim(),
+  });
 
   // 口播字数改动时，节奏徽章实时跟着变
   container.querySelectorAll('.shot-voice').forEach((el) => {
@@ -1437,8 +1530,8 @@ function renderStep2(container, proj) {
     const nextShots = collectShots();
     rememberShotHints(proj.id, nextShots);
     try {
-      await persistCurrentProject({ shots: nextShots });
-      toast('分镜、运镜指引与违禁词检测已更新');
+      await persistCurrentProject({ shots: nextShots, postProduction: collectPostProduction() });
+      toast('分镜、运镜指引与后期包装配置已更新');
     } catch (err) {
       toast(`已保留本地修改，同步失败：${err.message}`, 'error');
     }
@@ -1521,7 +1614,7 @@ function renderStep2(container, proj) {
     try {
       const nextShots = collectShots();
       rememberShotHints(proj.id, nextShots);
-      await persistCurrentProject({ shots: nextShots });
+      await persistCurrentProject({ shots: nextShots, postProduction: collectPostProduction() });
       const data = await apiFetch(`/api/projects/${proj.id}/generate-video`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -1661,6 +1754,7 @@ function renderStep3(container, proj) {
           ${videoUrl ? `
             <div style="display:flex;flex-direction:column;gap:10px;margin-top:14px;">
               <a class="btn btn-primary btn-full" href="${esc(videoUrl)}?download=${encodeURIComponent((proj.productName || '带货成片') + '.mp4')}" download>⬇️ 保存成品视频（MP4）</a>
+              ${proj.outputThumbnail?.url ? `<a class="btn btn-full" href="${esc(proj.outputThumbnail.url)}?download=${encodeURIComponent((proj.productName || '爆款封面') + '.jpg')}" download>🖼️ 保存爆款封面图（JPG）</a>` : ''}
               <button class="btn btn-full" id="copyPublishBtn">📋 一键复制标题 / 话题 / 口播全稿</button>
               <button class="btn btn-full" id="saveTemplateBtn">💾 存为我的复刻模板</button>
               <button class="btn btn-soft btn-full" id="retryHookBtn">🔄 换个黄金 3 秒开头再出一条</button>
@@ -1893,6 +1987,7 @@ async function init() {
     state.projects = boot.projects || [];
     state.jobs = boot.jobs || [];
     state.tiers = boot.tiers || [];
+    state.postProductionOptions = boot.postProductionOptions || null;
     state.capabilities = boot.capabilities || null;
     updateWorksBadge();
     renderEnvStatus();
