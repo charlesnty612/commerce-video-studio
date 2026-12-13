@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 
 import { COMPLIANCE_PLATFORMS } from './compliance.mjs';
-import { IP_AVATAR_STYLES } from './ip-avatar.mjs';
+import { IP_AVATAR_POSES, IP_AVATAR_STYLES } from './ip-avatar.mjs';
 import { SUPPORTED_LOCALES } from './localization.mjs';
 import { createFfmpeg } from './ffmpeg.mjs';
 import { DEFAULT_POST_PRODUCTION, SUBTITLE_STYLES, TRANSITION_TYPES } from './post-production.mjs';
@@ -222,6 +222,7 @@ export async function start(context) {
         assets,
         compliancePlatforms: COMPLIANCE_PLATFORMS,
         ipAvatarStyles: IP_AVATAR_STYLES,
+        ipAvatarPoses: IP_AVATAR_POSES,
         supportedLocales: SUPPORTED_LOCALES,
         projects,
         jobs,
@@ -264,9 +265,14 @@ export async function start(context) {
       const asset = await pipeline.saveAsset(body);
       return sendJson(res, 200, { asset });
     }
-    const assetDelMatch = /^\/api\/assets\/([A-Za-z0-9_-]+)$/.exec(path);
-    if (assetDelMatch && req.method === 'DELETE') {
-      const ok = await pipeline.deleteAsset(assetDelMatch[1]);
+    const assetIdMatch = /^\/api\/assets\/([A-Za-z0-9_-]+)$/.exec(path);
+    if (assetIdMatch && req.method === 'PUT') {
+      const body = await readJsonBody(req);
+      const asset = await pipeline.updateAsset(assetIdMatch[1], body ?? {});
+      return sendJson(res, 200, { asset });
+    }
+    if (assetIdMatch && req.method === 'DELETE') {
+      const ok = await pipeline.deleteAsset(assetIdMatch[1]);
       return sendJson(res, 200, { ok });
     }
 
@@ -317,7 +323,7 @@ export async function start(context) {
 
     // 5.9 Digital Human IP studio (v2.4)
     if (path === '/api/ip-avatars/styles' && req.method === 'GET') {
-      return sendJson(res, 200, { styles: IP_AVATAR_STYLES });
+      return sendJson(res, 200, { styles: IP_AVATAR_STYLES, poses: IP_AVATAR_POSES });
     }
     if (path === '/api/ip-avatars/generate' && req.method === 'POST') {
       const body = await readJsonBody(req);
