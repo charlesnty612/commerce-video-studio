@@ -30,6 +30,41 @@ function isRecord(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Build a combined AbortSignal compatible with both Node 18 and Node 20+.
+ */
+export function createUploadSignal(parentSignal, timeoutMs) {
+  if (!parentSignal) {
+    return { signal: AbortSignal.timeout(timeoutMs), cleanup: () => {} };
+  }
+  if (typeof AbortSignal.any === 'function') {
+    return {
+      signal: AbortSignal.any([parentSignal, AbortSignal.timeout(timeoutMs)]),
+      cleanup: () => {},
+    };
+  }
+  const controller = new AbortController();
+  const onParentAbort = () => {
+    controller.abort(parentSignal.reason ?? Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }));
+  };
+  if (parentSignal.aborted) {
+    onParentAbort();
+    return { signal: controller.signal, cleanup: () => {} };
+  }
+  parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  const timer = setTimeout(() => {
+    controller.abort(Object.assign(new Error('The operation timed out'), { name: 'TimeoutError' }));
+  }, timeoutMs);
+  timer.unref?.();
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      parentSignal.removeEventListener('abort', onParentAbort);
+    },
+  };
+}
+
 function parseSignedUpload(value) {
   let raw = value;
   if (typeof raw === 'string') {
@@ -149,9 +184,7 @@ export function createProviderUploader(context, options = {}) {
     for (const [key, item] of Object.entries(signed.fields)) form.append(key, item);
     form.append(signed.fileFieldName, new Blob([bytes], { type: mimeType }), filename);
 
-    const signal = context.signal
-      ? AbortSignal.any([context.signal, AbortSignal.timeout(timeoutMs)])
-      : AbortSignal.timeout(timeoutMs);
+    const { signal, cleanup } = createUploadSignal(context.signal, timeoutMs);
 
     let response;
     try {
@@ -166,6 +199,8 @@ export function createProviderUploader(context, options = {}) {
         new Error(`上传素材失败：${stalled ? '上传超时，请重试' : (error?.message ?? error)}`),
         { code: 'PROVIDER_UPLOAD_FAILED' },
       );
+    } finally {
+      cleanup();
     }
 
     if (!response.ok) {

@@ -322,7 +322,7 @@ export function createFfmpeg(context = {}) {
       filterParts.push(
         `[${i}:v]trim=duration=${perClipSec.toFixed(2)},setpts=PTS-STARTPTS,` +
         `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=increase,` +
-        `crop=${dims.width}:${dims.height},fps=30,format=yuv420p[${tag}]`,
+        `crop=${dims.width}:${dims.height},setsar=1,fps=30,format=yuv420p[${tag}]`,
       );
       vTags.push(`[${tag}]`);
     }

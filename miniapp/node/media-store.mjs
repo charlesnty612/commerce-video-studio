@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
-import { extname, join, resolve } from 'node:path';
+import { createReadStream } from 'node:fs';
+import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { extname, join, resolve, sep } from 'node:path';
 
 const MIME_BY_EXT = {
   '.aac': 'audio/aac',
@@ -57,13 +58,27 @@ function mimeFromExt(ext, contentType = '') {
   return 'application/octet-stream';
 }
 
+async function atomicWriteJson(filePath, data) {
+  const tmp = `${filePath}.${randomUUID().slice(0, 8)}.tmp`;
+  await writeFile(tmp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  await rename(tmp, filePath);
+}
+
 /**
  * Isolated local media asset store strictly inside `context.dataDir/media`.
  */
 export function createMediaStore(dataDir) {
   const mediaDir = resolve(join(dataDir, 'media'));
+  const mediaDirPrefix = mediaDir.endsWith(sep) ? mediaDir : `${mediaDir}${sep}`;
   const indexPath = join(dataDir, 'media-index.json');
   let indexCache = null;
+  let indexLock = Promise.resolve();
+
+  function serializedIndex(fn) {
+    const next = indexLock.then(fn, fn);
+    indexLock = next.then(() => {}, () => {});
+    return next;
+  }
 
   async function ensureDir() {
     await mkdir(mediaDir, { recursive: true });
@@ -81,10 +96,15 @@ export function createMediaStore(dataDir) {
     return indexCache;
   }
 
-  async function saveIndex(idx) {
-    await ensureDir();
-    indexCache = idx;
-    await writeFile(indexPath, JSON.stringify(idx, null, 2), 'utf8');
+  async function mutateIndex(mutator) {
+    return serializedIndex(async () => {
+      await ensureDir();
+      const idx = await loadIndex();
+      const result = mutator(idx);
+      indexCache = idx;
+      await atomicWriteJson(indexPath, idx);
+      return result;
+    });
   }
 
   async function saveBuffer(buffer, { filename = '', kind = 'image', projectId = '', mimeType = '' } = {}) {
@@ -106,9 +126,9 @@ export function createMediaStore(dataDir) {
       url: `/api/media/${id}`,
       createdAt: new Date().toISOString(),
     };
-    const idx = await loadIndex();
-    idx[id] = meta;
-    await saveIndex(idx);
+    await mutateIndex((idx) => {
+      idx[id] = meta;
+    });
     return { ...meta, filePath };
   }
 
@@ -139,21 +159,56 @@ export function createMediaStore(dataDir) {
     const entry = idx[id];
     if (!entry) return null;
     const filePath = resolve(join(mediaDir, entry.storedName));
-    if (!filePath.startsWith(mediaDir)) return null;
+    if (!filePath.startsWith(mediaDirPrefix)) return null;
     return { ...entry, filePath };
   }
 
-  async function readAsset(id) {
+  async function statAsset(id) {
     const meta = await getMeta(id);
     if (!meta) return null;
     try {
       const info = await stat(meta.filePath);
       if (!info.isFile()) return null;
+      return { ...meta, size: info.size };
+    } catch {
+      return null;
+    }
+  }
+
+  function createAssetStream(filePath, range = null) {
+    return range
+      ? createReadStream(filePath, { start: range.start, end: range.end })
+      : createReadStream(filePath);
+  }
+
+  async function readAsset(id) {
+    const meta = await statAsset(id);
+    if (!meta) return null;
+    try {
       const data = await readFile(meta.filePath);
       return { ...meta, data };
     } catch {
       return null;
     }
+  }
+
+  async function deleteByProject(projectId) {
+    const target = String(projectId ?? '').trim();
+    if (!target) return 0;
+    const removedPaths = await mutateIndex((idx) => {
+      const paths = [];
+      for (const [id, entry] of Object.entries(idx)) {
+        if (entry?.projectId !== target) continue;
+        const filePath = resolve(join(mediaDir, entry.storedName));
+        if (filePath.startsWith(mediaDirPrefix)) paths.push(filePath);
+        delete idx[id];
+      }
+      return paths;
+    });
+    for (const filePath of removedPaths) {
+      await unlink(filePath).catch(() => {});
+    }
+    return removedPaths.length;
   }
 
   function mediaDirPath() {
@@ -166,6 +221,9 @@ export function createMediaStore(dataDir) {
     saveFromLocalPath,
     saveFromUrl,
     getMeta,
+    statAsset,
+    createAssetStream,
     readAsset,
+    deleteByProject,
   };
 }

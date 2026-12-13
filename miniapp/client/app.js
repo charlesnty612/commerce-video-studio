@@ -530,10 +530,14 @@ function renderTemplates(root) {
   });
   root.querySelectorAll('[data-del-tpl]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      await apiFetch(`/api/templates/${btn.dataset.delTpl}`, { method: 'DELETE' });
-      state.customTemplates = state.customTemplates.filter((t) => t.id !== btn.dataset.delTpl);
-      toast('已删除自定义模板');
-      render();
+      try {
+        await apiFetch(`/api/templates/${btn.dataset.delTpl}`, { method: 'DELETE' });
+        state.customTemplates = state.customTemplates.filter((t) => t.id !== btn.dataset.delTpl);
+        toast('已删除自定义模板');
+        render();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
     });
   });
 }
@@ -600,11 +604,15 @@ function renderWorks(root) {
   });
   root.querySelectorAll('[data-del-proj]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      await apiFetch(`/api/projects/${btn.dataset.delProj}`, { method: 'DELETE' });
-      state.projects = state.projects.filter((p) => p.id !== btn.dataset.delProj);
-      updateWorksBadge();
-      toast('已删除作品');
-      render();
+      try {
+        await apiFetch(`/api/projects/${btn.dataset.delProj}`, { method: 'DELETE' });
+        state.projects = state.projects.filter((p) => p.id !== btn.dataset.delProj);
+        updateWorksBadge();
+        toast('已删除作品');
+        render();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
     });
   });
 }
@@ -980,17 +988,25 @@ function renderStep1(container, proj) {
 
   container.querySelectorAll('[data-del-img]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      const next = (proj.productMedia || []).filter((_, i) => i !== Number(btn.dataset.delImg));
-      await persistCurrentProject({ productMedia: next });
-      render();
+      try {
+        const next = (proj.productMedia || []).filter((_, i) => i !== Number(btn.dataset.delImg));
+        await persistCurrentProject({ productMedia: next });
+        render();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
     });
   });
 
   container.querySelectorAll('[data-del-clip]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      const next = (proj.realClips || []).filter((_, i) => i !== Number(btn.dataset.delClip));
-      await persistCurrentProject({ realClips: next });
-      render();
+      try {
+        const next = (proj.realClips || []).filter((_, i) => i !== Number(btn.dataset.delClip));
+        await persistCurrentProject({ realClips: next });
+        render();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
     });
   });
 
@@ -1002,20 +1018,32 @@ function renderStep1(container, proj) {
 
   container.querySelectorAll('[data-dur]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      await persistCurrentProject({ ...collectInputs(), duration: Number(btn.dataset.dur) });
-      render();
+      try {
+        await persistCurrentProject({ ...collectInputs(), duration: Number(btn.dataset.dur) });
+        render();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
     });
   });
   container.querySelectorAll('[data-ratio]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      await persistCurrentProject({ ...collectInputs(), ratio: btn.dataset.ratio });
-      render();
+      try {
+        await persistCurrentProject({ ...collectInputs(), ratio: btn.dataset.ratio });
+        render();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
     });
   });
   container.querySelectorAll('[data-tier]').forEach((card) => {
     card.addEventListener('click', async () => {
-      await persistCurrentProject({ ...collectInputs(), tier: card.dataset.tier });
-      render();
+      try {
+        await persistCurrentProject({ ...collectInputs(), tier: card.dataset.tier });
+        render();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
     });
   });
 
@@ -1025,6 +1053,7 @@ function renderStep1(container, proj) {
       const pitchId = card.dataset.pitch;
       const pitch = (proj.creativePitches || []).find((p) => (p?.id || '') === pitchId);
       if (!pitch || state.busyAction === 'pitch') return;
+      const form = collectInputs();
       state.busyAction = 'pitch';
       rememberPref(proj.id, { selectedPitchId: pitchId });
       if (pitch.productionMode === 'multi_shot' || pitch.productionMode === 'single') {
@@ -1032,6 +1061,7 @@ function renderStep1(container, proj) {
       }
       render();
       try {
+        await persistCurrentProject(form).catch(() => {});
         const data = await apiFetch(`/api/projects/${proj.id}/apply-pitch`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -1056,11 +1086,13 @@ function renderStep1(container, proj) {
     btn.addEventListener('click', async () => {
       const workflowOptionId = btn.dataset.wf;
       if (workflowOptionId === wfId || state.busyAction === 'workflow') return;
+      const form = collectInputs();
       const option = workflowOptionsOf(scene).find((o) => o.id === workflowOptionId);
       state.busyAction = 'workflow';
       rememberPref(proj.id, { workflowChoice: { optionId: workflowOptionId, label: option?.label || '' } });
       render();
       try {
+        await persistCurrentProject(form).catch(() => {});
         const data = await apiFetch(`/api/projects/${proj.id}/apply-pitch`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -1085,11 +1117,12 @@ function renderStep1(container, proj) {
     btn.addEventListener('click', async () => {
       const nextMode = btn.dataset.mode;
       if (nextMode === mode || state.busyAction === 'mode') return;
+      const form = collectInputs();
       state.busyAction = 'mode';
       rememberPref(proj.id, { productionMode: nextMode });
       render();
       try {
-        const saved = await persistCurrentProject({ productionMode: nextMode });
+        const saved = await persistCurrentProject({ ...form, productionMode: nextMode });
         if (!saved) throw new Error('未返回项目数据');
         toast(nextMode === 'multi_shot' ? '已切换为完整多镜（可单镜重抽）' : '已切换为极速单镜');
       } catch (err) {
@@ -1207,7 +1240,7 @@ function lockFrameCardHtml(proj, scene) {
         <div class="phone-frame" style="width:220px;">
           ${firstImg
             ? `<img src="${esc(firstImg)}" alt="锁品首帧" />`
-            : '<div style="color:#9ca3af;font-size:12px;padding:16px;text-align:center;">点击上方「生成锁品首帧」，先用 4K 生图确认商品外观不走样再出视频</div>'}
+            : '<div style="color:#9ca3af;font-size:12px;padding:16px;text-align:center;">点击上方「生成锁品首帧」，先用 2K 锁品生图确认商品外观不走样再出视频</div>'}
         </div>
         <p class="section-sub" style="text-align:center;margin-top:10px;">
           ${proj.lockFrame ? '✅ 已锁定首帧画面，出视频时商品将沿用此造型' : '未生成锁品图时，将直接使用你上传的商品原图作参考'}
@@ -1385,14 +1418,18 @@ function renderStep2(container, proj) {
 
   container.querySelectorAll('[data-hook]').forEach((el) => {
     el.addEventListener('click', async () => {
-      const idx = Number(el.dataset.hook);
-      const nextShots = collectShots();
-      if (nextShots[0] && proj.hooks?.[idx]) {
-        nextShots[0].voiceover = proj.hooks[idx].replace(/^[^：]+：\s*"?|"?$/g, '');
+      try {
+        const idx = Number(el.dataset.hook);
+        const nextShots = collectShots();
+        if (nextShots[0] && proj.hooks?.[idx]) {
+          nextShots[0].voiceover = proj.hooks[idx].replace(/^[^：]+：\s*"?|"?$/g, '');
+        }
+        rememberShotHints(proj.id, nextShots);
+        await persistCurrentProject({ selectedHookIndex: idx, shots: nextShots });
+        render();
+      } catch (err) {
+        toast(err.message, 'error');
       }
-      rememberShotHints(proj.id, nextShots);
-      await persistCurrentProject({ selectedHookIndex: idx, shots: nextShots });
-      render();
     });
   });
 
@@ -1409,11 +1446,15 @@ function renderStep2(container, proj) {
   });
 
   document.getElementById('fixComplianceBtn')?.addEventListener('click', async () => {
-    await persistCurrentProject({ shots: collectShots() });
-    const data = await apiFetch(`/api/projects/${proj.id}/compliance-fix`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
-    upsertProject(data.project);
-    toast('已自动替换全部风险词！');
-    render();
+    try {
+      await persistCurrentProject({ shots: collectShots() });
+      const data = await apiFetch(`/api/projects/${proj.id}/compliance-fix`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+      upsertProject(data.project);
+      toast('已自动替换全部风险词！');
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
   });
 
   document.getElementById('regenScriptBtn')?.addEventListener('click', async () => {
@@ -1423,6 +1464,8 @@ function renderStep2(container, proj) {
       const data = await apiFetch(`/api/projects/${proj.id}/generate-script`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
       upsertProject(data.project);
       toast('已换一组新灵感');
+    } catch (err) {
+      toast(err.message, 'error');
     } finally {
       state.busyAction = '';
       render();
@@ -1598,11 +1641,11 @@ function renderStep3(container, proj) {
           ${job ? `
             <div>
               <div style="display:flex;justify-content:space-between;font-weight:700;">
-                <span>${esc(job.stageLabel)}</span>
-                <span>${esc(job.progress || 0)}%</span>
+                <span id="jobStageLabel">${esc(job.stageLabel)}</span>
+                <span id="jobProgressText">${esc(job.progress || 0)}%</span>
               </div>
               <div class="progress-track">
-                <div class="progress-fill" style="width:${Number(job.progress || 0)}%"></div>
+                <div class="progress-fill" id="jobProgressFill" style="width:${Number(job.progress || 0)}%"></div>
               </div>
               ${job.error ? `
                 <div class="compliance-box warn" style="margin-top:10px;">
@@ -1665,19 +1708,27 @@ function renderStep3(container, proj) {
   });
 
   document.getElementById('copyPublishBtn')?.addEventListener('click', async () => {
-    const data = await apiFetch(`/api/projects/${proj.id}/export-copy`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
-    await navigator.clipboard?.writeText(data.copyText).catch(() => {});
-    toast('发布标题、话题和口播全稿已复制！');
+    try {
+      const data = await apiFetch(`/api/projects/${proj.id}/export-copy`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+      await navigator.clipboard?.writeText(data.copyText).catch(() => {});
+      toast('发布标题、话题和口播全稿已复制！');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
   });
 
   document.getElementById('saveTemplateBtn')?.addEventListener('click', async () => {
-    const data = await apiFetch('/api/templates', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ projectId: proj.id }),
-    });
-    state.customTemplates.unshift(data.template);
-    toast('已保存到「灵感模板 → 我的模板」');
+    try {
+      const data = await apiFetch('/api/templates', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ projectId: proj.id }),
+      });
+      state.customTemplates.unshift(data.template);
+      toast('已保存到「灵感模板 → 我的模板」');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
   });
 
   container.querySelectorAll('[data-regen-shot]').forEach((btn) => {
@@ -1757,19 +1808,55 @@ function render() {
   else if (state.tab === 'workspace') renderWorkspace(root);
 }
 
+function isEditingWorkspaceForm() {
+  const active = document.activeElement;
+  if (!active) return false;
+  const tag = active.tagName;
+  if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') return false;
+  return Boolean(active.closest?.('#stepBody'));
+}
+
+function patchStep3JobProgress(job) {
+  const stageEl = document.getElementById('jobStageLabel');
+  const pctEl = document.getElementById('jobProgressText');
+  const fillEl = document.getElementById('jobProgressFill');
+  if (!stageEl || !pctEl || !fillEl) return false;
+  stageEl.textContent = String(job?.stageLabel || '');
+  pctEl.textContent = `${Number(job?.progress || 0)}%`;
+  fillEl.style.width = `${Number(job?.progress || 0)}%`;
+  return true;
+}
+
 function connectEvents() {
   const es = new EventSource('/api/events');
   es.addEventListener('job.updated', (e) => {
     const payload = JSON.parse(e.data);
+    const prevJob = state.jobs.find((j) => j.id === payload.job?.id);
     upsertJob(payload.job);
     if (state.tab === 'workspace' && state.step === 3 && state.currentProject?.id === payload.job?.projectId) {
+      const stillInFlight = payload.job?.status === 'running' || payload.job?.status === 'polling';
+      const sameVideo = (prevJob?.outputVideo?.url || '') === (payload.job?.outputVideo?.url || '');
+      if (stillInFlight && sameVideo && patchStep3JobProgress(payload.job)) {
+        return;
+      }
       render();
     }
   });
   es.addEventListener('project.updated', (e) => {
     const payload = JSON.parse(e.data);
+    const prevVideoUrl = state.currentProject?.outputVideo?.url || '';
     upsertProject(payload.project);
     if (state.tab === 'workspace' && state.currentProject?.id === payload.project?.id) {
+      if ((state.step === 1 || state.step === 2) && isEditingWorkspaceForm()) {
+        return;
+      }
+      if (state.step === 3) {
+        const nextVideoUrl = payload.project?.outputVideo?.url || '';
+        const videoEl = document.querySelector('#stepBody .phone-frame video');
+        if (videoEl && !videoEl.paused && prevVideoUrl === nextVideoUrl) {
+          return;
+        }
+      }
       render();
     } else if (state.tab === 'works') {
       render();

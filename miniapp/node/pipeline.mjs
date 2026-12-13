@@ -17,8 +17,21 @@ import { VIDEO_TIERS } from './matrix-client.mjs';
 const VIDEO_POLL_MS = 10_000;
 /** 多镜模式一次最多提交的分镜数量，控制额度消耗与排队时长。 */
 const MAX_MULTI_SHOT_CLIPS = 4;
-/** 单镜查询遇到非厂商错误的连续重试上限，超过才判定失败，避免临时抖动毁掉任务。 */
+/** 轮询查询遇到非厂商错误的连续重试上限，超过才判定失败，避免临时抖动毁掉任务。 */
 const MAX_TRANSIENT_QUERY_ATTEMPTS = 5;
+/** 单个异步渲染任务的最长轮询时长（30 分钟），防止云端任务卡死导致永久轮询。 */
+const MAX_JOB_POLL_AGE_MS = 30 * 60 * 1000;
+/** 多镜任务最多 4 镜排队，给更宽裕的轮询时长（60 分钟）。 */
+const MAX_MULTI_SHOT_POLL_AGE_MS = 60 * 60 * 1000;
+
+export function isJobPollExpired(job, now = Date.now()) {
+  const created = Date.parse(job?.createdAt || '');
+  const resumed = Date.parse(job?.pollResumedAt || '');
+  const baseline = Math.max(Number.isFinite(created) ? created : 0, Number.isFinite(resumed) ? resumed : 0);
+  if (!baseline) return false;
+  const limit = job?.mode === 'multi_shot' ? MAX_MULTI_SHOT_POLL_AGE_MS : MAX_JOB_POLL_AGE_MS;
+  return now - baseline > limit;
+}
 
 const PRODUCTION_MODES = new Set(['single', 'multi_shot']);
 
@@ -147,7 +160,39 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
   let scenesCache = null;
   let presetsCache = null;
   let pollTimer = null;
+  let bootTimer = null;
   let pollingBusy = false;
+  let disposed = false;
+
+  const startingProjects = new Set();
+
+  async function assertNoActiveJob(projectId) {
+    const jobs = await store.listJobs();
+    const active = jobs.find((j) => j.projectId === projectId && (j.status === 'running' || j.status === 'polling'));
+    if (active) {
+      throw Object.assign(
+        new Error('该项目已有正在进行的生成任务，请等待当前任务完成后再操作'),
+        { code: 'CONFLICT', status: 409 },
+      );
+    }
+  }
+
+  async function withProjectStartLock(projectId, fn) {
+    const key = String(projectId ?? '');
+    if (startingProjects.has(key)) {
+      throw Object.assign(
+        new Error('该项目已有正在进行的生成任务，请等待当前任务完成后再操作'),
+        { code: 'CONFLICT', status: 409 },
+      );
+    }
+    startingProjects.add(key);
+    try {
+      await assertNoActiveJob(projectId);
+      return await fn();
+    } finally {
+      startingProjects.delete(key);
+    }
+  }
 
   async function loadScenes() {
     if (scenesCache) return scenesCache;
@@ -868,7 +913,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     return updated;
   }
 
-  async function startVideoGeneration(projectId, options = {}) {
+  async function startVideoGenerationUnlocked(projectId, options = {}) {
     const project = await store.getProject(projectId);
     if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
 
@@ -1337,6 +1382,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
 
   /** 多镜任务：逐镜轮询 → 回填 clipMedia → 全部完成自动拼接成片。 */
   async function pollMultiShotJob(job) {
+    if (disposed) return;
     const project = await store.getProject(job.projectId);
     if (!project) return;
 
@@ -1344,6 +1390,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     let failedMessage = '';
 
     for (const task of tasks) {
+      if (disposed) return;
       if (task.status !== 'polling') continue;
       try {
         const res = await matrix.queryVideo({
@@ -1356,6 +1403,9 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
           task.mediaId = res.media.id;
           task.mediaUrl = res.media.url ?? null;
           task.error = null;
+          task.attempts = 0;
+        } else {
+          task.attempts = 0;
         }
       } catch (err) {
         const message = String(err?.message ?? err);
@@ -1369,6 +1419,12 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
           context.logger?.warn?.('multi_shot_query_retry', { jobId: job.id, order: task.order, message });
         }
       }
+    }
+
+    if (!failedMessage && isJobPollExpired(job) && tasks.some((t) => t.status === 'polling')) {
+      const timeoutMsg = '云端多镜渲染超时（超过 60 分钟），请重试或单镜重抽';
+      for (const t of tasks) if (t.status === 'polling') { t.status = 'failed'; t.error = timeoutMsg; }
+      failedMessage = timeoutMsg;
     }
 
     const taskByShotId = new Map(tasks.map((task) => [task.shotId, task]));
@@ -1425,8 +1481,27 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
 
   /** 单镜重抽任务：只轮询目标分镜，全部素材齐了自动重新拼接成片。 */
   async function pollRerollJob(job) {
+    if (disposed) return;
     const project = await store.getProject(job.projectId);
     if (!project) return;
+
+    async function failRerollTimeout() {
+      const timeoutMsg = '单镜重抽超时（超过 30 分钟），请重试';
+      const failedJob = await store.updateJob(job.id, {
+        status: 'failed',
+        progress: 100,
+        stageLabel: '单镜重抽超时',
+        error: timeoutMsg,
+      });
+      emit('job.updated', { job: failedJob });
+      const updated = await store.updateProject(job.projectId, (cur) => ({
+        ...cur,
+        shots: (cur.shots || []).map((s) => (
+          s.id === job.targetShotId ? { ...s, clipStatus: 'failed', clipError: timeoutMsg } : s
+        )),
+      }));
+      if (updated) emit('project.updated', { project: updated });
+    }
 
     let res;
     try {
@@ -1437,12 +1512,15 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       });
     } catch (err) {
       const message = String(err?.message ?? err);
-      if (err?.code === 'CONNECTOR_PROVIDER_ERROR') {
+      const attempts = Number(job.queryAttempts || 0) + 1;
+      const isProviderError = err?.code === 'CONNECTOR_PROVIDER_ERROR';
+      if (isProviderError || attempts >= MAX_TRANSIENT_QUERY_ATTEMPTS) {
         const failedJob = await store.updateJob(job.id, {
           status: 'failed',
           progress: 100,
           stageLabel: '单镜重抽失败',
           error: message,
+          queryAttempts: attempts,
         });
         emit('job.updated', { job: failedJob });
         const updated = await store.updateProject(job.projectId, (cur) => ({
@@ -1454,15 +1532,29 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
         if (updated) emit('project.updated', { project: updated });
         return;
       }
-      await updateJobProgress(job.id, Math.min(82, (Number(job.progress) || 68) + 2), `单镜重抽渲染中（${message}）...`);
+      if (isJobPollExpired(job)) {
+        await failRerollTimeout();
+        return;
+      }
+      await updateJobProgress(
+        job.id,
+        Math.min(82, (Number(job.progress) || 68) + 2),
+        `单镜重抽查询重试中（${attempts}/${MAX_TRANSIENT_QUERY_ATTEMPTS}）...`,
+        { queryAttempts: attempts },
+      );
       return;
     }
 
     if (res.state !== 'done' || !res.media) {
+      if (isJobPollExpired(job)) {
+        await failRerollTimeout();
+        return;
+      }
       await updateJobProgress(
         job.id,
         Math.min(82, (Number(job.progress) || 68) + 2),
         `单镜重抽渲染中（${res.providerStatus || 'processing'}）...`,
+        { queryAttempts: 0 },
       );
       return;
     }
@@ -1503,7 +1595,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     });
   }
 
-  async function regenerateSingleShot(projectId, shotId, { tier: tierInput } = {}) {
+  async function regenerateSingleShotUnlocked(projectId, shotId, { tier: tierInput } = {}) {
     const project = await store.getProject(projectId);
     if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
 
@@ -1626,7 +1718,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     return { job, project: markedProject ?? project };
   }
 
-  async function reassembleMultiShot(projectId) {
+  async function reassembleMultiShotUnlocked(projectId) {
     const project = await store.getProject(projectId);
     if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
 
@@ -1701,12 +1793,13 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
   }
 
   async function pollPendingJobsOnce() {
-    if (pollingBusy) return;
+    if (disposed || pollingBusy) return;
     pollingBusy = true;
     try {
       const jobs = await store.listJobs();
       const pending = jobs.filter((j) => j.status === 'polling');
       for (const job of pending) {
+        if (disposed) break;
         try {
           if (job.mode === 'multi_shot') {
             await pollMultiShotJob(job);
@@ -1718,30 +1811,62 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
           }
           if (!job.providerTaskId) continue;
 
-          // 原有单镜任务轮询逻辑，保持完全兼容。
+          // 原有单镜任务轮询逻辑：先查云端，未完成且超过轮询窗口才判超时，避免重启误杀已完成任务。
           const res = await matrix.queryVideo({
             taskId: job.providerTaskId,
             model: job.providerModel || job.model,
             projectId: job.projectId,
           });
+          if (disposed) break;
           if (res.state === 'done' && res.media) {
             const project = await store.getProject(job.projectId);
             if (!project) continue;
             const voiceMedia = job.voiceMediaId ? await mediaStore.getMeta(job.voiceMediaId) : null;
             const bgmMedia = job.bgmMediaId ? await mediaStore.getMeta(job.bgmMediaId) : null;
             await finalizeJobWithVideo(job, project, res.media, { voiceMedia, bgmMedia });
+          } else if (isJobPollExpired(job)) {
+            const failedJob = await store.updateJob(job.id, {
+              status: 'failed',
+              progress: 100,
+              stageLabel: '生成超时',
+              error: '云端视频渲染超时（超过 30 分钟），请重试',
+            });
+            emit('job.updated', { job: failedJob });
           } else {
             const nextProg = Math.min(82, (Number(job.progress) || 68) + 2);
-            await updateJobProgress(job.id, nextProg, `云端渲染中（${res.providerStatus || 'processing'}）...`);
+            await updateJobProgress(job.id, nextProg, `云端渲染中（${res.providerStatus || 'processing'}）...`, { queryAttempts: 0 });
           }
         } catch (err) {
-          const failedJob = await store.updateJob(job.id, {
-            status: 'failed',
-            progress: 100,
-            stageLabel: '生成失败',
-            error: String(err?.message ?? err),
-          });
-          emit('job.updated', { job: failedJob });
+          if (disposed) break;
+          const message = String(err?.message ?? err);
+          const attempts = Number(job.queryAttempts || 0) + 1;
+          const isProviderError = err?.code === 'CONNECTOR_PROVIDER_ERROR';
+          if (isProviderError || attempts >= MAX_TRANSIENT_QUERY_ATTEMPTS) {
+            const failedJob = await store.updateJob(job.id, {
+              status: 'failed',
+              progress: 100,
+              stageLabel: '生成失败',
+              error: message,
+              queryAttempts: attempts,
+            });
+            emit('job.updated', { job: failedJob });
+          } else if (isJobPollExpired(job)) {
+            const failedJob = await store.updateJob(job.id, {
+              status: 'failed',
+              progress: 100,
+              stageLabel: '生成超时',
+              error: '云端视频渲染超时（超过 30 分钟），请重试',
+              queryAttempts: attempts,
+            });
+            emit('job.updated', { job: failedJob });
+          } else {
+            await updateJobProgress(
+              job.id,
+              Math.min(82, (Number(job.progress) || 68) + 1),
+              `云端查询重试中（${attempts}/${MAX_TRANSIENT_QUERY_ATTEMPTS}）...`,
+              { queryAttempts: attempts },
+            );
+          }
         }
       }
     } finally {
@@ -1750,18 +1875,56 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
   }
 
   async function restore() {
+    disposed = false;
+    // Clean up orphaned `running` jobs interrupted by process restart so UI never stays stuck.
+    const jobs = await store.listJobs();
+    const orphaned = jobs.filter((j) => j.status === 'running');
+    for (const job of orphaned) {
+      const failedJob = await store.updateJob(job.id, {
+        status: 'failed',
+        progress: 100,
+        stageLabel: '服务重启中断',
+        error: '服务重启导致该任务中断，请点击重新生成',
+      });
+      if (failedJob) emit('job.updated', { job: failedJob });
+      if (job.projectId) {
+        const cleanedProject = await store.updateProject(job.projectId, (cur) => ({
+          ...cur,
+          shots: (cur.shots || []).map((s) => (
+            s.clipStatus === 'polling' && !s.clipTaskId
+              ? { ...s, clipStatus: 'idle', clipError: null }
+              : s
+          )),
+        }));
+        if (cleanedProject) emit('project.updated', { project: cleanedProject });
+      }
+    }
+
+    const resumedAt = new Date().toISOString();
+    for (const job of jobs.filter((j) => j.status === 'polling')) {
+      await store.updateJob(job.id, { pollResumedAt: resumedAt });
+    }
+
     if (!pollTimer) {
       pollTimer = setInterval(() => {
-        void pollPendingJobsOnce();
+        if (!disposed) void pollPendingJobsOnce();
       }, VIDEO_POLL_MS);
     }
     // Kick one non-blocking poll soon after restart so pending jobs resume immediately.
-    setTimeout(() => {
-      void pollPendingJobsOnce();
-    }, 800).unref?.();
+    if (bootTimer) clearTimeout(bootTimer);
+    bootTimer = setTimeout(() => {
+      bootTimer = null;
+      if (!disposed) void pollPendingJobsOnce();
+    }, 800);
+    bootTimer.unref?.();
   }
 
   function dispose() {
+    disposed = true;
+    if (bootTimer) {
+      clearTimeout(bootTimer);
+      bootTimer = null;
+    }
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
@@ -1774,6 +1937,18 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       }
     }
     sseClients.clear();
+  }
+
+  function startVideoGeneration(projectId, options = {}) {
+    return withProjectStartLock(projectId, () => startVideoGenerationUnlocked(projectId, options));
+  }
+
+  function regenerateSingleShot(projectId, shotId, opts = {}) {
+    return withProjectStartLock(projectId, () => regenerateSingleShotUnlocked(projectId, shotId, opts));
+  }
+
+  function reassembleMultiShot(projectId) {
+    return withProjectStartLock(projectId, () => reassembleMultiShotUnlocked(projectId));
   }
 
   return {

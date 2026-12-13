@@ -2084,6 +2084,13 @@ export function buildSceneWorkflowScript({
 /* 5. 双轨提示词编译                                                   */
 /* ------------------------------------------------------------------ */
 
+function orientationLabel(ratio) {
+  const normalized = toText(ratio);
+  if (normalized === '16:9' || normalized === '4:3') return '横屏';
+  if (normalized === '1:1') return '方图';
+  return '竖屏';
+}
+
 function resolveSceneId({ project = {}, scene = {}, productDna = null }) {
   return normalizeSceneId(scene?.id || project?.sceneId || productDna?.recommendedSceneId);
 }
@@ -2141,7 +2148,7 @@ export function compileImagePrompt({
       : `首帧画面：${firstVisual || `${ctx.product}实物定妆画面，商品正面朝向镜头`}`,
     `外观锁定：${ctx.anchor}`,
     `画面风格：${style}`,
-    `构图与比例：${ratio} 竖屏，主体清晰占画面下半部，上方留出字幕安全区`,
+    `构图与比例：${ratio} ${orientationLabel(ratio)}，主体清晰占画面视觉重心，留出字幕安全区`,
     '禁止改变商品造型、配色、Logo 与包装文字，禁止多余手指、乱码文字、水印与拼接痕迹',
   ];
 
@@ -2167,7 +2174,7 @@ function buildShotLine(shot, index, { withDialogueTag = false, compact = false }
   if (voice) {
     segments.push(withDialogueTag ? `(S${order}) 中文对白：“${voice}”` : `中文口播：“${voice}”`);
   }
-  return segments.join(compact ? '；' : '；');
+  return segments.join('；');
 }
 
 /**
@@ -2227,7 +2234,7 @@ export function compileVideoPrompt({
   const firstCamera = toText(firstShot?.cameraHint) || '缓慢推近';
 
   const fl2vaLine = useFirstLast
-    ? `FL2VA 首尾帧衔接：以首帧（${firstVisual || `${ctx.product}定妆特写`}）为起点，镜头${firstCamera}平滑运动，自然过渡到尾帧（${meta.lastFrame}），动作连贯不跳切，光位、色温与背景保持一致，商品形变为零`
+    ? `FL2VA 首尾帧衔接：以首帧（${firstVisual || `${ctx.product}定妆特写`}）为起点，镜头${firstCamera}平滑运动，自然过渡到尾帧（${lastVisual || meta.lastFrame}），动作连贯不跳切，光位、色温与背景保持一致，商品形变为零`
     : '';
 
   if (tier === 'flagship_h3') {
@@ -2235,7 +2242,7 @@ export function compileVideoPrompt({
       ? `For the target video, @图片1 是${ctx.product}的商品参考图，必须保留其外观、轮廓、配色、材质、Logo 与包装文字，不得重绘、改造或复制成多个不同版本。`
       : `For the target video, ${ctx.product} must follow the attached reference exactly: silhouette, color, material, logo and packaging text stay unchanged.`;
     const description = [
-      `竖屏${ratio}电商带货短片，总时长约${totalSeconds}秒，${style}风格，主体为${ctx.product}（${ctx.lockShort}）。`,
+      `${orientationLabel(ratio)}${ratio}电商带货短片，总时长约${totalSeconds}秒，${style}风格，主体为${ctx.product}（${ctx.lockShort}）。`,
       shots.map((item, index) => buildShotLine(item, index, { withDialogueTag: true })).join(' '),
       fl2vaLine,
     ].filter(Boolean).join(' ');
@@ -2257,7 +2264,7 @@ export function compileVideoPrompt({
   if (tier === 'fast_h3_max') {
     return [
       singleShotNote,
-      `竖屏${ratio}，${totalSeconds}秒，${style}带货短视频。`,
+      `${orientationLabel(ratio)}${ratio}，${totalSeconds}秒，${style}带货短视频。`,
       compactShotLines,
       '镜头运动连贯，推拉摇移平滑有呼吸感，动作之间不跳切。',
       `质感：${meta.texture}；商品${ctx.lockShort}全程稳定不变形、不闪烁、不重绘。`,

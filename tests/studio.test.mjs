@@ -8,6 +8,9 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { decodeHostConnectorValue } from '../miniapp/node/host-connector-value.mjs';
+import { createUploadSignal } from '../miniapp/node/provider-upload.mjs';
+import { createMediaStore } from '../miniapp/node/media-store.mjs';
+import { createStore } from '../miniapp/node/store.mjs';
 import { buildUnderstandCompressionArgs, understandingPlan } from '../miniapp/node/ffmpeg.mjs';
 import { autoFixComplianceText, checkComplianceText, loadComplianceRules } from '../miniapp/node/compliance.mjs';
 import {
@@ -21,6 +24,7 @@ import {
   SPEAKING_CHARS_PER_SEC,
 } from '../miniapp/node/creative-engine.mjs';
 import { start } from '../miniapp/node/server.mjs';
+import { isJobPollExpired } from '../miniapp/node/pipeline.mjs';
 
 const PLUGIN_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -413,7 +417,7 @@ test('5. Full HTTP, Media Range, Mock Matrix Pipeline (with real ffmpeg muxing),
 
     // Wait for restored poller to pick up vt_mock_123 and mux audio + video with local ffmpeg
     let finalJob = null;
-    for (let i = 0; i < 40; i += 1) {
+    for (let i = 0; i < 70; i += 1) {
       await new Promise((r) => setTimeout(r, 200));
       const jr = await (await fetch(`${restartedBase}/api/jobs/${jobId}`)).json();
       finalJob = jr.job;
@@ -423,7 +427,7 @@ test('5. Full HTTP, Media Range, Mock Matrix Pipeline (with real ffmpeg muxing),
     assert.ok(finalJob.outputVideo.url.startsWith('/api/media/'));
     assert.ok(finalJob.outputThumbnail.url.startsWith('/api/media/'));
 
-    // MCP Streamable HTTP tests (initialize, tools/list, all 9 tools, and invalid arg rejection)
+    // MCP Streamable HTTP tests (initialize, tools/list, all 10 tools, and invalid arg rejection)
     const mcpCall = async (method, params = {}, id = 1) => {
       const r = await fetch(`${restartedBase}/mcp/commerce`, {
         method: 'POST',
@@ -437,7 +441,7 @@ test('5. Full HTTP, Media Range, Mock Matrix Pipeline (with real ffmpeg muxing),
     assert.equal(initRpc.result.serverInfo.name, 'commerce-video-studio');
 
     const toolsRpc = await mcpCall('tools/list');
-    assert.equal(toolsRpc.result.tools.length, 9);
+    assert.equal(toolsRpc.result.tools.length, 10);
 
     const listScenesRpc = await mcpCall('tools/call', { name: 'commerce_list_scenes', arguments: {} });
     assert.equal(listScenesRpc.result.structuredContent.scenes.length, 8);
@@ -817,6 +821,8 @@ test('7. v2.0 end-to-end: dual lock-frame FL2VA, multi-shot assembly with real f
   let submitSeq = 0;
   // true 时提交的任务 id 带 vt_fast_ 前缀，查询第一次即返回成功（加快多镜 / 重抽链路）
   let fastPolling = false;
+  // true 时强制让 query_video_generation 保持 processing，避免重启断言前被旧轮询抢跑完成
+  let holdPolling = false;
 
   const succeededVideo = { kind: 'connector', value: { code: 0, status: 'succeeded', video_url: `${cdnBase}/gen.mp4` } };
 
@@ -859,6 +865,7 @@ test('7. v2.0 end-to-end: dual lock-frame FL2VA, multi-shot assembly with real f
       }
       if (ref === 'ref_vid_qry') {
         const taskId = String(args?.task_id ?? '');
+        if (holdPolling) return { kind: 'connector', value: { code: 0, status: 'processing' } };
         const seen = (queryPolls.get(taskId) || 0) + 1;
         queryPolls.set(taskId, seen);
         if (taskId.includes('_fast_') || seen > 1) return succeededVideo;
@@ -1033,6 +1040,7 @@ test('7. v2.0 end-to-end: dual lock-frame FL2VA, multi-shot assembly with real f
     assert.equal(createdB.json.project.duration, 15);
     assert.equal(createdB.json.project.pacing.totalSeconds, 15);
 
+    holdPolling = true;
     fastPolling = true;
     const genB = await json(`/api/projects/${pidB}/generate-video`, {
       method: 'POST',
@@ -1060,13 +1068,17 @@ test('7. v2.0 end-to-end: dual lock-frame FL2VA, multi-shot assembly with real f
     const pollingProjectB = await getProject(pidB);
     assert.ok(pollingProjectB.shots.every((s) => s.clipStatus === 'polling' && s.clipTaskId));
 
-    // 模拟服务重启：用同一个 dataDir 重新启动，断点恢复轮询并真实拼接
+    // 模拟服务重启（且模拟停机超过 2 小时）：用同一个 dataDir 重新启动，断点恢复轮询并真实拼接
     await handle.dispose();
+    await createStore(dataDir).updateJob(jobBId, {
+      createdAt: new Date(Date.now() - 2 * 3600_000).toISOString(),
+    });
     handle = await start(context);
     base = `http://127.0.0.1:${handle.port}`;
 
     const restoredJobB = await getJob(jobBId);
     assert.equal(restoredJobB.status, 'polling', '重启后未完成任务必须被持久化恢复');
+    holdPolling = false;
 
     const finalJobB = await waitUntil(async () => {
       const j = await getJob(jobBId);
@@ -1162,7 +1174,7 @@ test('7. v2.0 end-to-end: dual lock-frame FL2VA, multi-shot assembly with real f
     assert.equal(initRpc.result.serverInfo.version, '2.0.0');
 
     const toolsRpc = await mcp('tools/list');
-    assert.equal(toolsRpc.result.tools.length, 9);
+    assert.equal(toolsRpc.result.tools.length, 10);
     const toolNames = toolsRpc.result.tools.map((t) => t.name);
     assert.deepEqual(toolNames, [
       'commerce_list_scenes',
@@ -1170,6 +1182,7 @@ test('7. v2.0 end-to-end: dual lock-frame FL2VA, multi-shot assembly with real f
       'commerce_get_project',
       'commerce_create_project',
       'commerce_analyze_product',
+      'commerce_apply_pitch',
       'commerce_update_script',
       'commerce_check_compliance',
       'commerce_start_generation',
@@ -1212,6 +1225,285 @@ test('7. v2.0 end-to-end: dual lock-frame FL2VA, multi-shot assembly with real f
     assert.ok(uploadedCount >= 1);
   } finally {
     await sleep(300);
+    await handle.dispose();
+    mockCdn.close();
+    await rm(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 120 }).catch(() => {});
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* Test 8 — Code Review 回归：流式媒体、并发锁、重启清理、Node18、MCP v2 */
+/* ------------------------------------------------------------------ */
+
+test('8. Review fixes: atomic media-store + GC, orphaned running recovery, 409 conflict guard, Node 18 signal, landscape prompt, MCP 202 & v2 args', async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), 'commerce-studio-review-'));
+  const dataDir = join(tempRoot, 'data');
+
+  // 8.1 Node 18 compatible createUploadSignal fallback (simulate missing AbortSignal.any)
+  const origAny = AbortSignal.any;
+  try {
+    Object.defineProperty(AbortSignal, 'any', { value: undefined, configurable: true, writable: true });
+    const parent = new AbortController();
+    const { signal, cleanup } = createUploadSignal(parent.signal, 5000);
+    assert.equal(signal.aborted, false);
+    parent.abort(new Error('parent-aborted'));
+    assert.equal(signal.aborted, true);
+    cleanup();
+  } finally {
+    Object.defineProperty(AbortSignal, 'any', { value: origAny, configurable: true, writable: true });
+  }
+
+  // 8.2 Landscape 16:9 prompt wording
+  const imgPrompt169 = compileImagePrompt({ project: { productName: '咖啡机', ratio: '16:9' } });
+  const vidPrompt169 = compileVideoPrompt({ project: { productName: '咖啡机', ratio: '16:9' }, tierId: 'fast_h3_max' });
+  assert.ok(imgPrompt169.includes('16:9 横屏'), '16:9 图片提示词应标注横屏');
+  assert.ok(!imgPrompt169.includes('16:9 竖屏'), '16:9 图片提示词不应硬编码竖屏');
+  assert.ok(vidPrompt169.includes('横屏16:9'), '16:9 视频提示词应标注横屏');
+
+  // 8.2b isJobPollExpired: single 30m / multi_shot 60m / pollResumedAt reset
+  const now = Date.now();
+  assert.equal(isJobPollExpired({ mode: 'single', createdAt: new Date(now - 2 * 3600_000).toISOString() }, now), true);
+  assert.equal(
+    isJobPollExpired(
+      { mode: 'single', createdAt: new Date(now - 2 * 3600_000).toISOString(), pollResumedAt: new Date(now).toISOString() },
+      now,
+    ),
+    false,
+  );
+  assert.equal(isJobPollExpired({ mode: 'single', createdAt: new Date(now - 45 * 60_000).toISOString() }, now), true);
+  assert.equal(isJobPollExpired({ mode: 'multi_shot', createdAt: new Date(now - 45 * 60_000).toISOString() }, now), false);
+  assert.equal(isJobPollExpired({ mode: 'multi_shot', createdAt: new Date(now - 61 * 60_000).toISOString() }, now), true);
+  assert.equal(isJobPollExpired({}, now), false);
+
+  // 8.3 Concurrent media-store writes (atomic index) + deleteByProject GC
+  const mediaStore = createMediaStore(dataDir);
+  const savedBatch = await Promise.all(
+    Array.from({ length: 8 }, (_, idx) =>
+      mediaStore.saveBuffer(Buffer.from(`chunk-${idx}-payload`), {
+        filename: `img_${idx}.png`,
+        kind: 'image',
+        projectId: 'proj_gc_test',
+      }),
+    ),
+  );
+  assert.equal(savedBatch.length, 8);
+  for (const item of savedBatch) {
+    const st = await mediaStore.statAsset(item.id);
+    assert.ok(st && st.size > 0);
+  }
+  const removedCount = await mediaStore.deleteByProject('proj_gc_test');
+  assert.equal(removedCount, 8);
+  assert.equal(await mediaStore.statAsset(savedBatch[0].id), null);
+
+  // 8.4 Pre-seed an orphaned `running` job before server start to verify restore() recovery
+  const preStore = createStore(dataDir);
+  await preStore.saveJob({
+    id: 'job_orphan_1',
+    projectId: 'proj_orphan',
+    tier: 'token_plan',
+    model: 'MiniMax-Hailuo-2.3',
+    mode: 'single',
+    productionMode: 'single',
+    status: 'running',
+    progress: 30,
+    stageLabel: '正在提交...',
+  });
+  await preStore.saveJob({
+    id: 'job_stale_poll',
+    projectId: 'proj_stale',
+    tier: 'token_plan',
+    model: 'MiniMax-Hailuo-2.3',
+    mode: 'single',
+    productionMode: 'single',
+    status: 'polling',
+    providerTaskId: 'vt_stale',
+    providerModel: 'MiniMax-Hailuo-2.3',
+    progress: 70,
+    stageLabel: '云端渲染中',
+    createdAt: new Date(Date.now() - 2 * 3600_000).toISOString(),
+  });
+
+  const mockTools = [
+    { name: 'matrix__upload_temp_url', toolRef: 'ref_upload', provider: 'matrix' },
+    { name: 'matrix__generate_image', toolRef: 'ref_gen_img', provider: 'matrix' },
+    { name: 'matrix__submit_video_generation', toolRef: 'ref_vid_sub', provider: 'matrix' },
+    { name: 'matrix__query_video_generation', toolRef: 'ref_vid_qry', provider: 'matrix' },
+  ];
+  const mockCdn = createServer(async (req, res) => {
+    const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (reqUrl.pathname === '/upload' && req.method === 'POST') {
+      for await (const _ of req) { /* drain */ }
+      res.writeHead(200);
+      return res.end('ok');
+    }
+    if (reqUrl.pathname === '/lock.png') {
+      const iconBytes = await readFile(join(PLUGIN_ROOT, 'icon.png'));
+      res.writeHead(200, { 'content-type': 'image/png' });
+      return res.end(iconBytes);
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => mockCdn.listen(0, '127.0.0.1', r));
+  const cdnBase = `http://127.0.0.1:${mockCdn.address().port}`;
+
+  const context = {
+    pluginId: 'commerce-video-studio',
+    pluginRoot: PLUGIN_ROOT,
+    dataDir,
+    listen: { host: '127.0.0.1', port: 0 },
+    connector: {
+      async list() { return { tools: mockTools, partial: false }; },
+      async call(ref, args) {
+        if (ref === 'ref_upload') {
+          return { kind: 'connector', value: { code: 0, upload_host: `${cdnBase}/upload`, temp_url: `${cdnBase}/u/${args.filename}`, fields: {} } };
+        }
+        if (ref === 'ref_gen_img') {
+          return { kind: 'connector', value: { code: 0, success_items: [{ url: `${cdnBase}/lock.png` }] } };
+        }
+        if (ref === 'ref_vid_sub') {
+          return { kind: 'connector', value: { code: 0, task_id: 'vt_conflict_1' } };
+        }
+        if (ref === 'ref_vid_qry') {
+          return { kind: 'connector', value: { code: 0, status: 'processing' } };
+        }
+        throw new Error(`Unexpected tool ${ref}`);
+      },
+    },
+    logger: { info() {}, warn() {}, error() {} },
+  };
+
+  const handle = await start(context);
+  const base = `http://127.0.0.1:${handle.port}`;
+  try {
+    // Orphaned running job must be marked failed on startup
+    const orphanRes = await fetch(`${base}/api/jobs/job_orphan_1`);
+    const orphanJson = await orphanRes.json();
+    assert.equal(orphanJson.job.status, 'failed');
+    assert.ok(orphanJson.job.stageLabel.includes('重启中断'));
+
+    // MCP notifications/initialized without id returns 202 Accepted
+    const notifRes = await fetch(`${base}/mcp/commerce`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+    });
+    assert.equal(notifRes.status, 202);
+
+    // MCP checkArgs rejects wrong types
+    const badTypeRes = await fetch(`${base}/mcp/commerce`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'commerce_create_project', arguments: { duration: 'not-a-number' } },
+      }),
+    });
+    const badTypeJson = await badTypeRes.json();
+    assert.equal(badTypeJson.result.isError, true);
+    assert.ok(badTypeJson.result.content[0].text.includes('number'));
+
+    // MCP v2.0 create_project with productionMode + apply_pitch + start_generation(slot: 'last')
+    const createRes = await fetch(`${base}/mcp/commerce`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'commerce_create_project',
+          arguments: { sceneId: 'apparel', productName: '法式衬衫', productionMode: 'multi_shot' },
+        },
+      }),
+    });
+    const createdProj = (await createRes.json()).result.structuredContent.project;
+    assert.equal(createdProj.productionMode, 'multi_shot');
+
+    const applyRes = await fetch(`${base}/mcp/commerce`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: {
+          name: 'commerce_apply_pitch',
+          arguments: { projectId: createdProj.id, productionMode: 'single' },
+        },
+      }),
+    });
+    assert.equal((await applyRes.json()).result.structuredContent.project.productionMode, 'single');
+
+    const tailRes = await fetch(`${base}/mcp/commerce`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'tools/call',
+        params: {
+          name: 'commerce_start_generation',
+          arguments: { projectId: createdProj.id, target: 'lock_frame', slot: 'last' },
+        },
+      }),
+    });
+    const tailData = (await tailRes.json()).result.structuredContent;
+    assert.equal(tailData.slot, 'last');
+    assert.ok(tailData.endLockFrame?.url?.startsWith('/api/media/'));
+
+    // Per-project concurrency guard: second generate-video while active returns 409 CONFLICT
+    const gen1 = await fetch(`${base}/api/projects/${createdProj.id}/generate-video`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ tier: 'token_plan', productionMode: 'single' }),
+    });
+    assert.equal(gen1.status, 200);
+    const gen2 = await fetch(`${base}/api/projects/${createdProj.id}/generate-video`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ tier: 'token_plan', productionMode: 'single' }),
+    });
+    assert.equal(gen2.status, 409);
+
+    // Concurrent simultaneous generate-video calls race guard (sync in-memory lock)
+    const concCreateRes = await fetch(`${base}/mcp/commerce`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'tools/call',
+        params: {
+          name: 'commerce_create_project',
+          arguments: { sceneId: 'beauty', productName: '清透防晒霜', productionMode: 'single' },
+        },
+      }),
+    });
+    const concProj = (await concCreateRes.json()).result.structuredContent.project;
+    const [raceA, raceB] = await Promise.all([
+      fetch(`${base}/api/projects/${concProj.id}/generate-video`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ tier: 'token_plan', productionMode: 'single' }),
+      }),
+      fetch(`${base}/api/projects/${concProj.id}/generate-video`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ tier: 'token_plan', productionMode: 'single' }),
+      }),
+    ]);
+    assert.deepEqual([raceA.status, raceB.status].sort((a, b) => a - b), [200, 409]);
+
+    // Restart poll window renewal: stale polling job stays polling after boot poll (800ms)
+    await new Promise((r) => setTimeout(r, 1500));
+    const staleRes = await fetch(`${base}/api/jobs/job_stale_poll`);
+    const staleJson = await staleRes.json();
+    assert.equal(staleJson.job.status, 'polling', '重启后旧 polling 任务应刷新窗口并继续轮询而非直接超时失败');
+    assert.ok(staleJson.job.pollResumedAt, 'restore() 应写入 pollResumedAt');
+  } finally {
     await handle.dispose();
     mockCdn.close();
     await rm(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 120 }).catch(() => {});

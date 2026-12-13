@@ -36,10 +36,10 @@ function sendText(res, status, body, type) {
   res.end(body);
 }
 
-function sendMediaFile(res, file, downloadName = '', rangeHeader = '') {
-  const total = file.data.length;
+function sendMediaFile(res, mediaStore, asset, downloadName = '', rangeHeader = '') {
+  const total = Number(asset.size ?? 0);
   const headers = {
-    'content-type': file.mimeType,
+    'content-type': asset.mimeType,
     'content-length': total,
     'cache-control': 'no-store',
     'accept-ranges': 'bytes',
@@ -59,10 +59,17 @@ function sendMediaFile(res, file, downloadName = '', rangeHeader = '') {
     headers['content-length'] = range.end - range.start + 1;
     headers['content-range'] = `bytes ${range.start}-${range.end}/${total}`;
     res.writeHead(206, headers);
-    return res.end(file.data.subarray(range.start, range.end + 1));
+  } else {
+    res.writeHead(200, headers);
   }
-  res.writeHead(200, headers);
-  return res.end(file.data);
+  const stream = mediaStore.createAssetStream(asset.filePath, range);
+  stream.on('error', () => {
+    if (!res.writableEnded) res.destroy();
+  });
+  res.on('close', () => {
+    if (!stream.destroyed) stream.destroy();
+  });
+  stream.pipe(res);
 }
 
 async function readJsonBody(req) {
@@ -277,10 +284,10 @@ export async function start(context) {
 
     const mediaMatch = /^\/api\/media\/([A-Za-z0-9_-]+)$/.exec(path);
     if (mediaMatch && req.method === 'GET') {
-      const asset = await mediaStore.readAsset(mediaMatch[1]);
+      const asset = await mediaStore.statAsset(mediaMatch[1]);
       if (!asset) return sendJson(res, 404, { error: '媒体文件不存在' });
       const dl = url.searchParams.get('download') || '';
-      return sendMediaFile(res, asset, dl, req.headers.range ?? '');
+      return sendMediaFile(res, mediaStore, asset, dl, req.headers.range ?? '');
     }
 
     // 7. Projects CRUD & pipeline actions
@@ -310,6 +317,7 @@ export async function start(context) {
       }
       if (req.method === 'DELETE') {
         const ok = await store.deleteProject(id);
+        if (ok) await mediaStore.deleteByProject(id).catch(() => {});
         return sendJson(res, 200, { ok });
       }
     }
@@ -395,7 +403,7 @@ export async function start(context) {
         message: error?.message ?? String(error),
       });
       if (!res.headersSent) {
-        const status = Number(error?.status) || (error?.code === 'NOT_FOUND' ? 404 : error?.code === 'INVALID_ARGUMENTS' ? 400 : 500);
+        const status = Number(error?.status) || (error?.code === 'NOT_FOUND' ? 404 : error?.code === 'CONFLICT' ? 409 : error?.code === 'INVALID_ARGUMENTS' ? 400 : 500);
         sendJson(res, status, {
           error: error?.message ?? '服务内部错误',
           code: error?.code ?? 'INTERNAL_ERROR',
