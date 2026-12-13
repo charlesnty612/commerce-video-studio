@@ -5,7 +5,7 @@ A beginner-friendly, scene-driven short-video e-commerce workbench MiniApp for *
 ## Highlights
 
 - **Scene-First Home**: Two primary workflows (**带货视频** / **爆款复刻**), 8 vertical e-commerce scene recipes (短剧带货、带货模板、服装展示、探店视频、产品口播、UGC种草、零食百货、美妆个护), and curated viral presets.
-- **3-Step Creation Flow**: Drop product photos (and optional reference video or real clips) → preview & edit plain-Chinese hooks/shots with automatic compliance checks & 4K SKU-lock hero frame (`MiniMax-H3-Image`) → generate & export vertical video with platform safe-zone overlay (Douyin / Xiaohongshu / Channels).
+- **3-Step Creation Flow**: Drop product photos (and optional reference video or real clips) → preview & edit plain-Chinese hooks/shots with automatic compliance checks & 2K SKU-lock hero frame (`MiniMax-H3-Image`) → generate & export vertical video with platform safe-zone overlay (Douyin / Xiaohongshu / Channels).
 - **Zero Extra API Keys**: Uses MiniMax Code's built-in `matrix` connector (`MiniMax-H3-Image`, `MiniMax-Hailuo-2.3`, `MiniMax-H3-Max`, `MiniMax-H3`, `synthesize_speech`, `batch_text_to_music`, `describe_images`, `videos_understand`), Host Agent (`context.agent`), Managed MCP (`/mcp/commerce`), and local `ffmpeg`/`ffprobe`.
 - **Zero Runtime Dependencies**: Pure Node.js ESM backend + vanilla ESM frontend (`node_modules`-free).
 

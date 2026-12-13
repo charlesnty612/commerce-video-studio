@@ -1,13 +1,15 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-let cachedRules = null;
+const cachedRulesByRoot = new Map();
 
 export async function loadComplianceRules(pluginRoot) {
-  if (cachedRules) return cachedRules;
+  const key = String(pluginRoot ?? '');
+  if (cachedRulesByRoot.has(key)) return cachedRulesByRoot.get(key);
   const raw = await readFile(join(pluginRoot, 'miniapp', 'templates', 'compliance-rules.json'), 'utf8');
-  cachedRules = JSON.parse(raw);
-  return cachedRules;
+  const parsed = JSON.parse(raw);
+  cachedRulesByRoot.set(key, parsed);
+  return parsed;
 }
 
 /**
@@ -18,7 +20,7 @@ export function checkComplianceText(text, rules = []) {
   const hits = [];
   for (const rule of rules) {
     if (!rule?.pattern) continue;
-    const regex = new RegExp(rule.pattern, 'g');
+    const regex = new RegExp(rule.pattern, 'gi');
     let match = regex.exec(source);
     while (match) {
       hits.push({
@@ -53,7 +55,7 @@ export function autoFixComplianceText(text, rules = []) {
   for (const rule of rules) {
     if (!rule?.pattern || !rule?.suggestion) continue;
     const primarySafe = String(rule.suggestion).split('/')[0].trim();
-    const regex = new RegExp(rule.pattern, 'g');
+    const regex = new RegExp(rule.pattern, 'gi');
     result = result.replace(regex, primarySafe);
   }
   return result;
