@@ -2385,6 +2385,7 @@ function connectEvents() {
     const payload = JSON.parse(e.data);
     const prevVideoUrl = state.currentProject?.outputVideo?.url || '';
     upsertProject(payload.project);
+    updateWorksBadge();
     if (state.tab === 'workspace' && state.currentProject?.id === payload.project?.id) {
       if ((state.step === 1 || state.step === 2 || state.step === 3) && isEditingWorkspaceForm()) {
         return;

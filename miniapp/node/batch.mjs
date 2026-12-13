@@ -8,7 +8,18 @@ const TIER_CREDIT_WEIGHT = {
   flagship_h3: 5,
 };
 const ITEM_POLL_MS = 250;
-const ITEM_TIMEOUT_MS = 10 * 60 * 1000;
+const SINGLE_ITEM_TIMEOUT_MS = 30 * 60 * 1000;
+const MULTI_ITEM_TIMEOUT_MS = 60 * 60 * 1000;
+
+function normalizeSellingPoints(value) {
+  if (Array.isArray(value)) {
+    return value.map((s) => String(s ?? '').trim()).filter(Boolean);
+  }
+  if (typeof value === 'string') {
+    return value.split(/[、，,\n]+/).map((s) => s.trim()).filter(Boolean);
+  }
+  return [];
+}
 
 export function estimateBatchQuota({ itemCount = 0, tier = 'token_plan', productionMode = 'single', autoGenerate = true } = {}) {
   const count = Math.max(0, Number(itemCount) || 0);
@@ -41,6 +52,7 @@ function summarizeBatchStatus(items) {
 export function createBatchManager({ store, pipeline, emit }) {
   let disposed = false;
   const activeTimers = new Set();
+  const activeItemKeys = new Set();
 
   function sleepInterruptible(ms) {
     return new Promise((resolve) => {
@@ -54,9 +66,10 @@ export function createBatchManager({ store, pipeline, emit }) {
     });
   }
 
-  async function waitForJobTerminal(jobId) {
+  async function waitForJobTerminal(jobId, productionMode = 'single') {
+    const timeoutMs = productionMode === 'multi_shot' ? MULTI_ITEM_TIMEOUT_MS : SINGLE_ITEM_TIMEOUT_MS;
     const start = Date.now();
-    while (!disposed && Date.now() - start < ITEM_TIMEOUT_MS) {
+    while (!disposed && Date.now() - start < timeoutMs) {
       const job = await store.getJob(jobId);
       if (!job) return { status: 'failed', error: '找不到生成任务' };
       if (job.status === 'completed' || job.status === 'failed') return job;
@@ -84,6 +97,9 @@ export function createBatchManager({ store, pipeline, emit }) {
 
   async function runSingleItem(batch, item) {
     if (disposed) return;
+    const lockKey = `${batch.id}:${item.itemId}`;
+    if (activeItemKeys.has(lockKey)) return;
+    activeItemKeys.add(lockKey);
     await updateBatchItem(batch.id, item.itemId, { status: 'creating', error: null });
     try {
       let projectId = item.projectId;
@@ -105,7 +121,7 @@ export function createBatchManager({ store, pipeline, emit }) {
       });
       await updateBatchItem(batch.id, item.itemId, { jobId: job.id });
 
-      const terminal = await waitForJobTerminal(job.id);
+      const terminal = await waitForJobTerminal(job.id, batch.productionMode);
       if (disposed) return;
       if (terminal.status === 'completed') {
         const proj = await store.getProject(projectId);
@@ -126,6 +142,8 @@ export function createBatchManager({ store, pipeline, emit }) {
         status: 'failed',
         error: String(err?.message ?? err),
       });
+    } finally {
+      activeItemKeys.delete(lockKey);
     }
   }
 
@@ -164,12 +182,17 @@ export function createBatchManager({ store, pipeline, emit }) {
     const concurrency = Math.max(1, Math.min(4, Number(input.concurrency) || 2));
     const autoGenerate = input.autoGenerate !== false;
 
-    const sourceProject = input.sourceProjectId ? await store.getProject(input.sourceProjectId) : null;
+    const cleanSourceId = String(input.sourceProjectId ?? '').trim();
+    const sourceProject = cleanSourceId ? await store.getProject(cleanSourceId) : null;
+    if (cleanSourceId && !sourceProject) {
+      throw Object.assign(new Error('源项目不存在'), { code: 'NOT_FOUND', status: 404 });
+    }
     const baseFields = {
-      productName: String(input.productName ?? sourceProject?.productName ?? '').trim(),
-      sellingPoints: Array.isArray(input.sellingPoints) && input.sellingPoints.length
-        ? input.sellingPoints
-        : (sourceProject?.sellingPoints || []),
+      productName: String(input.productName || '').trim() || String(sourceProject?.productName || '').trim(),
+      sellingPoints: (() => {
+        const pts = normalizeSellingPoints(input.sellingPoints);
+        return pts.length ? pts : (sourceProject?.sellingPoints || []);
+      })(),
       targetAudience: String(input.targetAudience ?? sourceProject?.targetAudience ?? '').trim(),
       productMedia: Array.isArray(input.productMedia) && input.productMedia.length
         ? input.productMedia
@@ -241,7 +264,10 @@ export function createBatchManager({ store, pipeline, emit }) {
             sceneId: templateSceneId,
             presetId: input.presetId || sourceProject?.presetId || undefined,
             productName: skuName,
-            sellingPoints: Array.isArray(sku.sellingPoints) && sku.sellingPoints.length ? sku.sellingPoints : baseFields.sellingPoints,
+            sellingPoints: (() => {
+              const pts = normalizeSellingPoints(sku.sellingPoints);
+              return pts.length ? pts : baseFields.sellingPoints;
+            })(),
             targetAudience: String(sku.targetAudience || baseFields.targetAudience || '').trim(),
             productMedia: Array.isArray(sku.productMedia) && sku.productMedia.length ? sku.productMedia : baseFields.productMedia,
             realClips: Array.isArray(sku.realClips) && sku.realClips.length ? sku.realClips : baseFields.realClips,
@@ -293,17 +319,58 @@ export function createBatchManager({ store, pipeline, emit }) {
     if (!targets.length) {
       throw Object.assign(new Error(itemId ? `子项 ${itemId} 不存在` : '当前批次没有可重试的失败项'), { code: 'INVALID_ARGUMENTS', status: 400 });
     }
+    if (itemId) {
+      const active = targets.find((t) => (
+        t.status === 'creating' || t.status === 'running' || activeItemKeys.has(`${batchId}:${t.itemId}`)
+      ));
+      if (active) {
+        throw Object.assign(new Error('该子项正在运行中，无法重复重试'), { code: 'CONFLICT', status: 409 });
+      }
+    }
     const targetIds = targets.map((t) => t.itemId);
-    const updated = await store.updateBatch(batchId, (cur) => ({
-      ...cur,
-      status: 'running',
-      items: (cur.items || []).map((item) => (
+    const updated = await store.updateBatch(batchId, (cur) => {
+      const nextItems = (cur.items || []).map((item) => (
         targetIds.includes(item.itemId) ? { ...item, status: 'pending', error: null } : item
-      )),
-    }));
+      ));
+      return {
+        ...cur,
+        status: summarizeBatchStatus(nextItems),
+        completedCount: nextItems.filter((i) => i.status === 'completed').length,
+        failedCount: nextItems.filter((i) => i.status === 'failed').length,
+        items: nextItems,
+      };
+    });
     emit('batch.updated', { batch: updated });
     scheduleBatchItems(batchId, targetIds);
     return updated;
+  }
+
+  /** 服务重启恢复：将重启中断的 running / pending 批量子项标为失败以便一键重试。 */
+  async function restore() {
+    disposed = false;
+    const batches = await store.listBatches();
+    const now = new Date().toISOString();
+    for (const b of batches) {
+      const items = Array.isArray(b.items) ? b.items : [];
+      const hasUnfinished = b.status === 'running'
+        || items.some((i) => i.status === 'pending' || i.status === 'creating' || i.status === 'running');
+      if (!hasUnfinished) continue;
+      const updated = await store.updateBatch(b.id, (cur) => {
+        const nextItems = (cur.items || []).map((item) => (
+          item.status === 'pending' || item.status === 'creating' || item.status === 'running'
+            ? { ...item, status: 'failed', error: '服务重启导致批量子任务中断，请点击重试失败项', updatedAt: now }
+            : item
+        ));
+        return {
+          ...cur,
+          items: nextItems,
+          status: summarizeBatchStatus(nextItems),
+          completedCount: nextItems.filter((i) => i.status === 'completed').length,
+          failedCount: nextItems.filter((i) => i.status === 'failed').length,
+        };
+      });
+      if (updated) emit('batch.updated', { batch: updated });
+    }
   }
 
   function dispose() {
@@ -315,6 +382,7 @@ export function createBatchManager({ store, pipeline, emit }) {
   return {
     createBatch,
     retryBatch,
+    restore,
     listBatches: () => store.listBatches(),
     getBatch: (id) => store.getBatch(id),
     estimateBatchQuota,

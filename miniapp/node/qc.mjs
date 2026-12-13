@@ -107,8 +107,10 @@ export async function runVideoQc({ videoPath, project = null, ffmpeg }) {
   if (videoPath && duration > 0) {
     const ffAvail = ffmpeg?.checkAvailable ? await ffmpeg.checkAvailable().catch(() => ({ available: false })) : { available: false };
     if (ffAvail.available) {
-      const res = await runFfmpegDetect(videoPath, hasAudio);
-      if (res.stderr) detect = parseQcStderr(res.stderr);
+      const res = typeof ffmpeg?.detectQualityMetrics === 'function'
+        ? await ffmpeg.detectQualityMetrics(videoPath, hasAudio, QC_TIMEOUT_MS)
+        : await runFfmpegDetect(videoPath, hasAudio);
+      if (res?.stderr) detect = parseQcStderr(res.stderr);
     }
   }
 
