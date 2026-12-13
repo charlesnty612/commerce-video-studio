@@ -565,6 +565,21 @@ export const MCP_TOOLS = [
       required: ['assetId'],
     },
   },
+  {
+    name: 'commerce_generate_carousel_cards',
+    description:
+      '零云端积分将带货项目一键渲染为 3-4 张 3:4（900x1200）小红书种草图文轮播卡（封面痛点/卖点拆解/实测人群/行动转化），并自动沉淀到项目与交付包 ZIP 中。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        projectId: { type: 'string', description: '项目 ID' },
+        count: { type: 'number', description: '卡片张数（3-4，默认 4）' },
+        theme: { type: 'string', enum: ['warm', 'minimal', 'dark'], description: '卡片配色主题：warm 暖橙种草 / minimal 极简白卡 / dark 暗夜高级' },
+      },
+      required: ['projectId'],
+    },
+  },
 ];
 
 function jsonRpcResult(res, id, result) {
@@ -969,6 +984,21 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
           localizedExport: result.localizedExport,
           project: result.project,
           note: `已零视频积分生成「${result.localizedExport?.label || args.targetLang}」多语种成片。`,
+        }));
+      }
+      if (toolName === 'commerce_generate_carousel_cards') {
+        const result = await pipeline.generateCarouselCards(args.projectId, {
+          count: args.count,
+          theme: args.theme,
+        });
+        return jsonRpcResult(res, id, toolSuccess({
+          ok: true,
+          projectId: args.projectId,
+          theme: result.theme,
+          count: result.carouselCards.length,
+          carouselCards: result.carouselCards,
+          project: result.project,
+          note: `已零积分生成 ${result.carouselCards.length} 张 3:4 小红书图文轮播卡（${result.themeLabel}），并已纳入一键投放 ZIP 交付包。`,
         }));
       }
     } catch (err) {
