@@ -427,6 +427,20 @@ export const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: 'commerce_attach_shot_clip',
+    description: '为多镜项目的指定分镜挂载本地实拍视频片段（clipSource="real"），支持 AI 与实拍镜头混合编排；后续触发多镜生成时会自动跳过该镜的云端 AI 生成。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        projectId: { type: 'string', description: '项目 ID' },
+        shotId: { type: 'string', description: '分镜 ID（如 shot_1）' },
+        mediaId: { type: 'string', description: '已上传的实拍视频媒体 ID（m_...）' },
+      },
+      required: ['projectId', 'shotId', 'mediaId'],
+    },
+  }
 ];
 
 function jsonRpcResult(res, id, result) {
@@ -750,6 +764,16 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
         }
         const batches = await batchManager.listBatches();
         return jsonRpcResult(res, id, toolSuccess({ batches }));
+      }
+      if (toolName === 'commerce_attach_shot_clip') {
+        const result = await pipeline.attachRealClipToShot(args.projectId, args.shotId, { mediaId: args.mediaId });
+        return jsonRpcResult(res, id, toolSuccess({
+          projectId: args.projectId,
+          shotId: args.shotId,
+          shot: result.shot,
+          project: result.project,
+          note: `已为分镜 ${args.shotId} 挂载实拍素材，多镜生成时将跳过该镜云端渲染并直接混剪拼接。`,
+        }));
       }
     } catch (err) {
       return jsonRpcResult(res, id, toolFailure(err?.message ?? String(err)));

@@ -459,6 +459,14 @@ export async function start(context) {
       return sendJson(res, 200, { project });
     }
 
+    const shotClipMatch = /^\/api\/projects\/([A-Za-z0-9_-]+)\/shots\/([A-Za-z0-9_-]+)\/clip$/.exec(path);
+    if (shotClipMatch && req.method === 'POST') {
+      const [, projectId, shotId] = shotClipMatch;
+      const body = await readJsonBody(req);
+      const result = await pipeline.attachRealClipToShot(projectId, shotId, body);
+      return sendJson(res, 200, result);
+    }
+
     const shotRegenerateMatch = /^\/api\/projects\/([A-Za-z0-9_-]+)\/shots\/([A-Za-z0-9_-]+)\/regenerate$/.exec(path);
     if (shotRegenerateMatch && req.method === 'POST') {
       const [, projectId, shotId] = shotRegenerateMatch;
