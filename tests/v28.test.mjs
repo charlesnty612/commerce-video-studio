@@ -260,6 +260,17 @@ test('v2.8 3 机位定妆包生成、媒体保护、PUT /api/assets/:id、MCP #2
         }),
       }).then((r) => r.json());
 
+      const badBatchRes = await fetch(`${base}/api/batches/import-csv`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          csvText: '商品名,卖点\n测试品,卖点A',
+          ipAvatarAssetId: brandRes.asset.id,
+          autoGenerate: false,
+        }),
+      });
+      assert.equal(badBatchRes.status, 400);
+
       const csvRes = await fetch(`${base}/api/batches/import-csv`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },

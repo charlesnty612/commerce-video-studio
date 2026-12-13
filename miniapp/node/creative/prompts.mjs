@@ -5,8 +5,6 @@ import {
   buildDeterministicProductDna,
   buildContext,
   trimSentence,
-  normalizePoints,
-  dedupe,
   fill,
   round1,
 } from './dna.mjs';
