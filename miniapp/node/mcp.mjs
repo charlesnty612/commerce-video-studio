@@ -337,6 +337,48 @@ export const MCP_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'commerce_rerender_post',
+    description: '免重跑云端视频，基于已有成片或分镜秒级重渲染后期（动态字幕、角标、封面卡、配音音色、语速与响度归一化）。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        projectId: { type: 'string' },
+        postProduction: { type: 'object' },
+        voiceId: { type: 'string' },
+        voiceEmotion: { type: 'string' },
+        includeBgm: { type: 'boolean' },
+      },
+      required: ['projectId'],
+    },
+  },
+  {
+    name: 'commerce_transcode_ratio',
+    description: '一键将项目成片转码为多平台画幅（9:16 竖屏 / 1:1 电商主图 / 16:9 横屏），支持高斯模糊背景填充或居中裁切。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        projectId: { type: 'string' },
+        ratio: { type: 'string', enum: ['9:16', '1:1', '16:9'] },
+        fitMode: { type: 'string', enum: ['blur_pad', 'crop'] },
+      },
+      required: ['projectId', 'ratio'],
+    },
+  },
+  {
+    name: 'commerce_export_bundle',
+    description: '打包并获取项目一键投放交付包（ZIP）的文件清单与下载地址（含主成片、A/B 变体、多画幅、封面卡、SRT 字幕与发布文案）。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        projectId: { type: 'string' },
+      },
+      required: ['projectId'],
+    },
+  },
 ];
 
 function jsonRpcResult(res, id, result) {
@@ -599,6 +641,47 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
       if (toolName === 'commerce_apply_asset') {
         const result = await pipeline.applyAssetToProject(args.projectId, args.assetId);
         return jsonRpcResult(res, id, toolSuccess(result));
+      }
+
+      if (toolName === 'commerce_rerender_post') {
+        const result = await pipeline.rerenderPostProduction(args.projectId, {
+          postProduction: args.postProduction,
+          voiceId: args.voiceId,
+          voiceEmotion: args.voiceEmotion,
+          includeBgm: args.includeBgm,
+        });
+        return jsonRpcResult(res, id, toolSuccess({
+          jobId: result.job.id,
+          status: result.job.status,
+          stageLabel: result.job.stageLabel,
+          projectId: args.projectId,
+          note: '已在本地启动秒级后期重渲染（不消耗云端视频额度），完成后请用 commerce_get_project 查看新成片。',
+        }));
+      }
+
+      if (toolName === 'commerce_transcode_ratio') {
+        const result = await pipeline.transcodeProjectRatio(args.projectId, {
+          ratio: args.ratio,
+          fitMode: args.fitMode || 'blur_pad',
+        });
+        return jsonRpcResult(res, id, toolSuccess({
+          projectId: args.projectId,
+          exportItem: result.exportItem,
+          ratioExports: result.project.ratioExports,
+          note: `已生成 ${args.ratio} 画幅版本，可直接下载或包含在交付包中。`,
+        }));
+      }
+
+      if (toolName === 'commerce_export_bundle') {
+        const bundle = await pipeline.exportDeliveryBundle(args.projectId);
+        return jsonRpcResult(res, id, toolSuccess({
+          projectId: args.projectId,
+          filename: bundle.filename,
+          bytes: bundle.buffer.length,
+          entryNames: bundle.entryNames,
+          downloadPath: `/api/projects/${args.projectId}/export-bundle`,
+          note: `投放交付包已就绪（共 ${bundle.entryNames.length} 个文件），可通过 downloadPath 直接下载 ZIP。`,
+        }));
       }
     } catch (err) {
       return jsonRpcResult(res, id, toolFailure(err?.message ?? String(err)));
