@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { unlink, writeFile } from 'node:fs/promises';
+import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 /**
@@ -219,6 +219,8 @@ export async function generateCarouselCardsForProject({
   const plans = buildCarouselCardPlans(project, { count });
   const bgPaths = await resolveCandidateBgPaths(project, mediaStore);
   const safeBase = cleanLine(project.productName || project.title || '带货好物', 24).replace(/[\\/:*?"<>|]/g, '_') || '带货好物';
+
+  await mkdir(mediaStore.mediaDirPath(), { recursive: true });
 
   const cards = [];
   for (let i = 0; i < plans.length; i += 1) {
