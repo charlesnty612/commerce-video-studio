@@ -43,6 +43,11 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
         addId(p.ipAvatar.voiceSampleMedia?.id);
         for (const sp of (p.ipAvatar.sourcePhotos || [])) addId(sp?.id);
       }
+      // v2.5 品牌自定义 BGM 与 PNG 水印媒体保护
+      if (p.postProduction) {
+        addId(p.postProduction.customBgmMedia?.id);
+        addId(p.postProduction.watermarkMedia?.id);
+      }
     }
 
     for (const a of assets) {
@@ -54,6 +59,10 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
       addId(pl.secondaryPoseMedia?.id);
       addId(pl.voiceSampleMedia?.id);
       for (const sp of (pl.sourcePhotos || [])) addId(sp?.id);
+      if (pl.postProduction) {
+        addId(pl.postProduction.customBgmMedia?.id);
+        addId(pl.postProduction.watermarkMedia?.id);
+      }
     }
     return protectedIds;
   }
@@ -139,9 +148,18 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
       };
     } else {
       defaultName = String(input.name || input.brandName || '品牌视觉规范').trim();
+      const rawPost = normalizePostProduction(input.postProduction ?? sourceProject?.postProduction ?? {});
+      const [clonedCustomBgm, clonedWatermark] = await Promise.all([
+        rawPost.customBgmMedia ? cloneMediaItem(rawPost.customBgmMedia, assetOwner) : null,
+        rawPost.watermarkMedia ? cloneMediaItem(rawPost.watermarkMedia, assetOwner) : null,
+      ]);
       payload = {
         targetPlatform: normalizePlatform(input.targetPlatform || sourceProject?.targetPlatform || 'douyin'),
-        postProduction: normalizePostProduction(input.postProduction ?? sourceProject?.postProduction ?? {}),
+        postProduction: normalizePostProduction({
+          ...rawPost,
+          customBgmMedia: clonedCustomBgm,
+          watermarkMedia: clonedWatermark,
+        }),
         hashtags: Array.isArray(input.hashtags) ? input.hashtags : (sourceProject?.publishCopy?.hashtags || []),
       };
     }
