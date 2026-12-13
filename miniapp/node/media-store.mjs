@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
 
 const MIME_BY_EXT = {
@@ -23,6 +23,14 @@ const EXT_BY_KIND = {
   video: '.mp4',
   audio: '.mp3',
 };
+
+const TEMP_FILE_PREFIXES = ['mux_', 'multi_', 'thumb_', 'cover_', 'realcut_', 'ab_', 'ratio_', 'loc_', 'post_'];
+
+function isTempMediaFile(filename) {
+  const name = String(filename || '');
+  if (!name || name.endsWith('.tmp') || name.endsWith('.ass')) return true;
+  return TEMP_FILE_PREFIXES.some((prefix) => name.startsWith(prefix));
+}
 
 export function parseByteRange(header, total) {
   if (!header || !String(header).startsWith('bytes=')) return null;
@@ -237,6 +245,133 @@ export function createMediaStore(dataDir) {
     return removedPaths.length;
   }
 
+  async function scanDiskFiles() {
+    const map = new Map();
+    let names = [];
+    try {
+      names = await readdir(mediaDir);
+    } catch {
+      return map;
+    }
+    for (const name of names) {
+      if (isTempMediaFile(name)) continue;
+      const filePath = resolve(join(mediaDir, name));
+      if (!filePath.startsWith(mediaDirPrefix)) continue;
+      try {
+        const info = await stat(filePath);
+        if (info.isFile()) map.set(name, { filePath, size: info.size });
+      } catch {
+        // Ignore vanished file
+      }
+    }
+    return map;
+  }
+
+  async function getStorageStats(protectedIds = null) {
+    const protectedSet = protectedIds ? new Set(protectedIds) : new Set();
+    return serializedIndex(async () => {
+      const idx = await loadIndex();
+      const diskFiles = await scanDiskFiles();
+      const indexedNames = new Set();
+
+      let totalFiles = 0;
+      let totalBytes = 0;
+      let protectedFiles = 0;
+      let protectedBytes = 0;
+      let orphanFiles = 0;
+      let orphanBytes = 0;
+
+      for (const [id, entry] of Object.entries(idx)) {
+        const storedName = String(entry?.storedName || '');
+        if (storedName) indexedNames.add(storedName);
+        const disk = storedName ? diskFiles.get(storedName) : null;
+        const bytes = disk ? disk.size : Math.max(0, Number(entry?.bytes) || 0);
+        totalFiles += 1;
+        totalBytes += bytes;
+        if (protectedSet.has(id)) {
+          protectedFiles += 1;
+          protectedBytes += bytes;
+        } else {
+          orphanFiles += 1;
+          orphanBytes += bytes;
+        }
+      }
+
+      for (const [name, info] of diskFiles.entries()) {
+        if (indexedNames.has(name)) continue;
+        totalFiles += 1;
+        totalBytes += info.size;
+        orphanFiles += 1;
+        orphanBytes += info.size;
+      }
+
+      return {
+        totalFiles,
+        totalBytes,
+        protectedFiles,
+        protectedBytes,
+        orphanFiles,
+        orphanBytes,
+      };
+    });
+  }
+
+  async function pruneOrphanMedia(protectedIds = null) {
+    const protectedSet = protectedIds ? new Set(protectedIds) : new Set();
+    const toRemove = await serializedIndex(async () => {
+      await ensureDir();
+      const idx = await loadIndex();
+      const diskFiles = await scanDiskFiles();
+      const indexedNames = new Set();
+      const targets = [];
+      let indexChanged = false;
+
+      for (const [id, entry] of Object.entries(idx)) {
+        const storedName = String(entry?.storedName || '');
+        if (storedName) indexedNames.add(storedName);
+        if (protectedSet.has(id)) continue;
+        const disk = storedName ? diskFiles.get(storedName) : null;
+        const filePath = storedName ? resolve(join(mediaDir, storedName)) : '';
+        const bytes = disk ? disk.size : Math.max(0, Number(entry?.bytes) || 0);
+        targets.push({
+          filePath: filePath && filePath.startsWith(mediaDirPrefix) ? filePath : '',
+          bytes,
+        });
+        delete idx[id];
+        indexChanged = true;
+      }
+
+      for (const [name, info] of diskFiles.entries()) {
+        if (indexedNames.has(name)) continue;
+        targets.push({ filePath: info.filePath, bytes: info.size });
+      }
+
+      if (indexChanged) {
+        indexCache = idx;
+        await atomicWriteJson(indexPath, idx);
+      }
+      return targets;
+    });
+
+    let removedFiles = 0;
+    let freedBytes = 0;
+    for (const item of toRemove) {
+      if (item.filePath) {
+        await unlink(item.filePath).catch(() => {});
+      }
+      removedFiles += 1;
+      freedBytes += item.bytes;
+    }
+
+    const after = await getStorageStats(protectedSet);
+    return {
+      removedFiles,
+      freedBytes,
+      remainingFiles: after.totalFiles,
+      remainingBytes: after.totalBytes,
+    };
+  }
+
   function mediaDirPath() {
     return mediaDir;
   }
@@ -252,5 +387,7 @@ export function createMediaStore(dataDir) {
     createAssetStream,
     readAsset,
     deleteByProject,
+    getStorageStats,
+    pruneOrphanMedia,
   };
 }
