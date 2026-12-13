@@ -1,4 +1,4 @@
-import { checkComplianceText, loadComplianceRules } from './compliance.mjs';
+import { checkComplianceText, loadComplianceRules, normalizePlatform } from './compliance.mjs';
 
 export const MCP_PATH = '/mcp/commerce';
 const PROTOCOL_VERSION = '2025-03-26';
@@ -105,6 +105,11 @@ export const MCP_TOOLS = [
         sellingPoints: { type: 'array', items: { type: 'string' }, description: '核心卖点数组' },
         targetAudience: { type: 'string', description: '目标人群' },
         duration: { type: 'number', description: '目标时长（秒），如 6 或 10' },
+        targetPlatform: {
+          type: 'string',
+          enum: ['douyin', 'xiaohongshu', 'channels', 'all'],
+          description: '可选：目标发布平台（用于分平台合规扫描），默认 douyin',
+        },
         postProduction: {
           type: 'object',
           description: '可选：商业后期包装配置（subtitlesEnabled/subtitleStyle/badgeEnabled/badgeText/priceTag/transition/bgmDucking/coverCardEnabled/coverTitle）',
@@ -163,6 +168,11 @@ export const MCP_TOOLS = [
           type: 'object',
           description: '发布文案对象 { title, hashtags, cta }',
         },
+        targetPlatform: {
+          type: 'string',
+          enum: ['douyin', 'xiaohongshu', 'channels', 'all'],
+          description: '可选：切换目标发布平台并重新按平台规则扫描合规',
+        },
         postProduction: {
           type: 'object',
           description: '可选：商业后期包装配置（字幕开关/样式、卖点角标、价格签、转场、BGM人声闪避、爆款大字封面）',
@@ -180,6 +190,11 @@ export const MCP_TOOLS = [
       properties: {
         projectId: { type: 'string', description: '可选：扫描指定项目全部文案' },
         text: { type: 'string', description: '可选：直接扫描一段文案文本' },
+        platform: {
+          type: 'string',
+          enum: ['douyin', 'xiaohongshu', 'channels', 'all'],
+          description: '可选：指定目标平台规则（douyin/xiaohongshu/channels/all），默认沿用项目平台或全平台',
+        },
       },
       additionalProperties: false,
     },
@@ -267,6 +282,52 @@ export const MCP_TOOLS = [
         },
       },
       required: ['projectId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'commerce_list_assets',
+    description: '列出已保存的可复用商品/人设模特/品牌视觉资产库，支持按 type 过滤。只读操作。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        type: { type: 'string', enum: ['product', 'model', 'brand'], description: '可选：按资产类型过滤' },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: 'commerce_save_asset',
+    description: '将指定项目或自定义参数沉淀为可复用资产（商品资产 product / 出镜人设 model / 品牌规范 brand），方便后续项目一键套用。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        type: { type: 'string', enum: ['product', 'model', 'brand'], description: '资产类型' },
+        name: { type: 'string', description: '资产名称' },
+        projectId: { type: 'string', description: '可选：从指定项目提取字段保存' },
+        productName: { type: 'string', description: '可选（product）：商品名称' },
+        sellingPoints: { type: 'array', items: { type: 'string' }, description: '可选（product）：卖点列表' },
+        targetAudience: { type: 'string', description: '可选（product）：目标人群' },
+        voiceId: { type: 'string', description: '可选（model）：音色 ID' },
+        style: { type: 'string', description: '可选（model）：风格标签' },
+        targetPlatform: { type: 'string', enum: ['douyin', 'xiaohongshu', 'channels', 'all'], description: '可选（brand）：默认发布平台' },
+        postProduction: { type: 'object', description: '可选（brand）：品牌后期包装模板' },
+      },
+      required: ['type'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'commerce_apply_asset',
+    description: '将资产库中的商品/人设/品牌资产一键套用到指定项目，并自动重算合规与节奏。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: '目标项目 ID' },
+        assetId: { type: 'string', description: '资产 ID' },
+      },
+      required: ['projectId', 'assetId'],
       additionalProperties: false,
     },
   },
@@ -409,6 +470,7 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
         if (args.selectedHookIndex !== undefined) patch.selectedHookIndex = args.selectedHookIndex;
         if (args.shots !== undefined) patch.shots = args.shots;
         if (args.publishCopy !== undefined) patch.publishCopy = args.publishCopy;
+        if (args.targetPlatform !== undefined) patch.targetPlatform = args.targetPlatform;
         if (args.postProduction !== undefined) patch.postProduction = args.postProduction;
         const project = await pipeline.updateScript(args.projectId, patch);
         return jsonRpcResult(res, id, toolSuccess({ project }));
@@ -417,16 +479,18 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
       if (toolName === 'commerce_check_compliance') {
         const rules = await loadComplianceRules(context.pluginRoot);
         let textToScan = String(args.text ?? '');
+        let platform = args.platform ? normalizePlatform(args.platform) : 'all';
         if (args.projectId) {
           const project = await store.getProject(args.projectId);
           if (!project) return jsonRpcResult(res, id, toolFailure(`项目 ${args.projectId} 不存在`));
+          if (!args.platform && project.targetPlatform) platform = normalizePlatform(project.targetPlatform);
           textToScan = [
             ...(project.hooks || []),
             ...(project.shots || []).map((s) => `${s.voiceover || ''}\n${s.onScreenText || ''}`),
             project.publishCopy?.title || '',
           ].join('\n');
         }
-        const report = checkComplianceText(textToScan, rules);
+        const report = checkComplianceText(textToScan, rules, { platform });
         return jsonRpcResult(res, id, toolSuccess(report));
       }
 
@@ -503,6 +567,21 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
           projectId: args.projectId,
           note: '已开始在本地批量合成多版黄金 3 秒 Hook A/B 测款成片，完成后可通过 commerce_get_project 读取 project.abVariants。',
         }));
+      }
+
+      if (toolName === 'commerce_list_assets') {
+        const assets = await pipeline.listAssets(args.type || '');
+        return jsonRpcResult(res, id, toolSuccess({ assets }));
+      }
+
+      if (toolName === 'commerce_save_asset') {
+        const asset = await pipeline.saveAsset(args);
+        return jsonRpcResult(res, id, toolSuccess({ asset }));
+      }
+
+      if (toolName === 'commerce_apply_asset') {
+        const result = await pipeline.applyAssetToProject(args.projectId, args.assetId);
+        return jsonRpcResult(res, id, toolSuccess(result));
       }
     } catch (err) {
       return jsonRpcResult(res, id, toolFailure(err?.message ?? String(err)));

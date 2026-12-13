@@ -24,6 +24,7 @@ export function createStore(dataDir) {
   const projectsPath = join(dataDir, 'projects.json');
   const jobsPath = join(dataDir, 'jobs.json');
   const templatesPath = join(dataDir, 'custom-templates.json');
+  const assetsPath = join(dataDir, 'assets.json');
 
   let writeLock = Promise.resolve();
   function serialized(fn) {
@@ -160,6 +161,46 @@ export function createStore(dataDir) {
     });
   }
 
+  async function listAssets(type = '') {
+    const list = await safeReadJson(assetsPath, []);
+    const arr = Array.isArray(list) ? list : [];
+    if (!type) return arr;
+    return arr.filter((a) => a.type === type);
+  }
+
+  async function getAsset(id) {
+    const list = await listAssets();
+    return list.find((a) => a.id === id) ?? null;
+  }
+
+  async function saveAsset(asset) {
+    return serialized(async () => {
+      await ensureDir();
+      const list = await listAssets();
+      const now = new Date().toISOString();
+      const next = {
+        ...asset,
+        updatedAt: now,
+        createdAt: asset.createdAt || now,
+      };
+      const idx = list.findIndex((a) => a.id === next.id);
+      if (idx >= 0) list[idx] = next;
+      else list.unshift(next);
+      await atomicWriteJson(assetsPath, list);
+      return next;
+    });
+  }
+
+  async function deleteAsset(id) {
+    return serialized(async () => {
+      await ensureDir();
+      const list = await listAssets();
+      const next = list.filter((a) => a.id !== id);
+      await atomicWriteJson(assetsPath, next);
+      return next.length !== list.length;
+    });
+  }
+
   return {
     listProjects,
     getProject,
@@ -173,5 +214,9 @@ export function createStore(dataDir) {
     listCustomTemplates,
     saveCustomTemplate,
     deleteCustomTemplate,
+    listAssets,
+    getAsset,
+    saveAsset,
+    deleteAsset,
   };
 }

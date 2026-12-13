@@ -4,69 +4,149 @@
     "category": "极限词",
     "severity": "high",
     "reason": "《广告法》禁止使用“最”字绝对化用语，容易触发平台限流或违规扣分。",
-    "suggestion": "超受欢迎 / 性价比很高 / 特别好用"
+    "suggestion": "超受欢迎 / 性价比很高 / 特别好用",
+    "platforms": [
+      "all"
+    ]
   },
   {
     "pattern": "最(好|强|佳|大|高|低|快|有效|安全|便宜|划算)",
     "category": "极限词",
     "severity": "high",
     "reason": "绝对化用语“最……”属于平台高敏广告违规词。",
-    "suggestion": "很棒 / 更出色 / 非常划算"
+    "suggestion": "很棒 / 更出色 / 非常划算",
+    "platforms": [
+      "all"
+    ]
   },
   {
     "pattern": "第一(品牌|名|选择|推荐)?",
     "category": "极限词",
     "severity": "high",
     "reason": "“第一”类排他性宣传语缺少权威出处时会被判定违规。",
-    "suggestion": "热门优选 / 备受欢迎的选择"
+    "suggestion": "热门优选 / 备受欢迎的选择",
+    "platforms": [
+      "all"
+    ]
   },
   {
     "pattern": "(顶级|极品|终极|万能|完美|绝无仅有|史无前例|独一无二|天花板级别)",
     "category": "极限词",
     "severity": "medium",
     "reason": "过度夸大或绝对化形容词易触发审核提示。",
-    "suggestion": "质感出众 / 口碑很好 / 非常实用"
+    "suggestion": "质感出众 / 口碑很好 / 非常实用",
+    "platforms": [
+      "all"
+    ]
   },
   {
     "pattern": "天花板",
     "category": "极限词",
     "severity": "medium",
     "reason": "部分平台对“天花板”有绝对化限流倾向，建议替换为具体体验描述。",
-    "suggestion": "代表作 / 非常惊艳"
+    "suggestion": "代表作 / 非常惊艳",
+    "platforms": [
+      "all"
+    ]
   },
   {
     "pattern": "(根治|治愈|包治|药效|疗效|治疗|消炎|杀菌|抗癌|降血压|降血糖|处方级|医学级|医用级)",
     "category": "医疗功效红线",
     "severity": "high",
     "reason": "普通商品/食品/护肤品严禁宣称疾病治疗或医疗级功效。",
-    "suggestion": "舒缓不适 / 温和呵护 / 日常养护"
+    "suggestion": "舒缓不适 / 温和呵护 / 日常养护",
+    "platforms": [
+      "all"
+    ]
   },
   {
     "pattern": "(祛斑|生发|丰胸|减肥神效|三天变白|一抹见效|立竿见影)",
     "category": "医疗功效红线",
     "severity": "high",
     "reason": "涉及特殊用途化妆品功效或速效夸大承诺，易被判虚假宣传。",
-    "suggestion": "提亮肤感 / 令状态更显匀净 / 坚持用更舒适"
+    "suggestion": "提亮肤感 / 令状态更显匀净 / 坚持用更舒适",
+    "platforms": [
+      "all"
+    ]
   },
   {
     "pattern": "(100%|百分百)(有效|安全|纯天然|无添加|不反弹|正品)?",
     "category": "虚假承诺",
     "severity": "high",
     "reason": "“100%”等绝对保证用语容易触发虚假承诺判定。",
-    "suggestion": "用心品控 / 安心优选"
+    "suggestion": "用心品控 / 安心优选",
+    "platforms": [
+      "all"
+    ]
   },
   {
     "pattern": "(永久|绝对|包退包换|无效退款|稳赚|必涨)",
     "category": "虚假承诺",
     "severity": "medium",
     "reason": "绝对性效果或售后承诺需与店铺规则一致，口播易被误判夸大。",
-    "suggestion": "支持官方售后保障 / 放心尝试"
+    "suggestion": "支持官方售后保障 / 放心尝试",
+    "platforms": [
+      "all"
+    ]
   },
   {
     "pattern": "(加微信|加V|微信号|V信|私信领|扫二维码|加我QQ|进群领)",
     "category": "站外导流敏感词",
     "severity": "high",
     "reason": "抖音/小红书/视频号严禁短视频内硬性导流站外联系方式。",
-    "suggestion": "看左下角小黄车 / 点击商品卡了解详情"
+    "suggestion": "看左下角小黄车 / 点击商品卡了解详情",
+    "platforms": [
+      "all"
+    ]
+  },
+  {
+    "pattern": "(点击下方链接|私信我发链接|全网首发|破价清仓|最后一单|倒计时秒杀)",
+    "category": "抖音营销诱导词",
+    "severity": "medium",
+    "platforms": [
+      "douyin"
+    ],
+    "reason": "抖音电商严查虚假紧迫感与非规范挂车引导词，容易被判低质营销限流。",
+    "suggestion": "看看左下角商品卡 / 趁活动入手很合适"
+  },
+  {
+    "pattern": "(淘宝|拼多多|京东|小红书|快手)(同款|更便宜|下单|搜索)",
+    "category": "跨平台引流词",
+    "severity": "high",
+    "platforms": [
+      "douyin"
+    ],
+    "reason": "抖音短视频禁止提及站外竞品平台比价或导流。",
+    "suggestion": "口碑热门款 / 直接在橱窗就能看到"
+  },
+  {
+    "pattern": "(点击小黄车|左下角小黄车|左下角下单|限时秒杀价|原价[0-9]+现价)",
+    "category": "小红书硬广话术",
+    "severity": "medium",
+    "platforms": [
+      "xiaohongshu"
+    ],
+    "reason": "小红书社区偏好真实种草语境，直播间式硬广与“小黄车”称呼易触发降权。",
+    "suggestion": "笔记同款好物 / 分享给需要的姐妹"
+  },
+  {
+    "pattern": "(私我|dd我|蹲链接|评论区扣1|主页看链接)",
+    "category": "小红书导流敏感词",
+    "severity": "high",
+    "platforms": [
+      "xiaohongshu"
+    ],
+    "reason": "小红书严禁诱导私信或评论区变相导流，易触发笔记限流或违规。",
+    "suggestion": "欢迎评论区交流使用体验 / 看看商品标签"
+  },
+  {
+    "pattern": "(抖音同款|小红书爆款|去淘宝搜|假一赔十|全网最低价)",
+    "category": "视频号跨平台/夸大词",
+    "severity": "high",
+    "platforms": [
+      "channels"
+    ],
+    "reason": "微信视频号严查站外平台名称提及与无法核验的夸大赔付承诺。",
+    "suggestion": "高口碑人气好物 / 支持平台正规售后保障"
   }
 ]
