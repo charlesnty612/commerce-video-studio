@@ -494,6 +494,7 @@ export function createFfmpeg(context = {}) {
     outputPath,
     ratio = '9:16',
     shotDurations = [],
+    shotTrims = [],
     assPath = null,
     transition = 'fade',
     transitionDuration = 0.35,
@@ -528,11 +529,33 @@ export function createFfmpeg(context = {}) {
       const tag = `v${i}`;
       const sec = Number(shotDurations?.[i] ?? 0);
       const actual = Number(probes[i]?.duration) || 0;
-      const eff = sec > 0 && actual > 0 ? Math.min(sec, actual) : (sec > 0 ? sec : actual);
+      const trim = shotTrims?.[i] && typeof shotTrims[i] === 'object' ? shotTrims[i] : null;
+      const trimStart = Math.max(0, Number(trim?.start) || 0);
+      const rawEnd = trim?.end !== undefined && trim?.end !== null && trim?.end !== '' ? Number(trim.end) : 0;
+      const trimEnd = Number.isFinite(rawEnd) && rawEnd > trimStart ? rawEnd : 0;
+
+      let timeFilters = 'setpts=PTS-STARTPTS';
+      let eff = actual;
+      if (trimEnd > trimStart) {
+        const clampedEnd = actual > 0 ? Math.min(trimEnd, actual) : trimEnd;
+        const clampedStart = Math.min(trimStart, Math.max(0, clampedEnd - 0.2));
+        eff = Math.max(0.2, clampedEnd - clampedStart);
+        timeFilters = `trim=start=${clampedStart.toFixed(3)}:end=${clampedEnd.toFixed(3)},setpts=PTS-STARTPTS`;
+      } else if (trimStart > 0) {
+        const clampedStart = actual > 0 ? Math.min(trimStart, Math.max(0, actual - 0.2)) : trimStart;
+        const availAfterStart = actual > 0 ? Math.max(0.2, actual - clampedStart) : 0;
+        if (sec > 0) {
+          eff = availAfterStart > 0 ? Math.min(sec, availAfterStart) : sec;
+          timeFilters = `trim=start=${clampedStart.toFixed(3)}:duration=${eff.toFixed(3)},setpts=PTS-STARTPTS`;
+        } else {
+          eff = availAfterStart;
+          timeFilters = `trim=start=${clampedStart.toFixed(3)},setpts=PTS-STARTPTS`;
+        }
+      } else if (sec > 0) {
+        eff = actual > 0 ? Math.min(sec, actual) : sec;
+        timeFilters = `trim=duration=${sec.toFixed(3)},setpts=PTS-STARTPTS`;
+      }
       effectiveDurations.push(eff);
-      const timeFilters = sec > 0
-        ? `trim=duration=${sec.toFixed(3)},setpts=PTS-STARTPTS`
-        : 'setpts=PTS-STARTPTS';
       filterParts.push(
         `[${i}:v]${timeFilters},` +
         `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=increase,` +

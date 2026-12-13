@@ -456,7 +456,7 @@ test('5. Full HTTP, Media Range, Mock Matrix Pipeline (with real ffmpeg muxing),
     assert.equal(initRpc.result.serverInfo.name, 'commerce-video-studio');
 
     const toolsRpc = await mcpCall('tools/list');
-    assert.equal(toolsRpc.result.tools.length, 10);
+    assert.equal(toolsRpc.result.tools.length, 12);
 
     const listScenesRpc = await mcpCall('tools/call', { name: 'commerce_list_scenes', arguments: {} });
     assert.equal(listScenesRpc.result.structuredContent.scenes.length, 8);
@@ -1189,7 +1189,7 @@ test('7. v2.0 end-to-end: dual lock-frame FL2VA, multi-shot assembly with real f
     assert.equal(initRpc.result.serverInfo.version, '2.0.0');
 
     const toolsRpc = await mcp('tools/list');
-    assert.equal(toolsRpc.result.tools.length, 10);
+    assert.equal(toolsRpc.result.tools.length, 12);
     const toolNames = toolsRpc.result.tools.map((t) => t.name);
     assert.deepEqual(toolNames, [
       'commerce_list_scenes',
@@ -1202,6 +1202,8 @@ test('7. v2.0 end-to-end: dual lock-frame FL2VA, multi-shot assembly with real f
       'commerce_check_compliance',
       'commerce_start_generation',
       'commerce_regenerate_shot',
+      'commerce_edit_shots',
+      'commerce_generate_ab_variants',
     ]);
 
     const analyzeRpc = await mcp('tools/call', { name: 'commerce_analyze_product', arguments: { projectId: pidA } });
@@ -1680,5 +1682,267 @@ test('9. Phase 1 Commercial Post-Production: ASS subtitles, badges, xfade transi
     assert.ok(coverStat.size > 1000, '封面卡 JPG 应成功生成且非空');
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* Test 10 — 阶段二：分镜重排、入出点轻量裁剪、多版 Hook A/B 测款成片  */
+/* ------------------------------------------------------------------ */
+
+test('10. Phase 2: shot reorder, trimStart/trimEnd FFmpeg assembly, multi-Hook A/B variants & MCP tools', async () => {
+  const ff = createFfmpeg();
+  const avail = await ff.checkAvailable();
+  if (!avail.available) return;
+
+  const tempRoot = await mkdtemp(join(tmpdir(), 'cvs-phase2-'));
+  const dataDir = join(tempRoot, 'data');
+  const synthDir = join(tempRoot, 'synth');
+  await mkdir(synthDir, { recursive: true });
+
+  const runFf = (ffArgs) => new Promise((resolve, reject) => {
+    const child = spawn('ffmpeg', ffArgs, { shell: false });
+    const errs = [];
+    child.stderr?.on('data', (c) => errs.push(c));
+    child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(Buffer.concat(errs).toString('utf8').slice(-400)))));
+    child.on('error', reject);
+  });
+
+  // 10.1 Direct FFmpeg shotTrims duration verification (2s + 2s trimmed to 1.0s + 1.0s => ~2.0s)
+  const clipA = join(synthDir, 'clipA.mp4');
+  const clipB = join(synthDir, 'clipB.mp4');
+  const trimmedOut = join(synthDir, 'trimmed_out.mp4');
+  await Promise.all([
+    runFf(['-y', '-f', 'lavfi', '-i', 'color=c=0x1e293b:s=360x640:r=30:d=2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clipA]),
+    runFf(['-y', '-f', 'lavfi', '-i', 'color=c=0x0f766e:s=360x640:r=30:d=2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clipB]),
+  ]);
+
+  await ff.assembleMultiShotVideo({
+    clipPaths: [clipA, clipB],
+    outputPath: trimmedOut,
+    ratio: '9:16',
+    shotDurations: [1.0, 1.0],
+    shotTrims: [
+      { start: 0.4, end: 1.4 },
+      { start: 0.2, end: 1.2 },
+    ],
+    transition: 'none',
+  });
+  const trimProbe = await ff.probe(trimmedOut);
+  assert.ok(trimProbe.duration >= 1.7 && trimProbe.duration <= 2.35, `裁剪拼接后总时长应约 2.0s，实际=${trimProbe.duration}`);
+
+  // 10.1b Out-of-bounds trimStart (without trimEnd) should clamp gracefully instead of failing FFmpeg
+  const oobTrimmedOut = join(synthDir, 'oob_trimmed.mp4');
+  await ff.assembleMultiShotVideo({
+    clipPaths: [clipA, clipB],
+    outputPath: oobTrimmedOut,
+    ratio: '9:16',
+    shotDurations: [2.0, 2.0],
+    shotTrims: [
+      { start: 5.0, end: null },
+      { start: 0, end: null },
+    ],
+    transition: 'none',
+  });
+  const oobProbe = await ff.probe(oobTrimmedOut);
+  assert.ok(oobProbe.bytes > 1000 && oobProbe.duration >= 1.8, `越界 trimStart 应钳位并正常输出，实际=${oobProbe.duration}`);
+
+  // 10.2 Full HTTP + MCP integration for reorder, trim, autoReassemble TTS refresh, and A/B variants
+  const voiceWav = join(synthDir, 'voice.wav');
+  await runFf(['-y', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=24000:duration=1.5', '-ac', '1', voiceWav]);
+  const voiceBytes = await readFile(voiceWav);
+  const ttsTexts = [];
+  const mockAudioServer = createServer((req, res) => {
+    if (req.url === '/voice.wav') {
+      res.writeHead(200, { 'content-type': 'audio/wav' });
+      return res.end(voiceBytes);
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => mockAudioServer.listen(0, '127.0.0.1', r));
+  const audioBase = `http://127.0.0.1:${mockAudioServer.address().port}`;
+
+  const context = {
+    pluginId: 'commerce-video-studio',
+    pluginRoot: PLUGIN_ROOT,
+    dataDir,
+    listen: { host: '127.0.0.1', port: 0 },
+    logger: { info() {}, warn() {}, error() {} },
+    connector: {
+      async list() {
+        return {
+          tools: [{ name: 'matrix__synthesize_speech', toolRef: 'ref_tts', provider: 'matrix' }],
+          partial: false,
+        };
+      },
+      async call(ref, args) {
+        if (ref === 'ref_tts') {
+          ttsTexts.push(String(args.text || ''));
+          return { kind: 'connector', value: { code: 0, success_items: [{ url: `${audioBase}/voice.wav` }] } };
+        }
+        throw new Error(`unexpected toolRef: ${ref}`);
+      },
+    },
+  };
+  const handle = await start(context);
+  const base = `http://127.0.0.1:${handle.port}`;
+
+  try {
+    const createRes = await fetch(`${base}/api/projects`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sceneId: 'snacks_daily',
+        productName: '零糖气泡水',
+        sellingPoints: ['0糖0卡', '劲爽解腻'],
+        productionMode: 'multi_shot',
+      }),
+    });
+    assert.equal(createRes.status, 200);
+    const { project: proj } = await createRes.json();
+    assert.ok(proj.shots.length >= 2);
+    const origOrder = proj.shots.map((s) => s.id);
+
+    // Reorder shots via REST
+    const reversed = [...origOrder].reverse();
+    const reorderRes = await fetch(`${base}/api/projects/${proj.id}/shots/reorder`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ shotIds: reversed }),
+    });
+    assert.equal(reorderRes.status, 200);
+    const { project: reorderedProj } = await reorderRes.json();
+    assert.deepEqual(reorderedProj.shots.map((s) => s.id), reversed);
+
+    // Trim shot via REST
+    const targetShotId = reversed[0];
+    const trimRes = await fetch(`${base}/api/projects/${proj.id}/shots/${targetShotId}/trim`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ trimStart: 0.3, trimEnd: 1.5 }),
+    });
+    assert.equal(trimRes.status, 200);
+    const { project: trimmedProj } = await trimRes.json();
+    assert.equal(trimmedProj.shots[0].trimStart, 0.3);
+    assert.equal(trimmedProj.shots[0].trimEnd, 1.5);
+
+    // MCP commerce_edit_shots: restore order + update trim
+    const mcp = async (method, params = {}, id = 1) => {
+      const r = await fetch(`${base}/mcp/commerce`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+      });
+      return r.json();
+    };
+    const editMcp = await mcp('tools/call', {
+      name: 'commerce_edit_shots',
+      arguments: {
+        projectId: proj.id,
+        shotIds: origOrder,
+        trims: [{ shotId: origOrder[0], trimStart: 0.2, trimEnd: 1.4 }],
+      },
+    });
+    assert.ok(!editMcp.result.isError);
+    assert.deepEqual(editMcp.result.structuredContent.project.shots.map((s) => s.id), origOrder);
+    assert.equal(editMcp.result.structuredContent.project.shots[0].trimStart, 0.2);
+
+    // Attach synthetic clip media + old voiceover job to verify reorder + autoReassemble re-synthesizes TTS in new order
+    const clipBytes = await readFile(clipA);
+    const uploadedClips = [];
+    for (let i = 0; i < origOrder.length; i += 1) {
+      const up = await fetch(`${base}/api/media/upload?kind=video&filename=shot_${i}.mp4&projectId=${proj.id}`, {
+        method: 'POST',
+        headers: { 'content-type': 'video/mp4' },
+        body: clipBytes,
+      });
+      assert.equal(up.status, 200);
+      const { media } = await up.json();
+      uploadedClips.push(media);
+    }
+    const oldVoiceUpload = await fetch(`${base}/api/media/upload?kind=audio&filename=old_voice.wav&projectId=${proj.id}`, {
+      method: 'POST',
+      headers: { 'content-type': 'audio/wav' },
+      body: voiceBytes,
+    });
+    const { media: oldVoiceMedia } = await oldVoiceUpload.json();
+
+    const storeDirect = createStore(dataDir);
+    const oldJob = await storeDirect.saveJob({
+      id: 'job_prev_voice',
+      projectId: proj.id,
+      status: 'completed',
+      mode: 'multi_shot',
+      voiceMediaId: oldVoiceMedia.id,
+      voiceText: '第一句旧顺序，第二句旧顺序',
+      bgmMediaId: null,
+    });
+    await storeDirect.updateProject(proj.id, (cur) => ({
+      ...cur,
+      latestJobId: oldJob.id,
+      hooks: [
+        '反问：夏天喝水没味道？试试这瓶零糖气泡水！',
+        '痛点：怕胖又想喝碳酸？0糖0卡闭眼冲！',
+        '场景：吃火锅配它太解腻了，限时¥19.9！',
+      ],
+      shots: cur.shots.map((s, idx) => ({
+        ...s,
+        voiceover: idx === 0 ? '镜头A第一句' : idx === cur.shots.length - 1 ? '镜头Z最后一句' : `中间镜头${idx}`,
+        clipStatus: 'done',
+        clipMedia: uploadedClips[idx],
+        trimStart: 0.2,
+        trimEnd: 1.4,
+      })),
+    }));
+
+    // Reorder via MCP with autoReassemble: true — must NOT reuse stale old_voice.wav, must re-synthesize TTS in reversed order
+    const reassembleMcp = await mcp('tools/call', {
+      name: 'commerce_edit_shots',
+      arguments: {
+        projectId: proj.id,
+        shotIds: reversed,
+        autoReassemble: true,
+      },
+    });
+    assert.ok(!reassembleMcp.result.isError);
+    assert.equal(reassembleMcp.result.structuredContent.reassembled, true);
+    const reassembleJobId = reassembleMcp.result.structuredContent.jobId;
+    const reassembleDone = await waitUntil(async () => {
+      const r = await fetch(`${base}/api/jobs/${reassembleJobId}`);
+      const d = await r.json();
+      return d.job && ['completed', 'failed'].includes(d.job.status) ? d.job : null;
+    }, { attempts: 120, interval: 250, label: '重排后自动重拼' });
+    assert.equal(reassembleDone.status, 'completed', `重排重拼失败: ${reassembleDone.error}`);
+    assert.ok(ttsTexts.length >= 1, '分镜顺序/台词变化后重拼必须重新合成口播配音');
+    assert.ok(ttsTexts[0].startsWith('镜头Z最后一句'), `重拼口播应按最新分镜顺序合成，实际=${ttsTexts[0]}`);
+
+    // Trigger A/B variants via MCP commerce_generate_ab_variants (2 hooks for speed)
+    const abMcp = await mcp('tools/call', {
+      name: 'commerce_generate_ab_variants',
+      arguments: { projectId: proj.id, hookIndices: [0, 1] },
+    });
+    assert.ok(!abMcp.result.isError, `commerce_generate_ab_variants 失败: ${JSON.stringify(abMcp)}`);
+    const abJobId = abMcp.result.structuredContent.jobId;
+    assert.ok(String(abJobId).startsWith('job_'));
+
+    const abDoneJob = await waitUntil(async () => {
+      const r = await fetch(`${base}/api/jobs/${abJobId}`);
+      const d = await r.json();
+      return d.job && ['completed', 'failed'].includes(d.job.status) ? d.job : null;
+    }, { attempts: 120, interval: 250, label: 'A/B 测款变体批量合成' });
+    assert.equal(abDoneJob.status, 'completed', `A/B 任务失败: ${abDoneJob.error}`);
+
+    const projAfterRes = await fetch(`${base}/api/projects/${proj.id}`);
+    const { project: projAfter } = await projAfterRes.json();
+    assert.equal(projAfter.abVariants.length, 2);
+    assert.equal(projAfter.abVariants[0].variantTag, 'A');
+    assert.equal(projAfter.abVariants[1].variantTag, 'B');
+    assert.ok(projAfter.abVariants[0].video?.url);
+    assert.ok(projAfter.abVariants[1].video?.url);
+    assert.ok(projAfter.abVariants[0].thumbnail?.url);
+  } finally {
+    await handle.dispose();
+    mockAudioServer.close();
+    await rm(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 120 }).catch(() => {});
   }
 });
