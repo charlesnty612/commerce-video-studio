@@ -581,6 +581,7 @@ export function renderStep1(container, proj) {
       const idx = Number(img.dataset.ipCand);
       const cand = state.ipStudio.candidates?.[idx];
       if (!cand || state.busyAction || idx === state.ipStudio.selectedIndex) return;
+      const prevIdx = state.ipStudio.selectedIndex;
       state.ipStudio.selectedIndex = idx;
       state.busyAction = 'ip_bind';
       render();
@@ -607,6 +608,7 @@ export function renderStep1(container, proj) {
         if (bound?.project) upsertProject(bound.project);
         toast(`已切换至候选形象 #${idx + 1} 并绑定到当前项目`);
       } catch (err) {
+        state.ipStudio.selectedIndex = prevIdx;
         toast(err.message, 'error');
       } finally {
         state.busyAction = '';

@@ -24,7 +24,7 @@ const EXT_BY_KIND = {
   audio: '.mp3',
 };
 
-const TEMP_FILE_PREFIXES = ['mux_', 'multi_', 'thumb_', 'cover_', 'realcut_', 'ab_', 'ratio_', 'loc_', 'post_'];
+const TEMP_FILE_PREFIXES = ['mux_', 'multi_', 'thumb_', 'cover_', 'realcut_', 'ab_', 'ratio_', 'loc_', 'post_', 'understand_', 'preview_'];
 
 function isTempMediaFile(filename) {
   const name = String(filename || '');
@@ -81,6 +81,7 @@ export function createMediaStore(dataDir) {
   const indexPath = join(dataDir, 'media-index.json');
   let indexCache = null;
   let indexLock = Promise.resolve();
+  const inFlightStoredNames = new Set();
 
   function serializedIndex(fn) {
     const next = indexLock.then(fn, fn);
@@ -121,23 +122,28 @@ export function createMediaStore(dataDir) {
     const id = `m_${Date.now().toString(36)}_${randomUUID().slice(0, 8)}`;
     const storedName = `${id}${ext}`;
     const filePath = join(mediaDir, storedName);
-    await writeFile(filePath, buffer);
-    const resolvedMime = mimeType || mimeFromExt(ext);
-    const meta = {
-      id,
-      kind,
-      projectId,
-      filename: filename || storedName,
-      storedName,
-      mimeType: resolvedMime,
-      bytes: buffer.length,
-      url: `/api/media/${id}`,
-      createdAt: new Date().toISOString(),
-    };
-    await mutateIndex((idx) => {
-      idx[id] = meta;
-    });
-    return { ...meta, filePath };
+    inFlightStoredNames.add(storedName);
+    try {
+      await writeFile(filePath, buffer);
+      const resolvedMime = mimeType || mimeFromExt(ext);
+      const meta = {
+        id,
+        kind,
+        projectId,
+        filename: filename || storedName,
+        storedName,
+        mimeType: resolvedMime,
+        bytes: buffer.length,
+        url: `/api/media/${id}`,
+        createdAt: new Date().toISOString(),
+      };
+      await mutateIndex((idx) => {
+        idx[id] = meta;
+      });
+      return { ...meta, filePath };
+    } finally {
+      inFlightStoredNames.delete(storedName);
+    }
   }
 
   async function saveFromLocalPath(localPath, { filename = '', kind = 'video', projectId = '' } = {}) {
@@ -254,12 +260,12 @@ export function createMediaStore(dataDir) {
       return map;
     }
     for (const name of names) {
-      if (isTempMediaFile(name)) continue;
+      if (isTempMediaFile(name) || inFlightStoredNames.has(name)) continue;
       const filePath = resolve(join(mediaDir, name));
       if (!filePath.startsWith(mediaDirPrefix)) continue;
       try {
         const info = await stat(filePath);
-        if (info.isFile()) map.set(name, { filePath, size: info.size });
+        if (info.isFile()) map.set(name, { filePath, size: info.size, mtimeMs: info.mtimeMs });
       } catch {
         // Ignore vanished file
       }
@@ -267,9 +273,19 @@ export function createMediaStore(dataDir) {
     return map;
   }
 
-  async function getStorageStats(protectedIds = null) {
+  function isWithinGracePeriod(entry, disk, cutoffMs) {
+    if (!cutoffMs) return false;
+    const createdMs = entry?.createdAt ? Date.parse(entry.createdAt) : NaN;
+    if (Number.isFinite(createdMs) && createdMs > cutoffMs) return true;
+    if (disk?.mtimeMs && disk.mtimeMs > cutoffMs) return true;
+    return false;
+  }
+
+  async function getStorageStats(protectedIds = null, { minAgeMs = 0 } = {}) {
     const protectedSet = protectedIds ? new Set(protectedIds) : new Set();
+    const ageMs = Math.max(0, Number(minAgeMs) || 0);
     return serializedIndex(async () => {
+      const cutoffMs = ageMs > 0 ? (Date.now() - ageMs) : 0;
       const idx = await loadIndex();
       const diskFiles = await scanDiskFiles();
       const indexedNames = new Set();
@@ -288,7 +304,7 @@ export function createMediaStore(dataDir) {
         const bytes = disk ? disk.size : Math.max(0, Number(entry?.bytes) || 0);
         totalFiles += 1;
         totalBytes += bytes;
-        if (protectedSet.has(id)) {
+        if (protectedSet.has(id) || isWithinGracePeriod(entry, disk, cutoffMs)) {
           protectedFiles += 1;
           protectedBytes += bytes;
         } else {
@@ -301,8 +317,13 @@ export function createMediaStore(dataDir) {
         if (indexedNames.has(name)) continue;
         totalFiles += 1;
         totalBytes += info.size;
-        orphanFiles += 1;
-        orphanBytes += info.size;
+        if (cutoffMs && info.mtimeMs > cutoffMs) {
+          protectedFiles += 1;
+          protectedBytes += info.size;
+        } else {
+          orphanFiles += 1;
+          orphanBytes += info.size;
+        }
       }
 
       return {
@@ -316,10 +337,12 @@ export function createMediaStore(dataDir) {
     });
   }
 
-  async function pruneOrphanMedia(protectedIds = null) {
+  async function pruneOrphanMedia(protectedIds = null, { minAgeMs = 0 } = {}) {
     const protectedSet = protectedIds ? new Set(protectedIds) : new Set();
+    const ageMs = Math.max(0, Number(minAgeMs) || 0);
     const toRemove = await serializedIndex(async () => {
       await ensureDir();
+      const cutoffMs = ageMs > 0 ? (Date.now() - ageMs) : 0;
       const idx = await loadIndex();
       const diskFiles = await scanDiskFiles();
       const indexedNames = new Set();
@@ -329,8 +352,8 @@ export function createMediaStore(dataDir) {
       for (const [id, entry] of Object.entries(idx)) {
         const storedName = String(entry?.storedName || '');
         if (storedName) indexedNames.add(storedName);
-        if (protectedSet.has(id)) continue;
         const disk = storedName ? diskFiles.get(storedName) : null;
+        if (protectedSet.has(id) || isWithinGracePeriod(entry, disk, cutoffMs)) continue;
         const filePath = storedName ? resolve(join(mediaDir, storedName)) : '';
         const bytes = disk ? disk.size : Math.max(0, Number(entry?.bytes) || 0);
         targets.push({
@@ -343,6 +366,7 @@ export function createMediaStore(dataDir) {
 
       for (const [name, info] of diskFiles.entries()) {
         if (indexedNames.has(name)) continue;
+        if (cutoffMs && info.mtimeMs > cutoffMs) continue;
         targets.push({ filePath: info.filePath, bytes: info.size });
       }
 
@@ -356,14 +380,21 @@ export function createMediaStore(dataDir) {
     let removedFiles = 0;
     let freedBytes = 0;
     for (const item of toRemove) {
+      let removed = true;
       if (item.filePath) {
-        await unlink(item.filePath).catch(() => {});
+        try {
+          await unlink(item.filePath);
+        } catch (err) {
+          if (err?.code !== 'ENOENT') removed = false;
+        }
       }
-      removedFiles += 1;
-      freedBytes += item.bytes;
+      if (removed) {
+        removedFiles += 1;
+        freedBytes += item.bytes;
+      }
     }
 
-    const after = await getStorageStats(protectedSet);
+    const after = await getStorageStats(protectedSet, { minAgeMs: ageMs });
     return {
       removedFiles,
       freedBytes,

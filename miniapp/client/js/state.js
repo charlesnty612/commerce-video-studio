@@ -18,6 +18,7 @@ export const state = {
   currentProject: null,
   showSafeZone: true,
   busyAction: '',
+  batchCsvDraft: '',
   storageStats: null,
   projectPrefs: {}, // 本地已确认、但后端可能尚未落库的字段（productionMode / workflowChoice / selectedPitchId 等）
   shotHints: {}, // 按项目保存的分镜运镜指引，避免后端裁剪字段后编辑内容丢失

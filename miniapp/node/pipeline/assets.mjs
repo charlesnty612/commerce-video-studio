@@ -11,8 +11,14 @@ const ASSET_TYPES = new Set(['product', 'model', 'brand']);
  */
 export function createAssetHandlers({ store, mediaStore, loadScenes, updateScript, emit }) {
   async function collectProtectedMediaIds({ excludeProjectId = '', excludeAssetId = '' } = {}) {
-    const [projects, assets, jobs] = await Promise.all([store.listProjects(), store.listAssets(), typeof store.listJobs === 'function' ? store.listJobs() : []]);
+    const [projects, assets, jobs, batches] = await Promise.all([
+      store.listProjects(),
+      store.listAssets(),
+      typeof store.listJobs === 'function' ? store.listJobs() : [],
+      typeof store.listBatches === 'function' ? store.listBatches() : [],
+    ]);
     const protectedIds = new Set();
+    const activeLatestJobIds = new Set();
     const addId = (id) => {
       const clean = String(id || '').trim();
       if (clean) protectedIds.add(clean);
@@ -20,6 +26,7 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
 
     for (const p of projects) {
       if (!p || p.id === excludeProjectId) continue;
+      if (p.latestJobId) activeLatestJobIds.add(p.latestJobId);
       for (const m of (p.productMedia || [])) addId(m?.id);
       addId(p.lockFrame?.id);
       addId(p.endLockFrame?.id);
@@ -70,13 +77,25 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
       }
     }
     for (const j of jobs) {
-      if (!j || (j.status !== 'running' && j.status !== 'polling')) continue;
+      if (!j || (j.status !== 'running' && j.status !== 'polling' && !activeLatestJobIds.has(j.id))) continue;
       if (excludeProjectId && j.projectId === excludeProjectId) continue;
       addId(j.voiceMediaId);
       addId(j.bgmMediaId);
       addId(j.outputVideo?.id);
       addId(j.outputThumbnail?.id);
       for (const st of (j.shotTasks || [])) addId(st?.mediaId);
+    }
+    for (const b of batches) {
+      for (const item of (b?.items || [])) {
+        if (!item) continue;
+        if (excludeProjectId && item.projectId === excludeProjectId) continue;
+        addId(item.outputVideo?.id);
+        const inp = item.projectInput || {};
+        for (const m of (inp.productMedia || [])) addId(m?.id);
+        for (const c of (inp.realClips || [])) addId(c?.id);
+        addId(inp.postProduction?.customBgmMedia?.id);
+        addId(inp.postProduction?.watermarkMedia?.id);
+      }
     }
     return protectedIds;
   }

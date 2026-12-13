@@ -588,14 +588,23 @@ export async function start(context) {
     }
 
     if (path === '/api/storage/stats' && req.method === 'GET') {
+      const rawMinAge = url.searchParams.get('minAgeMs');
+      const minAgeMs = rawMinAge !== null && rawMinAge !== '' && Number.isFinite(Number(rawMinAge))
+        ? Math.max(0, Number(rawMinAge))
+        : 60_000;
       const protectedIds = await pipeline.collectProtectedMediaIds();
-      const stats = await mediaStore.getStorageStats(protectedIds);
+      const stats = await mediaStore.getStorageStats(protectedIds, { minAgeMs });
       return sendJson(res, 200, { ok: true, stats });
     }
 
     if (path === '/api/storage/prune' && req.method === 'POST') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      const rawMinAge = body?.minAgeMs;
+      const minAgeMs = rawMinAge !== undefined && rawMinAge !== null && rawMinAge !== '' && Number.isFinite(Number(rawMinAge))
+        ? Math.max(0, Number(rawMinAge))
+        : 60_000;
       const protectedIds = await pipeline.collectProtectedMediaIds();
-      const result = await mediaStore.pruneOrphanMedia(protectedIds);
+      const result = await mediaStore.pruneOrphanMedia(protectedIds, { minAgeMs });
       return sendJson(res, 200, { ok: true, ...result });
     }
 

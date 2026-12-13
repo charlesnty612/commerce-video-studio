@@ -178,24 +178,25 @@ export function createVideoJobHandlers({
 
     await updateJobProgress(jobId, 60, `正在向 ${tier.label} 提交视频生成任务...`);
     const hasIpAvatar = Boolean(ipAvatarUrl);
-    const hasVoiceSample = Boolean(voiceSampleUrl);
+    const productRefUrls = hasIpAvatar ? productUrls.filter((u) => u !== ipAvatarUrl) : productUrls;
+    const refImgs = hasIpAvatar
+      ? [ipAvatarUrl, ...productRefUrls]
+      : (firstFrameUrl ? [firstFrameUrl, ...productUrls.filter((u) => u !== firstFrameUrl)] : productUrls);
+    const submitMode = useFirstLast
+      ? 'firstLast'
+      : (tier.id === 'flagship_h3' && refImgs.length ? 'collection' : 'keyframe');
+    const hasVoiceSample = Boolean(voiceSampleUrl) && submitMode === 'collection';
     const prompt = compileVideoPrompt({
       project,
       scene,
       productDna: project.productDna ?? null,
       workflowOption: project.workflowChoice ?? null,
       tierId: tier.id,
-      refCount: productUrls.length,
+      refCount: productRefUrls.length,
       useFirstLast,
       hasIpAvatar,
       hasVoiceSample,
     });
-    const refImgs = hasIpAvatar
-      ? [ipAvatarUrl, ...productUrls.filter((u) => u !== ipAvatarUrl)]
-      : (firstFrameUrl ? [firstFrameUrl, ...productUrls.filter((u) => u !== firstFrameUrl)] : productUrls);
-    const submitMode = useFirstLast
-      ? 'firstLast'
-      : (tier.id === 'flagship_h3' && refImgs.length ? 'collection' : 'keyframe');
 
     const submitted = await matrix.submitVideo({
       model: tier.model,
@@ -284,6 +285,8 @@ export function createVideoJobHandlers({
         shot,
         refCount: shotRefUrl ? 1 : 0,
         useFirstLast: false,
+        hasIpAvatar: false,
+        hasVoiceSample: false,
       });
       const submitted = await matrix.submitVideo({
         model: tier.model,
@@ -668,6 +671,8 @@ export function createVideoJobHandlers({
         shot,
         refCount: refUrl ? 1 : 0,
         useFirstLast: false,
+        hasIpAvatar: false,
+        hasVoiceSample: false,
       });
       const submitted = await matrix.submitVideo({
         model: tier.model,

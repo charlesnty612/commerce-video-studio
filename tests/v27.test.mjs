@@ -130,11 +130,23 @@ test('v2.7: GET /api/storage/stats and POST /api/storage/prune protect reference
     });
     assert.equal(patchRes.status, 200);
 
-    // Also drop an unindexed stray file inside mediaDir to verify disk orphan cleanup
+    // Also drop an unindexed stray file & active temp files (understand_ / preview_) inside mediaDir
     await writeFile(join(dataDir, 'media', 'stray_unindexed.png'), Buffer.alloc(1024, 0x42));
+    await writeFile(join(dataDir, 'media', 'understand_active.mp4'), Buffer.alloc(512, 0x43));
+    await writeFile(join(dataDir, 'media', 'preview_1.2x_abc.wav'), Buffer.alloc(256, 0x44));
 
-    // 2. Check stats before prune
-    const statsBeforeRes = await fetch(`${baseUrl}/api/storage/stats`);
+    // Default 60s grace period must protect freshly uploaded unreferenced orphanMedia
+    const graceStats = await (await fetch(`${baseUrl}/api/storage/stats`)).json();
+    assert.equal(graceStats.stats.orphanFiles, 0);
+    const gracePrune = await (await fetch(`${baseUrl}/api/storage/prune`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    })).json();
+    assert.equal(gracePrune.removedFiles, 0);
+
+    // 2. Check stats before immediate prune (minAgeMs=0)
+    const statsBeforeRes = await fetch(`${baseUrl}/api/storage/stats?minAgeMs=0`);
     assert.equal(statsBeforeRes.status, 200);
     const { stats: before } = await statsBeforeRes.json();
     assert.equal(before.protectedFiles, 1);
@@ -143,11 +155,11 @@ test('v2.7: GET /api/storage/stats and POST /api/storage/prune protect reference
     assert.equal(before.orphanBytes, 4096 + 1024);
     assert.equal(before.totalFiles, 3);
 
-    // 3. Prune orphans
+    // 3. Prune orphans immediately (minAgeMs: 0)
     const pruneRes = await fetch(`${baseUrl}/api/storage/prune`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({}),
+      body: JSON.stringify({ minAgeMs: 0 }),
     });
     assert.equal(pruneRes.status, 200);
     const prune = await pruneRes.json();
@@ -157,11 +169,45 @@ test('v2.7: GET /api/storage/stats and POST /api/storage/prune protect reference
     assert.equal(prune.remainingFiles, 1);
     assert.equal(prune.remainingBytes, 2048);
 
-    // 4. Verify protected media still serves 200, orphan returns 404
+    // 4. Verify protected media still serves 200, orphan returns 404, temp files survived
     const okMediaRes = await fetch(`${baseUrl}/api/media/${protectedMedia.id}`);
     assert.equal(okMediaRes.status, 200);
     const goneMediaRes = await fetch(`${baseUrl}/api/media/${orphanMedia.id}`);
     assert.equal(goneMediaRes.status, 404);
+    const { stat } = await import('node:fs/promises');
+    assert.ok((await stat(join(dataDir, 'media', 'understand_active.mp4'))).isFile());
+    assert.ok((await stat(join(dataDir, 'media', 'preview_1.2x_abc.wav'))).isFile());
+
+    // 5. Completed project's latestJob audio & batch item media must be protected
+    const { createStore } = await import('../miniapp/node/store.mjs');
+    const { createAssetHandlers } = await import('../miniapp/node/pipeline/assets.mjs');
+    const store = createStore(dataDir);
+    await store.saveJob({
+      id: 'job_done_1',
+      projectId: project.id,
+      status: 'completed',
+      voiceMediaId: 'm_job_voice',
+      bgmMediaId: 'm_job_bgm',
+    });
+    await store.updateProject(project.id, (cur) => ({ ...cur, latestJobId: 'job_done_1' }));
+    await store.saveBatch({
+      id: 'batch_p_1',
+      status: 'pending',
+      items: [{
+        itemId: 'i1',
+        projectInput: {
+          productMedia: [{ id: 'm_batch_prod' }],
+          postProduction: { customBgmMedia: { id: 'm_batch_bgm' }, watermarkMedia: { id: 'm_batch_wm' } },
+        },
+      }],
+    });
+    const assetsH = createAssetHandlers({ store, mediaStore: {}, loadScenes: async () => [], updateScript: async () => {}, emit: () => {} });
+    const protectedSet = await assetsH.collectProtectedMediaIds();
+    assert.ok(protectedSet.has('m_job_voice'));
+    assert.ok(protectedSet.has('m_job_bgm'));
+    assert.ok(protectedSet.has('m_batch_prod'));
+    assert.ok(protectedSet.has('m_batch_bgm'));
+    assert.ok(protectedSet.has('m_batch_wm'));
   } finally {
     await handle.dispose();
     await rm(dataDir, { recursive: true, force: true });
