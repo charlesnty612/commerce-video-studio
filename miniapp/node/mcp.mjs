@@ -514,6 +514,25 @@ export const MCP_TOOLS = [
       required: ['projectId', 'timestampSec'],
     },
   },
+  {
+    name: 'commerce_localize_project',
+    description: '一键将已成片带货项目本地化为多语种跨境成片（支持 en/ja/ko/es/th），复用原视频底片零视频积分重配外语 TTS 与字幕。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        projectId: { type: 'string', description: '项目 ID' },
+        targetLang: {
+          type: 'string',
+          enum: ['en', 'ja', 'ko', 'es', 'th'],
+          description: '目标语种代码：en（英语）、ja（日语）、ko（韩语）、es（西语）、th（泰语）',
+        },
+        voiceId: { type: 'string', description: '可选：覆盖默认外语音色 ID' },
+        voiceEmotion: { type: 'string', description: '可选：覆盖默认外语音色情绪' },
+      },
+      required: ['projectId', 'targetLang'],
+    },
+  },
 ];
 
 function jsonRpcResult(res, id, result) {
@@ -894,6 +913,20 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
           thumbnail: result.thumbnail,
           project: result.project,
           note: `已从第 ${result.timestampSec}s 抽取并更新项目封面卡。`,
+        }));
+      }
+      if (toolName === 'commerce_localize_project') {
+        const result = await pipeline.localizeProject(args.projectId, {
+          targetLang: args.targetLang,
+          voiceId: args.voiceId,
+          voiceEmotion: args.voiceEmotion,
+        });
+        return jsonRpcResult(res, id, toolSuccess({
+          projectId: args.projectId,
+          targetLang: result.localizedExport?.lang,
+          localizedExport: result.localizedExport,
+          project: result.project,
+          note: `已零视频积分生成「${result.localizedExport?.label || args.targetLang}」多语种成片。`,
         }));
       }
     } catch (err) {
