@@ -788,6 +788,44 @@ export function createFfmpeg(context = {}) {
     }
   }
 
+  async function renderImageCard({
+    backgroundImagePath = null,
+    outputPath,
+    assPath = null,
+    width = 900,
+    height = 1200,
+    bgColor = '0x221612',
+    darken = true,
+  } = {}) {
+    const caps = await checkCapabilities();
+    const w = Math.max(320, Math.min(2400, Number(width) || 900));
+    const h = Math.max(320, Math.min(2400, Number(height) || 1200));
+    const args = ['-y'];
+    const filters = [];
+    if (backgroundImagePath) {
+      args.push('-i', String(backgroundImagePath));
+      filters.push(`scale=${w}:${h}:force_original_aspect_ratio=increase`, `crop=${w}:${h}`, 'setsar=1');
+      if (darken) filters.push('eq=brightness=-0.16:saturation=1.06');
+    } else {
+      args.push('-f', 'lavfi', '-i', `color=c=${bgColor}:s=${w}x${h}:d=1`);
+    }
+    if (assPath && caps.ass) {
+      filters.push(`ass='${escapeFilterPath(assPath)}'`);
+    }
+    if (filters.length) {
+      args.push('-vf', filters.join(','));
+    }
+    args.push('-frames:v', '1', '-q:v', '2', String(outputPath));
+    try {
+      await runBinary('ffmpeg', args, 25_000);
+      return outputPath;
+    } catch {
+      const fallbackArgs = ['-y', '-f', 'lavfi', '-i', `color=c=${bgColor}:s=${w}x${h}:d=1`, '-frames:v', '1', '-q:v', '2', String(outputPath)];
+      await runBinary('ffmpeg', fallbackArgs, 20_000);
+      return outputPath;
+    }
+  }
+
   async function transcodeAspectRatio({ videoPath, outputPath, ratio = '1:1', fitMode = 'blur_pad' } = {}) {
     const dims = RATIO_DIMENSIONS[ratio] ?? RATIO_DIMENSIONS['1:1'];
     const info = await probe(videoPath).catch(() => ({ hasAudio: false }));
@@ -894,6 +932,7 @@ export function createFfmpeg(context = {}) {
     assembleMultiShotVideo,
     extractThumbnail,
     renderCoverCard,
+    renderImageCard,
     transcodeAspectRatio,
     applyAudioSpeed,
     detectQualityMetrics,
