@@ -9,6 +9,7 @@ const state = {
   customTemplates: [],
   projects: [],
   jobs: [],
+  batches: [],
   tiers: [],
   postProductionOptions: null,
   capabilities: null,
@@ -552,8 +553,35 @@ function renderWorks(root) {
     <div class="page-wrap">
       <div class="section-head" style="margin-top:0">
         <h2 class="section-title">📁 我的带货作品</h2>
-        <button class="btn btn-primary btn-sm" id="newWorkBtn">+ 新建带货视频</button>
+        <div style="display:flex;gap:8px;">
+          ${state.projects.length ? `<button class="btn btn-sm" id="quickBatchBtn" ${state.busyAction === 'batch' ? 'disabled' : ''}>⚡ 一键多场景矩阵裂变</button>` : ''}
+          <button class="btn btn-primary btn-sm" id="newWorkBtn">+ 新建带货视频</button>
+        </div>
       </div>
+
+      ${(state.batches || []).length ? `
+        <div class="card" style="margin-bottom:16px;">
+          <div class="card-title">
+            <span>🚀 批量矩阵任务队列</span>
+            <span class="mini-chip">共 ${state.batches.length} 批</span>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            ${state.batches.slice(0, 5).map((b) => `
+              <div class="clip-row" style="justify-content:space-between;align-items:center;">
+                <div style="min-width:0;flex:1;">
+                  <div class="clip-name">${esc(b.title || '批量矩阵任务')}</div>
+                  <div class="clip-sub">
+                    状态：${esc(b.status)} · 完成 ${b.completedCount || 0}/${b.totalCount || 0}
+                    ${b.failedCount ? ` · 失败 ${b.failedCount}` : ''}
+                    · 预估视频额度 ${b.estimate?.estimatedCredits ?? 0} 次
+                  </div>
+                </div>
+                ${b.failedCount ? `<button class="btn btn-sm" data-retry-batch="${esc(b.id)}">🔁 重试失败项</button>` : ''}
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      ` : ''}
 
       ${state.projects.length ? `
         <div class="preset-grid">
@@ -599,6 +627,56 @@ function renderWorks(root) {
   `;
 
   document.getElementById('newWorkBtn')?.addEventListener('click', () => setActiveTab('home'));
+  document.getElementById('quickBatchBtn')?.addEventListener('click', async () => {
+    const src = state.projects[0];
+    if (!src || state.busyAction) return;
+    state.busyAction = 'batch';
+    render();
+    try {
+      const sceneIds = (state.scenes || []).slice(0, 3).map((s) => s.id);
+      const data = await apiFetch('/api/batches', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'single_product_multi_scene',
+          sourceProjectId: src.id,
+          sceneIds: sceneIds.length ? sceneIds : ['drama', 'template', 'beauty'],
+          autoGenerate: false,
+        }),
+      });
+      if (data?.batch) {
+        state.batches = [data.batch, ...(state.batches || []).filter((x) => x.id !== data.batch.id)];
+      }
+      const boot = await apiFetch('/api/bootstrap');
+      state.projects = boot.projects || state.projects;
+      state.batches = boot.batches || state.batches;
+      updateWorksBadge();
+      toast('已基于最新商品一键裂变 3 个场景矩阵草稿！');
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      state.busyAction = '';
+      render();
+    }
+  });
+  root.querySelectorAll('[data-retry-batch]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try {
+        const data = await apiFetch(`/api/batches/${btn.dataset.retryBatch}/retry`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        if (data?.batch) {
+          state.batches = [data.batch, ...(state.batches || []).filter((x) => x.id !== data.batch.id)];
+        }
+        toast('已重新投递失败子项目');
+        render();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
   document.getElementById('emptyGoHomeBtn')?.addEventListener('click', () => setActiveTab('home'));
   root.querySelectorAll('[data-open-proj]').forEach((btn) => {
     btn.addEventListener('click', () => openProject(btn.dataset.openProj));
@@ -1942,6 +2020,20 @@ function renderStep3(container, proj) {
             </div>
           ` : '<p class="section-sub">点击下方按钮立即生成短视频成片。</p>'}
 
+          ${videoUrl && proj.qcReport ? `
+            <div class="compliance-box ${proj.qcReport.status === 'pass' ? 'ok' : 'warn'}" style="margin-top:12px;">
+              <div>
+                <strong>成片质检：${proj.qcReport.status === 'pass' ? '✅ 通过' : '⚠️ 建议复核'}（${esc(proj.qcReport.score ?? 100)} 分）</strong>
+                <div style="font-size:12px;margin-top:2px;">${esc(proj.qcReport.summary || '')}</div>
+              </div>
+              <button class="btn btn-sm" id="rerunQcBtn" ${state.busyAction === 'qc' ? 'disabled' : ''}>重新质检</button>
+            </div>
+          ` : videoUrl ? `
+            <div style="margin-top:12px;display:flex;justify-content:flex-end;">
+              <button class="btn btn-sm" id="rerunQcBtn" ${state.busyAction === 'qc' ? 'disabled' : ''}>🔍 运行成片质检</button>
+            </div>
+          ` : ''}
+
           ${videoUrl ? `
             <div style="display:flex;flex-direction:column;gap:10px;margin-top:14px;">
               <a class="btn btn-primary btn-full" href="${esc(videoUrl)}?download=${encodeURIComponent((proj.productName || '带货成片') + '.mp4')}" download>⬇️ 保存成品视频（MP4）</a>
@@ -2007,6 +2099,22 @@ function renderStep3(container, proj) {
   document.getElementById('retryHookBtn')?.addEventListener('click', () => {
     state.step = 2;
     render();
+  });
+
+  document.getElementById('rerunQcBtn')?.addEventListener('click', async () => {
+    if (state.busyAction) return;
+    state.busyAction = 'qc';
+    render();
+    try {
+      const data = await apiFetch(`/api/projects/${proj.id}/qc`, { method: 'POST' });
+      if (data?.project) upsertProject(data.project);
+      toast(`质检完成：${data?.qcReport?.score ?? 100} 分`);
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      state.busyAction = '';
+      render();
+    }
   });
 
   document.getElementById('rerenderPostBtn')?.addEventListener('click', async () => {
@@ -2285,6 +2393,15 @@ function connectEvents() {
       render();
     }
   });
+  es.addEventListener('batch.updated', (e) => {
+    const payload = JSON.parse(e.data);
+    if (payload?.batch?.id) {
+      const idx = (state.batches || []).findIndex((b) => b.id === payload.batch.id);
+      if (idx >= 0) state.batches[idx] = payload.batch;
+      else state.batches.unshift(payload.batch);
+      if (state.tab === 'works') render();
+    }
+  });
   es.addEventListener('assets.updated', (e) => {
     const payload = JSON.parse(e.data);
     if (Array.isArray(payload.assets)) {
@@ -2331,6 +2448,7 @@ async function init() {
     ];
     state.projects = boot.projects || [];
     state.jobs = boot.jobs || [];
+    state.batches = boot.batches || [];
     state.tiers = boot.tiers || [];
     state.postProductionOptions = boot.postProductionOptions || null;
     state.capabilities = boot.capabilities || null;
