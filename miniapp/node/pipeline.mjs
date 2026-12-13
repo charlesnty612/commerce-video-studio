@@ -1102,16 +1102,16 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       ? await mediaStore.getMeta(postCfg.watermarkMedia.id).catch(() => null)
       : null;
     const needsVisualPost = !skipVisualPost && (postCfg.subtitlesEnabled || postCfg.badgeEnabled || Boolean(wmMeta));
+    const effectiveBgmId = bgmMedia?.id || (!skipVisualPost && project.includeBgm !== false ? postCfg.customBgmMedia?.id : null);
     const rawMeta = await mediaStore.getMeta(rawVideoMeta.id);
 
-    if (ffStatus.available && rawMeta && (voiceMedia || bgmMedia || needsVisualPost)) {
+    if (ffStatus.available && rawMeta && (voiceMedia || effectiveBgmId || needsVisualPost)) {
       await updateJobProgress(
         job.id,
         85,
         needsVisualPost ? '正在烧录动态字幕、品牌水印角标并合成配音音乐...' : '正在用本地 FFmpeg 合成口播配音与背景音乐...',
       );
       const voiceMeta = voiceMedia ? await mediaStore.getMeta(voiceMedia.id) : null;
-      const effectiveBgmId = bgmMedia?.id || (project.includeBgm !== false ? postCfg.customBgmMedia?.id : null);
       const bgmMeta = effectiveBgmId ? await mediaStore.getMeta(effectiveBgmId) : null;
       let post = { cfg: postCfg, assPath: null, cleanup: async () => {} };
       if (needsVisualPost) {
