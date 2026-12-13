@@ -18,13 +18,14 @@ async function safeReadJson(filePath, fallback) {
 }
 
 /**
- * Persistent JSON store for projects, jobs, and custom templates inside `context.dataDir`.
+ * Persistent JSON store for projects, jobs, batches, and custom templates inside `context.dataDir`.
  */
 export function createStore(dataDir) {
   const projectsPath = join(dataDir, 'projects.json');
   const jobsPath = join(dataDir, 'jobs.json');
   const templatesPath = join(dataDir, 'custom-templates.json');
   const assetsPath = join(dataDir, 'assets.json');
+  const batchesPath = join(dataDir, 'batches.json');
 
   let writeLock = Promise.resolve();
   function serialized(fn) {
@@ -201,6 +202,44 @@ export function createStore(dataDir) {
     });
   }
 
+  async function listBatches() {
+    const list = await safeReadJson(batchesPath, []);
+    return Array.isArray(list) ? list : [];
+  }
+
+  async function getBatch(id) {
+    const list = await listBatches();
+    return list.find((b) => b.id === id) ?? null;
+  }
+
+  async function saveBatch(batch) {
+    return serialized(async () => {
+      await ensureDir();
+      const list = await listBatches();
+      const now = new Date().toISOString();
+      const next = { ...batch, updatedAt: now, createdAt: batch.createdAt || now };
+      const idx = list.findIndex((b) => b.id === next.id);
+      if (idx >= 0) list[idx] = next;
+      else list.unshift(next);
+      await atomicWriteJson(batchesPath, list.slice(0, 60));
+      return next;
+    });
+  }
+
+  async function updateBatch(id, updater) {
+    return serialized(async () => {
+      await ensureDir();
+      const list = await listBatches();
+      const idx = list.findIndex((b) => b.id === id);
+      if (idx < 0) return null;
+      const patch = typeof updater === 'function' ? updater(list[idx]) : { ...list[idx], ...updater };
+      const next = { ...patch, id, updatedAt: new Date().toISOString() };
+      list[idx] = next;
+      await atomicWriteJson(batchesPath, list);
+      return next;
+    });
+  }
+
   return {
     listProjects,
     getProject,
@@ -218,5 +257,9 @@ export function createStore(dataDir) {
     getAsset,
     saveAsset,
     deleteAsset,
+    listBatches,
+    getBatch,
+    saveBatch,
+    updateBatch,
   };
 }

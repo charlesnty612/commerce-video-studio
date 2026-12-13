@@ -379,6 +379,54 @@ export const MCP_TOOLS = [
       required: ['projectId'],
     },
   },
+  {
+    name: 'commerce_create_batch',
+    description: '创建批量矩阵生产任务：支持“单商品多场景裂变”（single_product_multi_scene）或“多 SKU 套模板量产”（multi_sku_template），内置并发限流与配额预估。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        mode: { type: 'string', enum: ['single_product_multi_scene', 'multi_sku_template'] },
+        title: { type: 'string' },
+        sourceProjectId: { type: 'string' },
+        sceneIds: { type: 'array', items: { type: 'string' } },
+        sceneId: { type: 'string' },
+        presetId: { type: 'string' },
+        skus: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              productName: { type: 'string' },
+              sellingPoints: { type: 'string' },
+              targetAudience: { type: 'string' },
+            },
+          },
+        },
+        productName: { type: 'string' },
+        sellingPoints: { type: 'string' },
+        targetAudience: { type: 'string' },
+        ratio: { type: 'string' },
+        targetPlatform: { type: 'string' },
+        tier: { type: 'string' },
+        productionMode: { type: 'string' },
+        concurrency: { type: 'number' },
+        autoGenerate: { type: 'boolean' },
+      },
+      required: ['mode'],
+    },
+  },
+  {
+    name: 'commerce_get_batch',
+    description: '查询批量矩阵生产任务的进度、各子项目状态与预估配额；不传 batchId 时返回全部批次列表。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        batchId: { type: 'string' },
+      },
+    },
+  },
 ];
 
 function jsonRpcResult(res, id, result) {
@@ -405,7 +453,7 @@ function toolFailure(message) {
   };
 }
 
-export async function handleMcpRequest(req, res, body, { context, store, pipeline }) {
+export async function handleMcpRequest(req, res, body, { context, store, pipeline, batchManager }) {
   if (req.method === 'DELETE') {
     res.writeHead(204);
     return res.end();
@@ -682,6 +730,26 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
           downloadPath: `/api/projects/${args.projectId}/export-bundle`,
           note: `投放交付包已就绪（共 ${bundle.entryNames.length} 个文件），可通过 downloadPath 直接下载 ZIP。`,
         }));
+      }
+
+      if (toolName === 'commerce_create_batch') {
+        if (!batchManager) return jsonRpcResult(res, id, toolFailure('批量矩阵引擎未初始化'));
+        const batch = await batchManager.createBatch(args ?? {});
+        return jsonRpcResult(res, id, toolSuccess({
+          batch,
+          note: `已创建批量矩阵任务（共 ${batch.totalCount} 个子项目，并发上限 ${batch.concurrency}）。`,
+        }));
+      }
+
+      if (toolName === 'commerce_get_batch') {
+        if (!batchManager) return jsonRpcResult(res, id, toolFailure('批量矩阵引擎未初始化'));
+        if (args?.batchId) {
+          const batch = await batchManager.getBatch(args.batchId);
+          if (!batch) return jsonRpcResult(res, id, toolFailure('未找到对应的批量矩阵任务'));
+          return jsonRpcResult(res, id, toolSuccess({ batch }));
+        }
+        const batches = await batchManager.listBatches();
+        return jsonRpcResult(res, id, toolSuccess({ batches }));
       }
     } catch (err) {
       return jsonRpcResult(res, id, toolFailure(err?.message ?? String(err)));

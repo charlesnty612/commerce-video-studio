@@ -10,6 +10,7 @@ import { createMatrixClient, VIDEO_TIERS } from './matrix-client.mjs';
 import { createMediaStore, parseByteRange } from './media-store.mjs';
 import { handleMcpRequest, MCP_PATH } from './mcp.mjs';
 import { createPipeline } from './pipeline.mjs';
+import { createBatchManager } from './batch.mjs';
 import { createProviderUploader } from './provider-upload.mjs';
 import { createStore } from './store.mjs';
 
@@ -115,6 +116,7 @@ export async function start(context) {
   const matrix = createMatrixClient(context, mediaStore);
   const uploader = createProviderUploader(context);
   const pipeline = createPipeline({ context, store, mediaStore, matrix, uploader, ffmpeg });
+  const batchManager = createBatchManager({ store, pipeline, emit: pipeline.emit });
 
   const assetCache = new Map();
 
@@ -171,7 +173,7 @@ export async function start(context) {
     // 2. Managed MCP endpoint
     if (path === MCP_PATH) {
       const body = req.method === 'POST' ? await readJsonBody(req) : null;
-      return handleMcpRequest(req, res, body, { context, store, pipeline });
+      return handleMcpRequest(req, res, body, { context, store, pipeline, batchManager });
     }
 
     // 3. Server-Sent Events stream for real-time job/project sync
@@ -189,13 +191,14 @@ export async function start(context) {
 
     // 4. Bootstrap & discovery endpoints
     if (path === '/api/bootstrap' && req.method === 'GET') {
-      const [scenes, presets, customTemplates, assets, projects, jobs, caps, ff, ffCaps] = await Promise.all([
+      const [scenes, presets, customTemplates, assets, projects, jobs, batches, caps, ff, ffCaps] = await Promise.all([
         pipeline.loadScenes(),
         pipeline.loadPresets(),
         store.listCustomTemplates(),
         store.listAssets(),
         store.listProjects(),
         store.listJobs(),
+        batchManager.listBatches(),
         matrix.inspectCapabilities(),
         ffmpeg.checkAvailable(),
         ffmpeg.checkCapabilities(),
@@ -208,6 +211,7 @@ export async function start(context) {
         compliancePlatforms: COMPLIANCE_PLATFORMS,
         projects,
         jobs,
+        batches,
         tiers: VIDEO_TIERS,
         postProductionOptions: {
           defaults: DEFAULT_POST_PRODUCTION,
@@ -473,6 +477,37 @@ export async function start(context) {
       return;
     }
 
+    const qcMatch = /^\/api\/projects\/([A-Za-z0-9_-]+)\/qc$/.exec(path);
+    if (qcMatch && req.method === 'POST') {
+      const result = await pipeline.runProjectQc(qcMatch[1]);
+      return sendJson(res, 200, result);
+    }
+
+    if (path === '/api/batches' && req.method === 'GET') {
+      const batches = await batchManager.listBatches();
+      return sendJson(res, 200, { batches });
+    }
+
+    if (path === '/api/batches' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const batch = await batchManager.createBatch(body ?? {});
+      return sendJson(res, 201, { batch });
+    }
+
+    const batchRetryMatch = /^\/api\/batches\/([A-Za-z0-9_-]+)\/retry$/.exec(path);
+    if (batchRetryMatch && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const batch = await batchManager.retryBatch(batchRetryMatch[1], body ?? {});
+      return sendJson(res, 200, { batch });
+    }
+
+    const batchIdMatch = /^\/api\/batches\/([A-Za-z0-9_-]+)$/.exec(path);
+    if (batchIdMatch && req.method === 'GET') {
+      const batch = await batchManager.getBatch(batchIdMatch[1]);
+      if (!batch) return sendJson(res, 404, { error: '未找到对应的批量矩阵任务' });
+      return sendJson(res, 200, { batch });
+    }
+
     const jobMatch = /^\/api\/jobs\/([A-Za-z0-9_-]+)$/.exec(path);
     if (jobMatch && req.method === 'GET') {
       const job = await store.getJob(jobMatch[1]);
@@ -520,6 +555,7 @@ export async function start(context) {
   async function dispose() {
     if (disposed) return;
     disposed = true;
+    batchManager.dispose();
     pipeline.dispose();
     ffmpeg.dispose();
     await new Promise((resolve) => {
