@@ -1642,8 +1642,11 @@ function clipTrackHtml(proj) {
     const status = statuses[idx];
     const clipUrl = shot?.clipMedia?.url || shot?.clipVideoUrl || '';
     const busy = state.busyAction === `regen:${shot.id}`;
+    const trimStart = Number(shot.trimStart || 0);
+    const trimEnd = shot.trimEnd !== null && shot.trimEnd !== undefined && shot.trimEnd !== '' ? Number(shot.trimEnd) : '';
+    const hasTrim = trimStart > 0 || trimEnd !== '';
     return `
-      <div class="clip-row">
+      <div class="clip-row" data-clip-shot="${esc(shot.id)}" style="flex-wrap:wrap;">
         <div class="clip-thumb">
           ${clipUrl
             ? `<video src="${esc(clipUrl)}" muted playsinline preload="metadata"></video>`
@@ -1653,13 +1656,23 @@ function clipTrackHtml(proj) {
           <div class="clip-name">第 ${idx + 1} 镜 · ${esc(shot.role)}</div>
           <div class="clip-sub">
             <span class="clip-status ${status}">${clipLabelOf(status)}</span>
-            <span>${esc(shot.seconds)}s</span>
+            <span>${esc(shot.seconds)}s${hasTrim ? ` · 裁剪 ${trimStart}s~${trimEnd === '' ? '尾' : `${trimEnd}s`}` : ''}</span>
             ${shot.clipError ? `<span class="clip-error">${esc(shot.clipError)}</span>` : ''}
           </div>
+          <div style="display:flex;align-items:center;gap:6px;margin-top:6px;flex-wrap:wrap;">
+            <input class="input trim-start-input" type="number" step="0.1" min="0" value="${esc(trimStart)}" placeholder="入点(s)" style="width:74px;padding:4px 6px;font-size:12px;" />
+            <span class="section-sub">~</span>
+            <input class="input trim-end-input" type="number" step="0.1" min="0" value="${esc(trimEnd)}" placeholder="出点(s)" style="width:74px;padding:4px 6px;font-size:12px;" />
+            <button class="btn btn-sm" data-trim-shot="${esc(shot.id)}" ${state.busyAction ? 'disabled' : ''}>✂️ 裁剪</button>
+          </div>
         </div>
-        <button class="btn btn-sm" data-regen-shot="${esc(shot.id)}" ${status === 'running' || busy ? 'disabled' : ''}>
-          ${busy ? '重抽中...' : '🔄 只重抽这一镜'}
-        </button>
+        <div style="display:flex;align-items:center;gap:4px;">
+          <button class="btn btn-sm" data-move-shot="${esc(shot.id)}" data-move-dir="up" ${idx === 0 || state.busyAction ? 'disabled' : ''} title="上移">↑</button>
+          <button class="btn btn-sm" data-move-shot="${esc(shot.id)}" data-move-dir="down" ${idx === shots.length - 1 || state.busyAction ? 'disabled' : ''} title="下移">↓</button>
+          <button class="btn btn-sm" data-regen-shot="${esc(shot.id)}" ${status === 'running' || busy ? 'disabled' : ''}>
+            ${busy ? '重抽中...' : '🔄 重抽'}
+          </button>
+        </div>
       </div>
     `;
   }).join('');
@@ -1667,15 +1680,15 @@ function clipTrackHtml(proj) {
   return `
     <div class="card">
       <div class="card-title">
-        <span>🎞️ 分镜成片轨道（不满意可单镜重抽）</span>
+        <span>🎞️ 分镜剪辑轨道（重排 / 裁剪 / 单镜重抽）</span>
         <span class="mini-chip">${statuses.filter((s) => s === 'done').length}/${shots.length} 完成</span>
       </div>
       <div class="clip-track">${rows}</div>
       ${allDone ? `
         <button class="btn btn-primary btn-full" id="reassembleBtn" style="margin-top:12px;" ${state.busyAction === 'reassemble' ? 'disabled' : ''}>
-          ${state.busyAction === 'reassemble' ? '拼接中...' : '🧩 重新拼接混音成片'}
+          ${state.busyAction === 'reassemble' ? '拼接中...' : '🧩 应用顺序与裁剪，重新拼接混音成片'}
         </button>
-        <p class="section-sub" style="text-align:center;margin:8px 0 0;">把当前所有分镜按顺序重新拼接、混音并覆盖成片</p>
+        <p class="section-sub" style="text-align:center;margin:8px 0 0;">把当前分镜按最新顺序与入出点裁剪重新拼接、混音并覆盖成片</p>
       ` : `
         <p class="section-sub" style="margin:10px 0 0;">
           ${shots.some((s) => clipStatusOf(s) === 'running')
@@ -1683,6 +1696,33 @@ function clipTrackHtml(proj) {
             : '逐镜生成完成后，这里会出现「重新拼接混音成片」按钮。'}
         </p>
       `}
+    </div>
+  `;
+}
+
+function abVariantsCardHtml(proj) {
+  const variants = Array.isArray(proj?.abVariants) ? proj.abVariants : [];
+  if (!variants.length) return '';
+  return `
+    <div class="card">
+      <div class="card-title">
+        <span>🧪 黄金 3 秒 Hook A/B 测款成片</span>
+        <span class="mini-chip">共 ${variants.length} 版</span>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:10px;">
+        ${variants.map((v) => `
+          <div class="clip-row" style="align-items:center;justify-content:space-between;gap:10px;">
+            <div style="min-width:0;flex:1;">
+              <div class="clip-name">版本 ${esc(v.variantTag || 'A')} · ${esc(v.hookText || '')}</div>
+              <div class="clip-sub">
+                ${v.video?.url ? `<a href="${esc(v.video.url)}?download=${encodeURIComponent((proj.productName || '带货成片') + '_Hook' + (v.variantTag || 'A') + '.mp4')}" download style="color:var(--brand);font-weight:700;">⬇️ 下载 MP4</a>` : ''}
+                ${v.thumbnail?.url ? `<a href="${esc(v.thumbnail.url)}?download=${encodeURIComponent((proj.productName || '爆款封面') + '_Hook' + (v.variantTag || 'A') + '.jpg')}" download style="margin-left:10px;color:var(--muted);">🖼️ 封面 JPG</a>` : ''}
+              </div>
+            </div>
+            ${v.video?.url ? `<video src="${esc(v.video.url)}" controls muted playsinline style="width:72px;height:120px;border-radius:8px;object-fit:cover;background:#111;"></video>` : ''}
+          </div>
+        `).join('')}
+      </div>
     </div>
   `;
 }
@@ -1756,6 +1796,9 @@ function renderStep3(container, proj) {
               <a class="btn btn-primary btn-full" href="${esc(videoUrl)}?download=${encodeURIComponent((proj.productName || '带货成片') + '.mp4')}" download>⬇️ 保存成品视频（MP4）</a>
               ${proj.outputThumbnail?.url ? `<a class="btn btn-full" href="${esc(proj.outputThumbnail.url)}?download=${encodeURIComponent((proj.productName || '爆款封面') + '.jpg')}" download>🖼️ 保存爆款封面图（JPG）</a>` : ''}
               <button class="btn btn-full" id="copyPublishBtn">📋 一键复制标题 / 话题 / 口播全稿</button>
+              <button class="btn btn-full" id="genAbVariantsBtn" ${state.busyAction === 'ab' || isRunning ? 'disabled' : ''}>
+                ${state.busyAction === 'ab' ? '正在批量合成 A/B 测款成片...' : '🧪 一键生成多版 Hook A/B 测款成片'}
+              </button>
               <button class="btn btn-full" id="saveTemplateBtn">💾 存为我的复刻模板</button>
               <button class="btn btn-soft btn-full" id="retryHookBtn">🔄 换个黄金 3 秒开头再出一条</button>
             </div>
@@ -1770,6 +1813,7 @@ function renderStep3(container, proj) {
         </div>
 
         ${showClipTrack ? clipTrackHtml(proj) : ''}
+        ${abVariantsCardHtml(proj)}
 
         <div class="card">
           <div class="card-title"><span>✍️ 配套发布文案</span></div>
@@ -1847,6 +1891,83 @@ function renderStep3(container, proj) {
         render();
       }
     });
+  });
+
+  container.querySelectorAll('[data-move-shot]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const shotId = btn.dataset.moveShot;
+      const dir = btn.dataset.moveDir;
+      if (!shotId || state.busyAction) return;
+      const ids = (proj.shots || []).map((s) => s.id);
+      const idx = ids.indexOf(shotId);
+      const target = dir === 'up' ? idx - 1 : idx + 1;
+      if (idx < 0 || target < 0 || target >= ids.length) return;
+      [ids[idx], ids[target]] = [ids[target], ids[idx]];
+      state.busyAction = 'reorder';
+      render();
+      try {
+        const data = await apiFetch(`/api/projects/${proj.id}/shots/reorder`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ shotIds: ids }),
+        });
+        if (data?.project) upsertProject(data.project);
+        toast('已调整分镜顺序，点击「重新拼接」即可生效');
+      } catch (err) {
+        toast(err.message, 'error');
+      } finally {
+        state.busyAction = '';
+        render();
+      }
+    });
+  });
+
+  container.querySelectorAll('[data-trim-shot]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const shotId = btn.dataset.trimShot;
+      if (!shotId || state.busyAction) return;
+      const row = btn.closest('[data-clip-shot]');
+      const startVal = Number(row?.querySelector('.trim-start-input')?.value || 0);
+      const endRaw = (row?.querySelector('.trim-end-input')?.value || '').trim();
+      const endVal = endRaw === '' ? null : Number(endRaw);
+      state.busyAction = `trim:${shotId}`;
+      render();
+      try {
+        const data = await apiFetch(`/api/projects/${proj.id}/shots/${shotId}/trim`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ trimStart: startVal, trimEnd: endVal }),
+        });
+        if (data?.project) upsertProject(data.project);
+        toast('已保存该镜入出点裁剪，点击「重新拼接」即可生效');
+      } catch (err) {
+        toast(err.message, 'error');
+      } finally {
+        state.busyAction = '';
+        render();
+      }
+    });
+  });
+
+  document.getElementById('genAbVariantsBtn')?.addEventListener('click', async () => {
+    if (state.busyAction) return;
+    state.busyAction = 'ab';
+    render();
+    try {
+      const data = await apiFetch(`/api/projects/${proj.id}/ab-variants`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      if (data?.project) upsertProject(data.project);
+      if (data?.job) upsertJob(data.job);
+      toast('已开始批量生成多版 Hook A/B 测款成片！');
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      state.busyAction = '';
+      render();
+    }
   });
 
   document.getElementById('reassembleBtn')?.addEventListener('click', async () => {
