@@ -108,13 +108,15 @@ export function createBatchManager({ store, pipeline, emit }) {
       if (!projectId) {
         const created = await pipeline.createProject(item.projectInput);
         projectId = created.id;
-        if (batch.ipAvatarAssetId && typeof pipeline.bindIpAvatar === 'function') {
-          await pipeline.bindIpAvatar(projectId, { assetId: batch.ipAvatarAssetId, applyAbRoll: true });
-        }
-        if (batch.brandAssetId && typeof pipeline.applyAssetToProject === 'function') {
-          await pipeline.applyAssetToProject(projectId, batch.brandAssetId);
-        }
         await updateBatchItem(batch.id, item.itemId, { projectId });
+      }
+      if (batch.ipAvatarAssetId && typeof pipeline.bindIpAvatar === 'function' && !item.ipAvatarBound) {
+        await pipeline.bindIpAvatar(projectId, { assetId: batch.ipAvatarAssetId, applyAbRoll: true });
+        await updateBatchItem(batch.id, item.itemId, { ipAvatarBound: true });
+      }
+      if (batch.brandAssetId && typeof pipeline.applyAssetToProject === 'function' && !item.brandAssetApplied) {
+        await pipeline.applyAssetToProject(projectId, batch.brandAssetId);
+        await updateBatchItem(batch.id, item.itemId, { brandAssetApplied: true });
       }
 
       if (!batch.autoGenerate) {
@@ -299,6 +301,24 @@ export function createBatchManager({ store, pipeline, emit }) {
 
     const ipAvatarAssetId = String(input.ipAvatarAssetId || '').trim() || null;
     const brandAssetId = String(input.brandAssetId || '').trim() || null;
+    if (ipAvatarAssetId && typeof store.getAsset === 'function') {
+      const ipAsset = await store.getAsset(ipAvatarAssetId);
+      if (!ipAsset || ipAsset.type !== 'model') {
+        throw Object.assign(new Error('指定的数字人 IP 资产不存在或类型不是 model'), {
+          code: 'INVALID_ARGUMENTS',
+          status: 400,
+        });
+      }
+    }
+    if (brandAssetId && typeof store.getAsset === 'function') {
+      const brandAsset = await store.getAsset(brandAssetId);
+      if (!brandAsset || brandAsset.type !== 'brand') {
+        throw Object.assign(new Error('指定的品牌资产不存在或类型不是 brand'), {
+          code: 'INVALID_ARGUMENTS',
+          status: 400,
+        });
+      }
+    }
 
     const batch = await store.saveBatch({
       id: batchId,
