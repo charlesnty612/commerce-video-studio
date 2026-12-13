@@ -205,6 +205,83 @@ function metricsCardHtml(proj) {
   `;
 }
 
+function carouselCardsCardHtml(proj) {
+  const cards = Array.isArray(proj.carouselCards) ? proj.carouselCards : [];
+  return `
+    <div class="card" id="carouselCardsPanel">
+      <div class="card-title">
+        <span>🖼️ 零积分生成小红书 3:4 图文轮播卡（v2.9）</span>
+        <span class="mini-chip">${cards.length ? `已生成 ${cards.length} 张` : '零云端额度'}</span>
+      </div>
+      <div class="section-sub" style="margin-bottom:10px;">复用商品图、封面与卖点脚本，本地 FFmpeg 秒级输出 900×1200（3:4）小红书高转化图文种草卡，并自动打入投放 ZIP 包。</div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:${cards.length ? '12px' : '0'};">
+        <select class="select" id="carouselThemeSelect" style="max-width:160px;">
+          <option value="warm">暖橙种草</option>
+          <option value="minimal">极简白卡</option>
+          <option value="dark">暗夜高级</option>
+        </select>
+        <button class="btn btn-primary btn-sm" id="genCarouselCardsBtn" ${state.busyAction === 'carousel' ? 'disabled' : ''}>
+          ${state.busyAction === 'carousel' ? '正在渲染 3:4 图文卡...' : '✨ 一键生成 4 张小红书图文卡'}
+        </button>
+      </div>
+      ${cards.length ? `
+        <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:10px;">
+          ${cards.map((c) => `
+            <div style="border:1px solid rgba(0,0,0,0.08);border-radius:10px;overflow:hidden;background:#fafafa;">
+              ${c.media?.url ? `<img src="${esc(c.media.url)}" alt="" style="width:100%;aspect-ratio:3/4;object-fit:cover;display:block;" />` : ''}
+              <div style="padding:6px 8px;display:flex;justify-content:space-between;align-items:center;gap:4px;">
+                <span style="font-size:11px;font-weight:700;">卡 0${esc(c.index)}</span>
+                ${c.media?.url ? `<a class="mini-chip" href="${esc(c.media.url)}?download=${encodeURIComponent((proj.productName || '图文卡') + '_0' + c.index + '.jpg')}" download style="text-decoration:none;font-size:11px;">⬇️</a>` : ''}
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      ` : ''}
+    </div>
+  `;
+}
+
+function platformCopyCardHtml(proj) {
+  const pack = state.platformCopyCache?.[proj.id] || null;
+  const activePlat = state.platformCopyTab || 'douyin';
+  const tabs = [
+    { id: 'douyin', label: '抖音' },
+    { id: 'xiaohongshu', label: '小红书' },
+    { id: 'channels', label: '视频号' },
+    { id: 'tiktok', label: 'TikTok' },
+  ];
+  const activeItem = pack?.platforms?.[activePlat] || null;
+  return `
+    <div class="card" id="platformCopyPanel">
+      <div class="card-title">
+        <span>🌍 四平台差异化发布文案包（v2.9）</span>
+        <button class="btn btn-sm" id="loadPlatformCopyBtn" ${state.busyAction === 'platform_copy' ? 'disabled' : ''}>
+          ${state.busyAction === 'platform_copy' ? '生成中...' : (pack ? '🔄 刷新文案包' : '✨ 生成四平台文案包')}
+        </button>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+        ${tabs.map((t) => `<button class="btn btn-sm ${activePlat === t.id ? 'btn-primary' : ''}" data-platform-copy-tab="${esc(t.id)}">${esc(t.label)}</button>`).join('')}
+      </div>
+      ${activeItem ? `
+        <div class="field" style="margin-bottom:8px;">
+          <label>${esc(activeItem.label)} 推荐标题</label>
+          <input class="input" readonly value="${esc(activeItem.title || '')}" />
+        </div>
+        <div class="field" style="margin-bottom:8px;">
+          <label>正文与转化引导</label>
+          <textarea class="input" rows="5" readonly style="font-size:12px;">${esc(activeItem.fullText || '')}</textarea>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span class="section-sub" style="margin:0;font-size:11px;">💡 ${esc(activeItem.complianceHint || '')}</span>
+          <button class="btn btn-sm btn-soft" id="copyActivePlatformBtn">📋 复制当前平台文案</button>
+        </div>
+      ` : `
+        <div class="section-sub" style="margin:0;">点击「生成四平台文案包」即可按抖音、小红书、视频号、TikTok 各自平台语境输出差异化标题、正文、话题与挂车引导。</div>
+      `}
+    </div>
+  `;
+}
+
 export function renderStep3(container, proj) {
   const scene = sceneOf(proj.sceneId);
   const job = jobOf(proj);
@@ -319,6 +396,8 @@ export function renderStep3(container, proj) {
 
         ${showClipTrack ? clipTrackHtml(proj) : ''}
         ${abVariantsCardHtml(proj)}
+        ${carouselCardsCardHtml(proj)}
+        ${platformCopyCardHtml(proj)}
         ${localizeCardHtml(proj)}
         ${metricsCardHtml(proj)}
 
@@ -684,6 +763,68 @@ export function renderStep3(container, proj) {
       state.busyAction = '';
       render();
     }
+  });
+
+  document.getElementById('genCarouselCardsBtn')?.addEventListener('click', async () => {
+    if (state.busyAction) return;
+    const theme = document.getElementById('carouselThemeSelect')?.value || 'warm';
+    state.busyAction = 'carousel';
+    render();
+    try {
+      const data = await apiFetch(`/api/projects/${proj.id}/carousel-cards`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ count: 4, theme }),
+      });
+      if (data?.project) upsertProject(data.project);
+      toast(`已零积分生成 ${data?.carouselCards?.length || 4} 张小红书 3:4 图文卡！`);
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      state.busyAction = '';
+      render();
+    }
+  });
+
+  document.getElementById('loadPlatformCopyBtn')?.addEventListener('click', async () => {
+    if (state.busyAction) return;
+    state.busyAction = 'platform_copy';
+    render();
+    try {
+      const data = await apiFetch(`/api/projects/${proj.id}/platform-copy`);
+      if (data?.pack) {
+        state.platformCopyCache = { ...(state.platformCopyCache || {}), [proj.id]: data.pack };
+      }
+      toast('已生成四平台差异化发布文案包！');
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      state.busyAction = '';
+      render();
+    }
+  });
+
+  container.querySelectorAll('[data-platform-copy-tab]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      state.platformCopyTab = btn.dataset.platformCopyTab || 'douyin';
+      if (!state.platformCopyCache?.[proj.id] && !state.busyAction) {
+        try {
+          const data = await apiFetch(`/api/projects/${proj.id}/platform-copy`);
+          if (data?.pack) {
+            state.platformCopyCache = { ...(state.platformCopyCache || {}), [proj.id]: data.pack };
+          }
+        } catch {}
+      }
+      render();
+    });
+  });
+
+  document.getElementById('copyActivePlatformBtn')?.addEventListener('click', async () => {
+    const pack = state.platformCopyCache?.[proj.id];
+    const item = pack?.platforms?.[state.platformCopyTab || 'douyin'];
+    if (!item?.fullText) return toast('请先生成多平台文案包', 'error');
+    await navigator.clipboard?.writeText(item.fullText).catch(() => {});
+    toast(`已复制「${item.label}」平台发布文案！`);
   });
 
   document.getElementById('fallbackTokenBtn')?.addEventListener('click', () => triggerGenerate('token_plan'));
