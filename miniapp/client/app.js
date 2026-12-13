@@ -18,6 +18,7 @@ const state = {
   currentProject: null,
   showSafeZone: true,
   busyAction: '',
+  batchCsvDraft: '',
   projectPrefs: {}, // 本地已确认、但后端可能尚未落库的字段（productionMode / workflowChoice / selectedPitchId 等）
   shotHints: {}, // 按项目保存的分镜运镜指引，避免后端裁剪字段后编辑内容丢失
 };
@@ -567,7 +568,7 @@ function renderWorks(root) {
           <span class="mini-chip">最多 12 款 / 批</span>
         </div>
         <div class="section-sub" style="margin-bottom:8px;">直接从 Excel / 飞书复制粘贴（表头：商品名,卖点,受众,价格），一键生成多 SKU 批量矩阵项目。</div>
-        <textarea class="input" id="batchCsvInput" rows="3" style="width:100%;font-family:monospace;font-size:12px;" placeholder="商品名,卖点,受众,价格&#10;冰丝防晒衣,UPF50+、冰感透气,通勤女生,¥99&#10;燕麦蛋白奶昔,0蔗糖、高饱腹,健身减脂人群,¥69"></textarea>
+        <textarea class="input" id="batchCsvInput" rows="3" style="width:100%;font-family:monospace;font-size:12px;" placeholder="商品名,卖点,受众,价格&#10;冰丝防晒衣,UPF50+、冰感透气,通勤女生,¥99&#10;燕麦蛋白奶昔,0蔗糖、高饱腹,健身减脂人群,¥69">${esc(state.batchCsvDraft || '')}</textarea>
         <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap;">
           <select class="select" id="batchCsvScene" style="max-width:180px;">
             ${(state.scenes || []).map((s) => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('')}
@@ -649,9 +650,13 @@ function renderWorks(root) {
   `;
 
   document.getElementById('newWorkBtn')?.addEventListener('click', () => setActiveTab('home'));
+  document.getElementById('batchCsvInput')?.addEventListener('input', (e) => {
+    state.batchCsvDraft = e.target.value;
+  });
   document.getElementById('importCsvBatchBtn')?.addEventListener('click', async () => {
     const csvText = document.getElementById('batchCsvInput')?.value || '';
     const sceneId = document.getElementById('batchCsvScene')?.value || '';
+    state.batchCsvDraft = csvText;
     if (!csvText.trim()) return toast('请先粘贴 CSV 或表格内容', 'error');
     if (state.busyAction) return;
     state.busyAction = 'batch_csv';
@@ -665,6 +670,7 @@ function renderWorks(root) {
       if (data?.batch) {
         state.batches = [data.batch, ...(state.batches || []).filter((x) => x.id !== data.batch.id)];
       }
+      state.batchCsvDraft = '';
       const boot = await apiFetch('/api/bootstrap');
       state.projects = boot.projects || state.projects;
       state.batches = boot.batches || state.batches;

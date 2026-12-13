@@ -20,16 +20,17 @@ function normalizeHeader(cell) {
   return null;
 }
 
-/** 轻量 RFC4180 CSV / TSV 行解析器（零外部依赖，兼容双引号与转义引号）。 */
-function parseDelimitedLine(line, delimiter) {
-  const out = [];
+/** 轻量 RFC4180 CSV / TSV 全文解析器（支持带引号的多行单元格与字段内引号）。 */
+function parseDelimitedRows(text, delimiter) {
+  const rows = [];
+  let row = [];
   let cur = '';
   let inQuotes = false;
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i];
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
     if (inQuotes) {
       if (ch === '"') {
-        if (line[i + 1] === '"') {
+        if (text[i + 1] === '"') {
           cur += '"';
           i += 1;
         } else {
@@ -38,17 +39,23 @@ function parseDelimitedLine(line, delimiter) {
       } else {
         cur += ch;
       }
-    } else if (ch === '"') {
+    } else if (ch === '"' && cur.length === 0) {
       inQuotes = true;
     } else if (ch === delimiter) {
-      out.push(cur.trim());
+      row.push(cur.trim());
+      cur = '';
+    } else if (ch === '\n') {
+      row.push(cur.trim());
+      if (row.some((cell) => cell !== '')) rows.push(row);
+      row = [];
       cur = '';
     } else {
       cur += ch;
     }
   }
-  out.push(cur.trim());
-  return out;
+  row.push(cur.trim());
+  if (row.some((cell) => cell !== '')) rows.push(row);
+  return rows;
 }
 
 /**
@@ -60,44 +67,50 @@ export function parseSkuCsvText(rawText, { maxRows = 12 } = {}) {
   if (!text) {
     return { skus: [], columns: [], warnings: ['输入内容为空'] };
   }
-  const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
-  if (!lines.length) {
+
+  // 自动嗅探分隔符：优先 Tab（表格粘贴），否则逗号
+  const firstBreak = text.indexOf('\n');
+  const firstSlice = firstBreak >= 0 ? text.slice(0, firstBreak) : text;
+  const tabCount = (firstSlice.match(/\t/g) || []).length;
+  const commaCount = (firstSlice.match(/,/g) || []).length;
+  const delimiter = tabCount >= commaCount && tabCount > 0 ? '\t' : ',';
+
+  const allRows = parseDelimitedRows(text, delimiter);
+  if (!allRows.length) {
     return { skus: [], columns: [], warnings: ['未检测到有效数据行'] };
   }
 
-  // 自动嗅探分隔符：优先 Tab（表格粘贴），否则逗号
-  const tabCount = (lines[0].match(/\t/g) || []).length;
-  const commaCount = (lines[0].match(/,/g) || []).length;
-  const delimiter = tabCount >= commaCount && tabCount > 0 ? '\t' : ',';
-
-  const firstCells = parseDelimitedLine(lines[0], delimiter);
+  const firstCells = allRows[0];
   const mappedHeaders = firstCells.map(normalizeHeader);
   const hasHeader = mappedHeaders.some(Boolean);
+  const hasProductHeader = hasHeader && mappedHeaders.includes('productName');
 
   const columns = hasHeader
     ? mappedHeaders
     : ['productName', 'sellingPoints', 'targetAudience', 'priceInfo', 'sceneId'];
-  const dataLines = hasHeader ? lines.slice(1) : lines;
+  const dataRows = hasHeader ? allRows.slice(1) : allRows;
 
   const warnings = [];
   const skus = [];
-  for (let idx = 0; idx < dataLines.length; idx += 1) {
+  for (let idx = 0; idx < dataRows.length; idx += 1) {
     if (skus.length >= maxRows) {
-      warnings.push(`单批次最多导入 ${maxRows} 条 SKU，已自动截断后续 ${dataLines.length - idx} 行`);
+      warnings.push(`单批次最多导入 ${maxRows} 条 SKU，已自动截断后续 ${dataRows.length - idx} 行`);
       break;
     }
-    const cells = parseDelimitedLine(dataLines[idx], delimiter);
+    const cells = dataRows[idx];
     const row = {};
     for (let c = 0; c < cells.length; c += 1) {
       const field = columns[c];
       if (!field) continue;
       row[field] = cells[c];
     }
-    const productName = String(row.productName || cells[0] || '').trim();
+    const productName = String(
+      hasProductHeader ? (row.productName || '') : (row.productName || cells[0] || ''),
+    ).trim();
     if (!productName) continue;
 
     const sellingPoints = String(row.sellingPoints || '')
-      .split(/[、；;|/]+/)
+      .split(/[、；;|/\r\n]+/)
       .map((s) => s.trim())
       .filter(Boolean);
     const priceInfo = String(row.priceInfo || '').trim();
@@ -126,8 +139,10 @@ function sanitizePathSegment(name, fallback = 'item') {
   const cleaned = String(name ?? '')
     .replace(/[\\/:*?"<>|\r\n]+/g, '_')
     .replace(/\s+/g, '_')
+    .replace(/[. ]+$/g, '')
     .trim()
-    .slice(0, 36);
+    .slice(0, 36)
+    .replace(/[. ]+$/g, '');
   return cleaned || fallback;
 }
 

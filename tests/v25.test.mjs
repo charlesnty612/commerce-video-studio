@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -181,8 +181,43 @@ test('v2.5 integration: CSV batch import + master ZIP export + PNG watermark + c
     }
     assert.equal(rrJob.status, 'completed', `rerender failed: ${rrJob?.error}`);
     assert.equal(cloudMusicCalls, 0, '配置自定义品牌 BGM 后不应调用云端 AI 音乐接口');
+    assert.ok(rrJob.outputVideo?.id);
+    const rrOutBuf = Buffer.from(await (await fetch(`${base}${rrJob.outputVideo.url}`)).arrayBuffer());
+    const rrProbePath = join(tempRoot, 'rr_probe.mp4');
+    await writeFile(rrProbePath, rrOutBuf);
+    const rrProbe = await ff.probe(rrProbePath);
+    assert.equal(rrProbe.hasAudio, true);
+    assert.equal(rrProbe.audioSampleRate, 44100);
 
-    // 3) Custom cover-frame extraction via REST & MCP #25
+    // 回归：CSV 多行带引号单元格、字段内引号、非首列商品名不回退第0列、每行 sceneId 生效
+    const { parseSkuCsvText } = await import('../miniapp/node/batch-csv.mjs');
+    const complexCsv = [
+      '序号,商品名,卖点,场景',
+      '1,"24""旅行箱","轻便静音\n万向轮",apparel',
+      '2,,空商品名应跳过,snack',
+    ].join('\n');
+    const complexParsed = parseSkuCsvText(complexCsv);
+    assert.equal(complexParsed.skus.length, 1);
+    assert.equal(complexParsed.skus[0].productName, '24"旅行箱');
+    assert.deepEqual(complexParsed.skus[0].sellingPoints, ['轻便静音', '万向轮']);
+    assert.equal(complexParsed.skus[0].sceneId, 'apparel');
+
+    const perSkuBatchRes = await fetch(`${base}/api/batches/import-csv`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ csvText: complexCsv, sceneId: 'beauty', autoGenerate: false }),
+    }).then((r) => r.json());
+    assert.equal(perSkuBatchRes.batch.items[0].sceneId, 'apparel');
+
+    // 3) Custom cover-frame extraction via REST & MCP #25 (plus 400 validation checks)
+    for (const badTs of ['', null, 700, -1]) {
+      const badCover = await fetch(`${base}/api/projects/${firstProjId}/cover-frame`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ timestampSec: badTs }),
+      });
+      assert.equal(badCover.status, 400, `timestampSec=${JSON.stringify(badTs)} must return 400`);
+    }
     const coverRes = await fetch(`${base}/api/projects/${firstProjId}/cover-frame`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

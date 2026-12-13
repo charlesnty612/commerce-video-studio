@@ -2194,7 +2194,7 @@ export function compileVideoPrompt({
   shot = null,
   refCount = 0,
   useFirstLast = false,
-  hasIpAvatar = false,
+  hasIpAvatar = undefined,
   hasVoiceSample = false,
 } = {}) {
   const p = project && typeof project === 'object' ? project : {};
@@ -2244,14 +2244,14 @@ export function compileVideoPrompt({
     : '';
 
   const ipAvatar = p.ipAvatar && typeof p.ipAvatar === 'object' ? p.ipAvatar : null;
-  const ipEnabled = Boolean(hasIpAvatar || ipAvatar?.avatarMedia?.id);
+  const ipEnabled = hasIpAvatar === undefined ? Boolean(ipAvatar?.avatarMedia?.id) : Boolean(hasIpAvatar);
   const ipPersonaLine = ipEnabled
     ? `出镜数字人IP「${toText(ipAvatar?.name) || '主理人'}」${ipAvatar?.personaNotes ? `（${toText(ipAvatar.personaNotes)}）` : ''}自然面对镜头口播，表情生动有网感，口型与台词严丝合缝。`
     : '';
 
   if (tier === 'flagship_h3') {
     let refLine;
-    if (ipEnabled) {
+    if (ipEnabled && !useFirstLast) {
       const prodRef = refs > 0
         ? ` @图片2 是${ctx.product}的商品参考图，同框展示时必须保留其外观、配色与包装文字不变形。`
         : '';
@@ -2259,10 +2259,12 @@ export function compileVideoPrompt({
         ? ' @音频1 是主理人本人声线参考，人物口播音色与语气须贴近 @音频1。'
         : '';
       refLine = `For the target video, @图片1 是出镜数字人IP本人定妆形象，必须严格保持其五官比例、骨相、发型与网感造型一致，全程自然口播且口型与中文台词精准同步。${prodRef}${audioRef}`;
+    } else if (ipEnabled && useFirstLast) {
+      refLine = `For the target video, 首帧为出镜数字人IP本人定妆形象，必须严格保持其五官比例、骨相、发型与网感造型一致，全程自然口播且口型与中文台词精准同步；${ctx.product}外观、轮廓、配色与包装文字须保持稳定不变形。`;
+    } else if (refs > 0) {
+      refLine = `For the target video, @图片1 是${ctx.product}的商品参考图，必须保留其外观、轮廓、配色、材质、Logo 与包装文字，不得重绘、改造或复制成多个不同版本。`;
     } else {
-      refLine = refs > 0
-        ? `For the target video, @图片1 是${ctx.product}的商品参考图，必须保留其外观、轮廓、配色、材质、Logo 与包装文字，不得重绘、改造或复制成多个不同版本。`
-        : `For the target video, ${ctx.product} must follow the attached reference exactly: silhouette, color, material, logo and packaging text stay unchanged.`;
+      refLine = `For the target video, ${ctx.product} must follow the attached reference exactly: silhouette, color, material, logo and packaging text stay unchanged.`;
     }
     const description = [
       `${orientationLabel(ratio)}${ratio}电商带货短片，总时长约${totalSeconds}秒，${style}风格，主体为${ctx.product}（${ctx.lockShort}）。`,
@@ -2290,6 +2292,7 @@ export function compileVideoPrompt({
     return [
       singleShotNote,
       `${orientationLabel(ratio)}${ratio}，${totalSeconds}秒，${style}带货短视频。`,
+      ipPersonaLine,
       modelLine,
       compactShotLines,
       '镜头运动连贯，推拉摇移平滑有呼吸感，动作之间不跳切。',
@@ -2302,6 +2305,7 @@ export function compileVideoPrompt({
   return [
     singleShotNote,
     fill(guide, ctx),
+    ipPersonaLine,
     modelLine,
     compactShotLines,
     `画面干净，主体居中偏下，节奏利落；商品${ctx.lockShort}保持不变形。`,

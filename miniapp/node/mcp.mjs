@@ -877,12 +877,12 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
         }));
       }
       if (toolName === 'commerce_bind_ip_avatar') {
-        const result = await pipeline.bindIpAvatar(args.projectId, {
-          assetId: args.assetId,
-          applyAbRoll: Boolean(args.applyAbRoll),
+        const result = await pipeline.bindIpAvatar(args?.projectId, {
+          assetId: args?.assetId,
+          applyAbRoll: Boolean(args?.applyAbRoll),
         });
         return jsonRpcResult(res, id, toolSuccess({
-          projectId: args.projectId,
+          projectId: args?.projectId,
           ipAvatar: result.ipAvatar,
           project: result.project,
           note: `已绑定数字人 IP「${result.ipAvatar?.name || ''}」到当前项目，选择旗舰 H3 档位即可直出口型同步的有声 IP 口播视频。`,

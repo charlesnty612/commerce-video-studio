@@ -106,7 +106,7 @@ export function createDeliveryHandlers({
     void (async () => {
       const variants = [];
       const postBaseCfg = normalizePostProduction(project.postProduction);
-      const bgmMediaId = postBaseCfg.customBgmMedia?.id ?? job.bgmMediaId ?? null;
+      const bgmMediaId = project.includeBgm === false ? null : (postBaseCfg.customBgmMedia?.id ?? job.bgmMediaId ?? null);
       const bgmMeta = bgmMediaId ? await mediaStore.getMeta(bgmMediaId) : null;
       const wmMeta = postBaseCfg.watermarkMedia?.id ? await mediaStore.getMeta(postBaseCfg.watermarkMedia.id) : null;
       const dims = RATIO_DIMENSIONS[project.ratio || '9:16'] ?? RATIO_DIMENSIONS['9:16'];
@@ -361,6 +361,7 @@ export function createDeliveryHandlers({
       || (options.voiceEmotion !== undefined && String(options.voiceEmotion).trim() !== prevVoiceEmotion)
     );
 
+    const prevCustomBgmId = project.postProduction?.customBgmMedia?.id ?? null;
     const patch = {};
     if (options.postProduction && typeof options.postProduction === 'object') {
       patch.postProduction = normalizePostProduction({
@@ -374,6 +375,7 @@ export function createDeliveryHandlers({
     if (Object.keys(patch).length) {
       project = await updateScript(projectId, patch);
     }
+    const nextCustomBgmId = project.postProduction?.customBgmMedia?.id ?? null;
 
     const shots = Array.isArray(project.shots) ? project.shots : [];
     const orderedShots = [...shots].sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
@@ -429,7 +431,9 @@ export function createDeliveryHandlers({
       voiceMediaId: canReuseVoice ? latestJob.voiceMediaId : null,
       voiceText: canReuseVoice ? currentVoiceText : '',
       voiceSignature,
-      bgmMediaId: project.includeBgm === false ? null : (project.postProduction?.customBgmMedia?.id ?? latestJob?.bgmMediaId ?? null),
+      bgmMediaId: project.includeBgm === false
+        ? null
+        : (nextCustomBgmId ?? (latestJob?.bgmMediaId && latestJob.bgmMediaId !== prevCustomBgmId ? latestJob.bgmMediaId : null)),
       outputVideo: null,
       outputThumbnail: null,
     });
@@ -724,9 +728,10 @@ export function createDeliveryHandlers({
     let project = await store.getProject(projectId);
     if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
 
-    const tsNum = Number(timestampSec);
-    if (!Number.isFinite(tsNum) || tsNum < 0) {
-      throw Object.assign(new Error('请提供有效的抽帧秒数 timestampSec（>= 0）'), { code: 'INVALID_ARGUMENTS', status: 400 });
+    const rawTsMissing = timestampSec === '' || timestampSec === null || timestampSec === undefined;
+    const tsNum = rawTsMissing ? NaN : Number(timestampSec);
+    if (!Number.isFinite(tsNum) || tsNum < 0 || tsNum > 600) {
+      throw Object.assign(new Error('请提供有效的抽帧秒数 timestampSec（0 - 600）'), { code: 'INVALID_ARGUMENTS', status: 400 });
     }
     const sourceId = project.rawOutputVideo?.id || project.outputVideo?.id;
     if (!sourceId) {

@@ -250,10 +250,11 @@ export function createBatchManager({ store, pipeline, emit }) {
       for (let i = 0; i < skus.length; i += 1) {
         const sku = skus[i];
         const skuName = String(sku.productName || `SKU ${i + 1}`).trim();
+        const itemSceneId = sku.sceneId && validSceneIds.has(sku.sceneId) ? sku.sceneId : templateSceneId;
         items.push({
           itemId: `item_${randomUUID().slice(0, 8)}`,
           label: skuName,
-          sceneId: templateSceneId,
+          sceneId: itemSceneId,
           productName: skuName,
           projectId: null,
           jobId: null,
@@ -263,7 +264,7 @@ export function createBatchManager({ store, pipeline, emit }) {
           error: null,
           projectInput: {
             ...baseFields,
-            sceneId: templateSceneId,
+            sceneId: itemSceneId,
             presetId: input.presetId || sourceProject?.presetId || undefined,
             productName: skuName,
             sellingPoints: (() => {

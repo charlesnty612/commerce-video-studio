@@ -1103,16 +1103,16 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       ? await mediaStore.getMeta(postCfg.watermarkMedia.id).catch(() => null)
       : null;
     const needsVisualPost = !skipVisualPost && (postCfg.subtitlesEnabled || postCfg.badgeEnabled || Boolean(wmMeta));
+    const effectiveBgmId = bgmMedia?.id || (!skipVisualPost && project.includeBgm !== false ? postCfg.customBgmMedia?.id : null);
     const rawMeta = await mediaStore.getMeta(rawVideoMeta.id);
 
-    if (ffStatus.available && rawMeta && (voiceMedia || bgmMedia || needsVisualPost)) {
+    if (ffStatus.available && rawMeta && (voiceMedia || effectiveBgmId || needsVisualPost)) {
       await updateJobProgress(
         job.id,
         85,
         needsVisualPost ? '正在烧录动态字幕、品牌水印角标并合成配音音乐...' : '正在用本地 FFmpeg 合成口播配音与背景音乐...',
       );
       const voiceMeta = voiceMedia ? await mediaStore.getMeta(voiceMedia.id) : null;
-      const effectiveBgmId = bgmMedia?.id || (project.includeBgm !== false ? postCfg.customBgmMedia?.id : null);
       const bgmMeta = effectiveBgmId ? await mediaStore.getMeta(effectiveBgmId) : null;
       let post = { cfg: postCfg, assPath: null, cleanup: async () => {} };
       if (needsVisualPost) {
@@ -1502,24 +1502,25 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
 
     await updateJobProgress(jobId, 60, `正在向 ${tier.label} 提交视频生成任务...`);
     const hasIpAvatar = Boolean(ipAvatarUrl);
-    const hasVoiceSample = Boolean(voiceSampleUrl);
+    const productRefUrls = hasIpAvatar ? productUrls.filter((u) => u !== ipAvatarUrl) : productUrls;
+    const refImgs = hasIpAvatar
+      ? [ipAvatarUrl, ...productRefUrls]
+      : (firstFrameUrl ? [firstFrameUrl, ...productUrls.filter((u) => u !== firstFrameUrl)] : productUrls);
+    const submitMode = useFirstLast
+      ? 'firstLast'
+      : (tier.id === 'flagship_h3' && refImgs.length ? 'collection' : 'keyframe');
+    const hasVoiceSample = Boolean(voiceSampleUrl) && submitMode === 'collection';
     const prompt = compileVideoPrompt({
       project,
       scene,
       productDna: project.productDna ?? null,
       workflowOption: project.workflowChoice ?? null,
       tierId: tier.id,
-      refCount: productUrls.length,
+      refCount: productRefUrls.length,
       useFirstLast,
       hasIpAvatar,
       hasVoiceSample,
     });
-    const refImgs = hasIpAvatar
-      ? [ipAvatarUrl, ...productUrls.filter((u) => u !== ipAvatarUrl)]
-      : (firstFrameUrl ? [firstFrameUrl, ...productUrls.filter((u) => u !== firstFrameUrl)] : productUrls);
-    const submitMode = useFirstLast
-      ? 'firstLast'
-      : (tier.id === 'flagship_h3' && refImgs.length ? 'collection' : 'keyframe');
 
     const submitted = await matrix.submitVideo({
       model: tier.model,
@@ -1608,6 +1609,8 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
         shot,
         refCount: shotRefUrl ? 1 : 0,
         useFirstLast: false,
+        hasIpAvatar: false,
+        hasVoiceSample: false,
       });
       const submitted = await matrix.submitVideo({
         model: tier.model,
@@ -1992,6 +1995,8 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
         shot,
         refCount: refUrl ? 1 : 0,
         useFirstLast: false,
+        hasIpAvatar: false,
+        hasVoiceSample: false,
       });
       const submitted = await matrix.submitVideo({
         model: tier.model,
@@ -2438,7 +2443,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     const refUrls = [];
     for (const mid of sourceMediaIds) {
       const meta = await mediaStore.getMeta(mid);
-      if (!meta) continue;
+      if (!meta || meta.kind !== 'image') continue;
       sourcePhotos.push({
         id: meta.id,
         kind: meta.kind,
@@ -2449,6 +2454,25 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       });
       const uploadedUrl = await uploadFrameUrl(meta.id);
       if (uploadedUrl) refUrls.push(uploadedUrl);
+    }
+    if (!sourcePhotos.length || !refUrls.length) {
+      throw Object.assign(new Error('请先上传至少 1 张有效的本人照片'), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
+
+    let voiceSampleMedia = null;
+    if (input.voiceSampleMediaId) {
+      const vm = await mediaStore.getMeta(String(input.voiceSampleMediaId).trim());
+      if (!vm || vm.kind !== 'audio') {
+        throw Object.assign(new Error('音色样本必须是已上传的音频文件'), { code: 'INVALID_ARGUMENTS', status: 400 });
+      }
+      voiceSampleMedia = {
+        id: vm.id,
+        kind: vm.kind,
+        filename: vm.filename,
+        mimeType: vm.mimeType,
+        bytes: vm.bytes,
+        url: vm.url || `/api/media/${vm.id}`,
+      };
     }
 
     const style = getIpAvatarStyle(input.styleId || 'studio_founder');
@@ -2485,21 +2509,6 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
         pose,
         variantIndex: i,
       });
-    }
-
-    let voiceSampleMedia = null;
-    if (input.voiceSampleMediaId) {
-      const vm = await mediaStore.getMeta(String(input.voiceSampleMediaId).trim());
-      if (vm) {
-        voiceSampleMedia = {
-          id: vm.id,
-          kind: vm.kind,
-          filename: vm.filename,
-          mimeType: vm.mimeType,
-          bytes: vm.bytes,
-          url: vm.url || `/api/media/${vm.id}`,
-        };
-      }
     }
 
     let asset = null;
@@ -2543,11 +2552,24 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     let ipAvatar = null;
     let boundAsset = null;
     if (input.assetId) {
+      const targetAsset = await store.getAsset(input.assetId);
+      if (!targetAsset) {
+        throw Object.assign(new Error('数字人 IP 资产不存在'), { code: 'NOT_FOUND', status: 404 });
+      }
+      if (targetAsset.type !== 'model') {
+        throw Object.assign(new Error('仅支持绑定数字人/出镜人设（model）类型资产'), { code: 'INVALID_ARGUMENTS', status: 400 });
+      }
       const res = await assetHandlers.applyAssetToProject(projectId, input.assetId);
       boundAsset = res.asset;
       ipAvatar = res.project?.ipAvatar ?? null;
     } else if (input.ipAvatar && typeof input.ipAvatar === 'object') {
       ipAvatar = normalizeIpAvatar(input.ipAvatar);
+      if (ipAvatar.avatarMedia?.id && !(await mediaStore.getMeta(ipAvatar.avatarMedia.id))) {
+        throw Object.assign(new Error('数字人定妆照媒体不存在'), { code: 'INVALID_ARGUMENTS', status: 400 });
+      }
+      if (ipAvatar.voiceSampleMedia?.id && !(await mediaStore.getMeta(ipAvatar.voiceSampleMedia.id))) {
+        throw Object.assign(new Error('数字人音色样本媒体不存在'), { code: 'INVALID_ARGUMENTS', status: 400 });
+      }
       const patch = {
         ipAvatar,
         voiceId: ipAvatar.voiceId || project.voiceId,
