@@ -32,6 +32,7 @@ import {
   pickWorkflowOption,
 } from './pipeline/helpers.mjs';
 import {
+  IP_AVATAR_POSES,
   buildIpAvatarPrompt,
   decorateShotsForIpTalk,
   getIpAvatarStyle,
@@ -1660,18 +1661,26 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
 
     const style = getIpAvatarStyle(input.styleId || 'studio_founder');
     const ratio = String(input.ratio || '9:16').trim();
-    const count = Math.min(3, Math.max(1, Number(input.count) || 2));
-    const pose = input.pose === 'holding_product' ? 'holding_product' : 'talking_head';
+    const generatePosePack = Boolean(input.generatePosePack);
+    const validPoses = new Set(IP_AVATAR_POSES.map((p) => p.id));
+    const singlePose = validPoses.has(input.pose) ? input.pose : 'talking_head';
+    const plan = generatePosePack
+      ? IP_AVATAR_POSES.map((p, idx) => ({ pose: p.id, poseLabel: p.label, variantIndex: idx }))
+      : Array.from(
+          { length: Math.min(3, Math.max(1, Number(input.count) || 2)) },
+          (_, idx) => ({ pose: singlePose, poseLabel: IP_AVATAR_POSES.find((p) => p.id === singlePose)?.label || singlePose, variantIndex: idx }),
+        );
 
     const candidates = [];
-    for (let i = 0; i < count; i += 1) {
+    const posePack = {};
+    for (const item of plan) {
       const prompt = buildIpAvatarPrompt({
         styleId: style.id,
         personaNotes: input.personaNotes || '',
         appearanceNotes: input.appearanceNotes || '',
-        pose,
+        pose: item.pose,
         ratio,
-        variantIndex: i,
+        variantIndex: item.variantIndex,
       });
       const img = await matrix.generateImage({
         prompt,
@@ -1680,7 +1689,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
         referenceImageUrls: refUrls,
         projectId: input.projectId || 'ip_avatars',
       });
-      candidates.push({
+      const cand = {
         id: img.id,
         kind: 'image',
         filename: img.filename,
@@ -1689,14 +1698,30 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
         url: img.url || `/api/media/${img.id}`,
         styleId: style.id,
         styleLabel: style.label,
-        pose,
-        variantIndex: i,
-      });
+        pose: item.pose,
+        poseLabel: item.poseLabel,
+        variantIndex: item.variantIndex,
+      };
+      candidates.push(cand);
+      if (generatePosePack && !posePack[item.pose]) {
+        posePack[item.pose] = cand;
+      }
+    }
+
+    const pickIdx = Math.min(candidates.length - 1, Math.max(0, Number(input.selectedIndex) || 0));
+    const primaryMedia = generatePosePack ? (posePack.talking_head ?? candidates[0]) : candidates[pickIdx];
+    const secondaryMedia = generatePosePack
+      ? (posePack.holding_product ?? candidates[1] ?? null)
+      : (candidates[pickIdx === 0 ? 1 : 0] ?? null);
+    if (!generatePosePack && primaryMedia) {
+      posePack[singlePose] = primaryMedia;
+      if (secondaryMedia && singlePose === 'talking_head') {
+        posePack.holding_product = secondaryMedia;
+      }
     }
 
     let asset = null;
     if (input.saveAsAsset !== false && candidates.length) {
-      const pickIdx = Math.min(candidates.length - 1, Math.max(0, Number(input.selectedIndex) || 0));
       asset = await assetHandlers.saveAsset({
         type: 'model',
         name: String(input.name || `${style.label} · 我的数字人IP`).trim(),
@@ -1707,8 +1732,9 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
         catchphrases: input.catchphrases || [],
         voiceId: input.voiceId || 'male-qn-qingse',
         voiceEmotion: input.voiceEmotion || 'happy',
-        avatarMedia: candidates[pickIdx],
-        secondaryPoseMedia: candidates[pickIdx === 0 ? 1 : 0] ?? null,
+        avatarMedia: primaryMedia,
+        secondaryPoseMedia: secondaryMedia,
+        posePack,
         sourcePhotos,
         voiceSampleMedia,
         isDigitalHuman: true,
@@ -1718,6 +1744,8 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     return {
       ok: true,
       style,
+      generatePosePack,
+      posePack,
       candidates,
       sourcePhotos,
       voiceSampleMedia,
@@ -1847,6 +1875,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     generateAbHookVariants: deliveryHandlers.generateAbHookVariants,
     listAssets: assetHandlers.listAssets,
     saveAsset: assetHandlers.saveAsset,
+    updateAsset: assetHandlers.updateAsset,
     deleteAsset: assetHandlers.deleteAsset,
     applyAssetToProject: assetHandlers.applyAssetToProject,
     generateIpAvatar,
