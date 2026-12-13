@@ -1885,6 +1885,7 @@ function clipTrackHtml(proj) {
           <div class="clip-name">第 ${idx + 1} 镜 · ${esc(shot.role)}</div>
           <div class="clip-sub">
             <span class="clip-status ${status}">${clipLabelOf(status)}</span>
+            ${shot.clipSource === 'real' ? '<span class="mini-chip" style="background:#dcfce7;color:#166534;">📹 实拍</span>' : (clipUrl ? '<span class="mini-chip">🤖 AI</span>' : '')}
             <span>${esc(shot.seconds)}s${hasTrim ? ` · 裁剪 ${trimStart}s~${trimEnd === '' ? '尾' : `${trimEnd}s`}` : ''}</span>
             ${shot.clipError ? `<span class="clip-error">${esc(shot.clipError)}</span>` : ''}
           </div>
@@ -1898,6 +1899,8 @@ function clipTrackHtml(proj) {
         <div style="display:flex;align-items:center;gap:4px;">
           <button class="btn btn-sm" data-move-shot="${esc(shot.id)}" data-move-dir="up" ${idx === 0 || state.busyAction ? 'disabled' : ''} title="上移">↑</button>
           <button class="btn btn-sm" data-move-shot="${esc(shot.id)}" data-move-dir="down" ${idx === shots.length - 1 || state.busyAction ? 'disabled' : ''} title="下移">↓</button>
+<input type="file" accept="video/*" data-attach-real-input="${esc(shot.id)}" style="display:none;" />
+          <button class="btn btn-sm" data-attach-real-btn="${esc(shot.id)}" ${state.busyAction ? 'disabled' : ''} title="为该分镜挂载本地实拍视频，混剪时跳过 AI 生成">📹 挂实拍</button>
           <button class="btn btn-sm" data-regen-shot="${esc(shot.id)}" ${status === 'running' || busy ? 'disabled' : ''}>
             ${busy ? '重抽中...' : '🔄 重抽'}
           </button>
@@ -1909,7 +1912,7 @@ function clipTrackHtml(proj) {
   return `
     <div class="card">
       <div class="card-title">
-        <span>🎞️ 分镜剪辑轨道（重排 / 裁剪 / 单镜重抽）</span>
+        <span>🎞️ 分镜剪辑轨道（AI+实拍混剪 / 重排 / 裁剪 / 重抽）</span>
         <span class="mini-chip">${statuses.filter((s) => s === 'done').length}/${shots.length} 完成</span>
       </div>
       <div class="clip-track">${rows}</div>
@@ -2183,6 +2186,46 @@ function renderStep3(container, proj) {
     } catch (err) {
       toast(err.message, 'error');
     }
+  });
+
+  container.querySelectorAll('[data-attach-real-btn]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const shotId = btn.dataset.attachRealBtn;
+      const input = container.querySelector(`[data-attach-real-input="${shotId}"]`);
+      input?.click();
+    });
+  });
+
+  container.querySelectorAll('[data-attach-real-input]').forEach((input) => {
+    input.addEventListener('change', async () => {
+      const shotId = input.dataset.attachRealInput;
+      const file = input.files?.[0];
+      input.value = '';
+      if (!shotId || !file || state.busyAction) return;
+      state.busyAction = `attach:${shotId}`;
+      render();
+      try {
+        const upRes = await fetch(`/api/media/upload?filename=${encodeURIComponent(file.name)}&kind=video&projectId=${encodeURIComponent(proj.id)}`, {
+          method: 'POST',
+          headers: { 'content-type': file.type || 'video/mp4' },
+          body: file,
+        });
+        const upData = await upRes.json();
+        if (!upRes.ok || !upData?.media?.id) throw new Error(upData?.error || '上传实拍素材失败');
+        const data = await apiFetch(`/api/projects/${proj.id}/shots/${shotId}/clip`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ mediaId: upData.media.id }),
+        });
+        if (data?.project) upsertProject(data.project);
+        toast('已挂载实拍片段！多镜生成时将自动保留实拍并混剪拼接');
+      } catch (err) {
+        toast(err.message, 'error');
+      } finally {
+        state.busyAction = '';
+        render();
+      }
+    });
   });
 
   container.querySelectorAll('[data-regen-shot]').forEach((btn) => {
