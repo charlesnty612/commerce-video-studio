@@ -23,6 +23,16 @@ export const RATIO_DIMENSIONS = {
   '4:3': { width: 1024, height: 768 },
 };
 
+const SAFE_XFADE_TRANSITIONS = new Set(['fade', 'wipeleft', 'wiperight', 'slideleft', 'slideright', 'smoothleft', 'smoothright', 'dissolve']);
+
+/** 转义 FFmpeg 滤镜参数中的文件路径（兼容 Linux / macOS / Windows）。 */
+export function escapeFilterPath(filePath) {
+  return String(filePath ?? '')
+    .replace(/\\/g, '/')
+    .replace(/:/g, '\\:')
+    .replace(/'/g, "\\'");
+}
+
 /**
  * Decide whether a reference video needs lightweight compression before calling `videos_understand`.
  */
@@ -103,11 +113,67 @@ function parseFrameRate(raw) {
   return Number.isFinite(n) ? n : 0;
 }
 
+/** 构造人声 + BGM 混音滤镜（支持 sidechaincompress 人声闪避与自动降级）。 */
+function appendAudioMixFilters(filterParts, { voiceIdx, bgmIdx, bgmDucking = true, hasSidechain = false, staticBgmVol = 0.16 }) {
+  if (voiceIdx !== -1 && bgmIdx !== -1) {
+    if (bgmDucking && hasSidechain) {
+      filterParts.push(`[${voiceIdx}:a]aresample=44100,aformat=channel_layouts=stereo,volume=1.0,asplit=2[va_mix][va_sc]`);
+      filterParts.push(`[${bgmIdx}:a]aresample=44100,aformat=channel_layouts=stereo,volume=0.28[ba_raw]`);
+      filterParts.push('[ba_raw][va_sc]sidechaincompress=threshold=0.03:ratio=6:attack=25:release=250:makeup=1[ba_duck]');
+      filterParts.push('[va_mix][ba_duck]amix=inputs=2:duration=first:dropout_transition=2,alimiter=limit=0.95[aout]');
+    } else {
+      filterParts.push(`[${voiceIdx}:a]aresample=44100,volume=1.0[va]`);
+      filterParts.push(`[${bgmIdx}:a]aresample=44100,volume=${staticBgmVol}[ba]`);
+      filterParts.push('[va][ba]amix=inputs=2:duration=first:dropout_transition=2[aout]');
+    }
+    return '[aout]';
+  }
+  if (voiceIdx !== -1) {
+    filterParts.push(`[${voiceIdx}:a]aresample=44100,volume=1.0[aout]`);
+    return '[aout]';
+  }
+  if (bgmIdx !== -1) {
+    filterParts.push(`[${bgmIdx}:a]aresample=44100,volume=0.35[aout]`);
+    return '[aout]';
+  }
+  return null;
+}
+
+/** 构造多段视频拼接或 xfade 转场链，返回输出流标签。 */
+function appendVideoConcatOrXfade(filterParts, { vTags, clipDurations = [], transition = 'fade', transitionDuration = 0.35, hasXfade = false }) {
+  const td = Math.max(0.15, Math.min(1.0, Number(transitionDuration) || 0.35));
+  const canXfade = vTags.length > 1
+    && transition !== 'none'
+    && SAFE_XFADE_TRANSITIONS.has(transition)
+    && hasXfade
+    && clipDurations.length === vTags.length
+    && clipDurations.every((d) => Number.isFinite(d) && d >= td * 2 + 0.35);
+
+  if (!canXfade) {
+    filterParts.push(`${vTags.join('')}concat=n=${vTags.length}:v=1:a=0[vconcat]`);
+    return '[vconcat]';
+  }
+
+  let accDuration = clipDurations[0];
+  let prevTag = vTags[0];
+  for (let i = 1; i < vTags.length; i += 1) {
+    const outTag = i === vTags.length - 1 ? '[vconcat]' : `[xf${i}]`;
+    const offset = Math.max(0.1, accDuration - td);
+    filterParts.push(
+      `${prevTag}${vTags[i]}xfade=transition=${transition}:duration=${td.toFixed(2)}:offset=${offset.toFixed(3)}${outTag}`,
+    );
+    accDuration = offset + clipDurations[i];
+    prevTag = outTag;
+  }
+  return '[vconcat]';
+}
+
 /**
  * Local ffmpeg/ffprobe runner using strict argument arrays and `shell: false`.
  */
 export function createFfmpeg(context = {}) {
   const activeChildren = new Set();
+  let cachedCaps = null;
 
   function runBinary(bin, args, timeoutMs = 180_000) {
     return new Promise((resolve, reject) => {
@@ -174,6 +240,21 @@ export function createFfmpeg(context = {}) {
     }
   }
 
+  async function checkCapabilities() {
+    if (cachedCaps) return cachedCaps;
+    try {
+      const { stdout } = await runBinary('ffmpeg', ['-hide_banner', '-filters'], 8000);
+      cachedCaps = {
+        ass: /\sass\s+V->V/.test(stdout),
+        xfade: /\sxfade\s+VV->V/.test(stdout),
+        sidechaincompress: /\ssidechaincompress\s+AA->A/.test(stdout),
+      };
+    } catch {
+      cachedCaps = { ass: false, xfade: false, sidechaincompress: false };
+    }
+    return cachedCaps;
+  }
+
   async function probe(filePath) {
     const fileInfo = await stat(filePath);
     const { stdout } = await runBinary(
@@ -233,8 +314,18 @@ export function createFfmpeg(context = {}) {
     };
   }
 
-  async function muxVideoWithAudio({ videoPath, voicePath = null, bgmPath = null, outputPath, targetDuration = 0 }) {
-    const info = await probe(videoPath);
+  async function muxVideoWithAudio({
+    videoPath,
+    voicePath = null,
+    bgmPath = null,
+    outputPath,
+    targetDuration = 0,
+    assPath = null,
+    bgmDucking = true,
+  }) {
+    const [info, caps] = await Promise.all([probe(videoPath), checkCapabilities()]);
+    const useAss = Boolean(assPath && caps.ass);
+
     const args = ['-y', '-i', String(videoPath)];
     const inputs = ['video'];
     if (voicePath) {
@@ -246,7 +337,7 @@ export function createFfmpeg(context = {}) {
       inputs.push('bgm');
     }
 
-    if (!voicePath && !bgmPath) {
+    if (!voicePath && !bgmPath && !useAss) {
       args.push('-c:v', 'copy', '-c:a', 'copy', '-movflags', '+faststart', String(outputPath));
       await runBinary('ffmpeg', args, 120_000);
       return outputPath;
@@ -255,30 +346,15 @@ export function createFfmpeg(context = {}) {
     const voiceIdx = inputs.indexOf('voice');
     const bgmIdx = inputs.indexOf('bgm');
     const filterParts = [];
-    let audioLabel = '';
 
-    if (voiceIdx !== -1 && bgmIdx !== -1) {
-      filterParts.push(`[${voiceIdx}:a]aresample=44100,volume=1.0[v_a]`);
-      filterParts.push(`[${bgmIdx}:a]aresample=44100,volume=0.16[b_a]`);
-      filterParts.push('[v_a][b_a]amix=inputs=2:duration=first:dropout_transition=2[aout]');
-      audioLabel = '[aout]';
-    } else if (voiceIdx !== -1) {
-      filterParts.push(`[${voiceIdx}:a]aresample=44100,volume=1.0[aout]`);
-      audioLabel = '[aout]';
-    } else if (bgmIdx !== -1) {
-      filterParts.push(`[${bgmIdx}:a]aresample=44100,volume=0.35[aout]`);
-      audioLabel = '[aout]';
-    }
-
-    let videoMap = '0:v:0';
-    // Extend last frame gently if voiceover is slightly longer than generated clip.
+    let videoLabel = '0:v:0';
     let totalDuration = info.duration || 6;
     if (voicePath) {
       const voiceProbe = await probe(voicePath).catch(() => ({ duration: 0 }));
       if (voiceProbe.duration > totalDuration + 0.3 && voiceProbe.duration <= 20) {
         const extra = Math.ceil(voiceProbe.duration - totalDuration + 0.4);
-        filterParts.unshift(`[0:v]tpad=stop_mode=clone:stop_duration=${extra}[vout]`);
-        videoMap = '[vout]';
+        filterParts.push(`[0:v]tpad=stop_mode=clone:stop_duration=${extra}[vpad]`);
+        videoLabel = '[vpad]';
         totalDuration = voiceProbe.duration + 0.3;
       }
     }
@@ -286,24 +362,66 @@ export function createFfmpeg(context = {}) {
       totalDuration = targetDuration;
     }
 
+    if (useAss) {
+      const srcTag = videoLabel === '0:v:0' ? '[0:v]' : videoLabel;
+      filterParts.push(`${srcTag}ass='${escapeFilterPath(assPath)}'[vsub]`);
+      videoLabel = '[vsub]';
+    }
+
+    const audioLabel = appendAudioMixFilters(filterParts, {
+      voiceIdx,
+      bgmIdx,
+      bgmDucking,
+      hasSidechain: caps.sidechaincompress,
+      staticBgmVol: 0.16,
+    });
+
     if (filterParts.length) {
       args.push('-filter_complex', filterParts.join(';'));
     }
-    args.push('-map', videoMap, '-map', audioLabel);
-    if (videoMap === '0:v:0') {
+    args.push('-map', videoLabel);
+    if (audioLabel) {
+      args.push('-map', audioLabel);
+    } else if (info.hasAudio) {
+      args.push('-map', '0:a:0');
+    }
+
+    if (videoLabel === '0:v:0') {
       args.push('-c:v', 'copy');
     } else {
       args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p');
     }
-    args.push('-c:a', 'aac', '-b:a', '128k', '-shortest', '-movflags', '+faststart', String(outputPath));
+    if (audioLabel) {
+      args.push('-c:a', 'aac', '-b:a', '128k', '-shortest');
+    } else if (info.hasAudio) {
+      args.push('-c:a', 'copy');
+    } else {
+      args.push('-an');
+    }
+    args.push('-movflags', '+faststart', String(outputPath));
     await runBinary('ffmpeg', args, 180_000);
     return outputPath;
   }
 
-  async function concatRealClips({ clipPaths, voicePath = null, bgmPath = null, outputPath, ratio = '9:16', maxDuration = 15 }) {
+  async function concatRealClips({
+    clipPaths,
+    voicePath = null,
+    bgmPath = null,
+    outputPath,
+    ratio = '9:16',
+    maxDuration = 15,
+    assPath = null,
+    transition = 'fade',
+    transitionDuration = 0.35,
+    bgmDucking = true,
+  }) {
     if (!Array.isArray(clipPaths) || clipPaths.length === 0) {
       throw new Error('请至少上传 1 段实拍视频素材');
     }
+    const [caps, probes] = await Promise.all([
+      checkCapabilities(),
+      Promise.all(clipPaths.map((p) => probe(p).catch(() => ({ duration: 0 })))),
+    ]);
     const dims = RATIO_DIMENSIONS[ratio] ?? RATIO_DIMENSIONS['9:16'];
     const args = ['-y'];
     for (const clip of clipPaths) {
@@ -317,33 +435,43 @@ export function createFfmpeg(context = {}) {
     const filterParts = [];
     const perClipSec = Math.max(2, Math.min(5, maxDuration / clipPaths.length));
     const vTags = [];
+    const effectiveDurations = [];
     for (let i = 0; i < clipPaths.length; i += 1) {
       const tag = `v${i}`;
+      const actual = Number(probes[i]?.duration) || perClipSec;
+      const eff = Math.min(perClipSec, actual);
+      effectiveDurations.push(eff);
       filterParts.push(
         `[${i}:v]trim=duration=${perClipSec.toFixed(2)},setpts=PTS-STARTPTS,` +
         `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=increase,` +
-        `crop=${dims.width}:${dims.height},setsar=1,fps=30,format=yuv420p[${tag}]`,
+        `crop=${dims.width}:${dims.height},setsar=1,fps=30,settb=1/30,format=yuv420p[${tag}]`,
       );
       vTags.push(`[${tag}]`);
     }
-    filterParts.push(`${vTags.join('')}concat=n=${clipPaths.length}:v=1:a=0[vconcat]`);
 
-    let audioMap = null;
-    if (voiceIdx !== -1 && bgmIdx !== -1) {
-      filterParts.push(`[${voiceIdx}:a]aresample=44100,volume=1.0[va]`);
-      filterParts.push(`[${bgmIdx}:a]aresample=44100,volume=0.18[ba]`);
-      filterParts.push('[va][ba]amix=inputs=2:duration=first:dropout_transition=2[aout]');
-      audioMap = '[aout]';
-    } else if (voiceIdx !== -1) {
-      filterParts.push(`[${voiceIdx}:a]aresample=44100,volume=1.0[aout]`);
-      audioMap = '[aout]';
-    } else if (bgmIdx !== -1) {
-      filterParts.push(`[${bgmIdx}:a]aresample=44100,volume=0.35[aout]`);
-      audioMap = '[aout]';
+    let videoMap = appendVideoConcatOrXfade(filterParts, {
+      vTags,
+      clipDurations: effectiveDurations,
+      transition,
+      transitionDuration,
+      hasXfade: caps.xfade,
+    });
+
+    if (assPath && caps.ass) {
+      filterParts.push(`${videoMap}ass='${escapeFilterPath(assPath)}'[vsub]`);
+      videoMap = '[vsub]';
     }
 
+    const audioMap = appendAudioMixFilters(filterParts, {
+      voiceIdx,
+      bgmIdx,
+      bgmDucking,
+      hasSidechain: caps.sidechaincompress,
+      staticBgmVol: 0.18,
+    });
+
     args.push('-filter_complex', filterParts.join(';'));
-    args.push('-map', '[vconcat]');
+    args.push('-map', videoMap);
     if (audioMap) {
       args.push('-map', audioMap, '-c:a', 'aac', '-b:a', '128k', '-shortest');
     } else {
@@ -361,6 +489,10 @@ export function createFfmpeg(context = {}) {
     outputPath,
     ratio = '9:16',
     shotDurations = [],
+    assPath = null,
+    transition = 'fade',
+    transitionDuration = 0.35,
+    bgmDucking = true,
   } = {}) {
     if (!Array.isArray(clipPaths) || clipPaths.length < 1) {
       throw new Error('多镜拼接至少需要 1 段视频素材，请先上传分镜视频');
@@ -370,6 +502,10 @@ export function createFfmpeg(context = {}) {
     }
     if (!outputPath) throw new Error('多镜拼接缺少输出路径 outputPath');
 
+    const [caps, probes] = await Promise.all([
+      checkCapabilities(),
+      Promise.all(clipPaths.map((p) => probe(p).catch(() => ({ duration: 0 })))),
+    ]);
     const dims = RATIO_DIMENSIONS[ratio] ?? RATIO_DIMENSIONS['9:16'];
     const args = ['-y'];
     for (const clip of clipPaths) {
@@ -382,39 +518,48 @@ export function createFfmpeg(context = {}) {
 
     const filterParts = [];
     const vTags = [];
+    const effectiveDurations = [];
     for (let i = 0; i < clipPaths.length; i += 1) {
       const tag = `v${i}`;
       const sec = Number(shotDurations?.[i] ?? 0);
+      const actual = Number(probes[i]?.duration) || 0;
+      const eff = sec > 0 && actual > 0 ? Math.min(sec, actual) : (sec > 0 ? sec : actual);
+      effectiveDurations.push(eff);
       const timeFilters = sec > 0
         ? `trim=duration=${sec.toFixed(3)},setpts=PTS-STARTPTS`
         : 'setpts=PTS-STARTPTS';
       filterParts.push(
         `[${i}:v]${timeFilters},` +
         `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=increase,` +
-        // setsar=1 统一像素宽高比，避免不同比例素材拼接时 concat 因 SAR 不一致失败
-        `crop=${dims.width}:${dims.height},setsar=1,fps=30,format=yuv420p[${tag}]`,
+        // setsar=1 统一像素宽高比，settb=1/30 统一时间基，确保 concat 与 xfade 均稳定执行
+        `crop=${dims.width}:${dims.height},setsar=1,fps=30,settb=1/30,format=yuv420p[${tag}]`,
       );
       vTags.push(`[${tag}]`);
     }
-    // 全部片段丢弃原片杂音（concat 仅取视频轨），成片声音只来自人声 / BGM。
-    filterParts.push(`${vTags.join('')}concat=n=${clipPaths.length}:v=1:a=0[vconcat]`);
 
-    let audioMap = null;
-    if (voiceIdx !== -1 && bgmIdx !== -1) {
-      filterParts.push(`[${voiceIdx}:a]aresample=44100,volume=1.0[va]`);
-      filterParts.push(`[${bgmIdx}:a]aresample=44100,volume=0.16[ba]`);
-      filterParts.push('[va][ba]amix=inputs=2:duration=first:dropout_transition=2[aout]');
-      audioMap = '[aout]';
-    } else if (voiceIdx !== -1) {
-      filterParts.push(`[${voiceIdx}:a]aresample=44100,volume=1.0[aout]`);
-      audioMap = '[aout]';
-    } else if (bgmIdx !== -1) {
-      filterParts.push(`[${bgmIdx}:a]aresample=44100,volume=0.35[aout]`);
-      audioMap = '[aout]';
+    let videoMap = appendVideoConcatOrXfade(filterParts, {
+      vTags,
+      clipDurations: effectiveDurations,
+      transition,
+      transitionDuration,
+      hasXfade: caps.xfade,
+    });
+
+    if (assPath && caps.ass) {
+      filterParts.push(`${videoMap}ass='${escapeFilterPath(assPath)}'[vsub]`);
+      videoMap = '[vsub]';
     }
 
+    const audioMap = appendAudioMixFilters(filterParts, {
+      voiceIdx,
+      bgmIdx,
+      bgmDucking,
+      hasSidechain: caps.sidechaincompress,
+      staticBgmVol: 0.16,
+    });
+
     args.push('-filter_complex', filterParts.join(';'));
-    args.push('-map', '[vconcat]');
+    args.push('-map', videoMap);
     if (audioMap) {
       args.push('-map', audioMap, '-c:a', 'aac', '-b:a', '128k', '-shortest');
     } else {
@@ -437,6 +582,34 @@ export function createFfmpeg(context = {}) {
     return outputPath;
   }
 
+  async function renderCoverCard({ videoPath, outputPath, assPath = null, ratio = '9:16' }) {
+    const [info, caps] = await Promise.all([
+      probe(videoPath).catch(() => ({ duration: 0 })),
+      checkCapabilities(),
+    ]);
+    if (!assPath || !caps.ass) {
+      return extractThumbnail(videoPath, outputPath);
+    }
+    const dims = RATIO_DIMENSIONS[ratio] ?? RATIO_DIMENSIONS['9:16'];
+    const seekSec = info.duration > 0.8 ? '00:00:00.500' : '00:00:00.050';
+    const vf = [
+      `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=increase`,
+      `crop=${dims.width}:${dims.height}`,
+      'setsar=1',
+      `ass='${escapeFilterPath(assPath)}'`,
+    ].join(',');
+    try {
+      await runBinary(
+        'ffmpeg',
+        ['-y', '-ss', seekSec, '-i', String(videoPath), '-vf', vf, '-frames:v', '1', '-q:v', '2', String(outputPath)],
+        25_000,
+      );
+      return outputPath;
+    } catch {
+      return extractThumbnail(videoPath, outputPath);
+    }
+  }
+
   function dispose() {
     for (const child of activeChildren) {
       try {
@@ -450,12 +623,14 @@ export function createFfmpeg(context = {}) {
 
   return {
     checkAvailable,
+    checkCapabilities,
     probe,
     shrinkForUnderstanding,
     muxVideoWithAudio,
     concatRealClips,
     assembleMultiShotVideo,
     extractThumbnail,
+    renderCoverCard,
     dispose,
   };
 }

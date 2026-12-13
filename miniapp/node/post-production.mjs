@@ -1,0 +1,434 @@
+import { existsSync } from 'node:fs';
+
+/**
+ * 商业后期包装配置与 ASS 字幕 / 卖点角标 / 封面卡生成器（零依赖）。
+ *
+ * 使用 libass（FFmpeg `ass` 滤镜）统一渲染动态口播字幕、关键词高亮、
+ * 卖点角标与价格签，天然支持 CJK 自动换行、安全区避让与圆角/背景框，
+ * 且规避 `drawtext` 在多平台下的路径与字符转义兼容问题。
+ */
+
+export const SUBTITLE_STYLES = Object.freeze({
+  commerce_pop: {
+    id: 'commerce_pop',
+    label: '带货爆款（白字黑边+金词高亮）',
+    primaryColour: '&H00FFFFFF',
+    highlightColour: '&H0000D4FF', // ASS BGR: 金黄色 #FFD400
+    outlineColour: '&H00141414',
+    backColour: '&H80000000',
+    borderStyle: 1,
+    outline: 4,
+    shadow: 2,
+    bold: -1,
+    popAnimation: true,
+  },
+  yellow_stroke: {
+    id: 'yellow_stroke',
+    label: '抖音经典（亮黄粗描边）',
+    primaryColour: '&H0000E5FF', // ASS BGR: 亮黄 #FFE500
+    highlightColour: '&H00387CFF', // ASS BGR: 橙红强调
+    outlineColour: '&H00000000',
+    backColour: '&H80000000',
+    borderStyle: 1,
+    outline: 5,
+    shadow: 2,
+    bold: -1,
+    popAnimation: true,
+  },
+  clean_white: {
+    id: 'clean_white',
+    label: '极简种草（半透明黑底白字）',
+    primaryColour: '&H00FFFFFF',
+    highlightColour: '&H007CEEFF',
+    outlineColour: '&H96000000',
+    backColour: '&H96000000',
+    borderStyle: 3,
+    outline: 8,
+    shadow: 0,
+    bold: 0,
+    popAnimation: false,
+  },
+});
+
+export const TRANSITION_TYPES = Object.freeze([
+  { id: 'fade', label: '淡入淡出（推荐）' },
+  { id: 'wipeleft', label: '向左擦除' },
+  { id: 'slideleft', label: '流畅左滑' },
+  { id: 'smoothleft', label: '柔光切换' },
+  { id: 'none', label: '硬切（无转场）' },
+]);
+
+const VALID_TRANSITIONS = new Set(TRANSITION_TYPES.map((t) => t.id));
+
+export const DEFAULT_POST_PRODUCTION = Object.freeze({
+  subtitlesEnabled: true,
+  subtitleStyle: 'commerce_pop',
+  badgeEnabled: true,
+  badgeText: '',
+  priceTag: '',
+  transition: 'fade',
+  transitionDuration: 0.35,
+  bgmDucking: true,
+  coverCardEnabled: true,
+  coverTitle: '',
+});
+
+export function normalizePostProduction(input = null) {
+  const raw = input && typeof input === 'object' ? input : {};
+  const styleId = typeof raw.subtitleStyle === 'string' && SUBTITLE_STYLES[raw.subtitleStyle]
+    ? raw.subtitleStyle
+    : DEFAULT_POST_PRODUCTION.subtitleStyle;
+  const transition = typeof raw.transition === 'string' && VALID_TRANSITIONS.has(raw.transition)
+    ? raw.transition
+    : DEFAULT_POST_PRODUCTION.transition;
+  const tdNum = Number(raw.transitionDuration);
+  const transitionDuration = Number.isFinite(tdNum) && tdNum >= 0.15 && tdNum <= 1.0
+    ? Number(tdNum.toFixed(2))
+    : DEFAULT_POST_PRODUCTION.transitionDuration;
+
+  return {
+    subtitlesEnabled: raw.subtitlesEnabled !== undefined ? Boolean(raw.subtitlesEnabled) : DEFAULT_POST_PRODUCTION.subtitlesEnabled,
+    subtitleStyle: styleId,
+    badgeEnabled: raw.badgeEnabled !== undefined ? Boolean(raw.badgeEnabled) : DEFAULT_POST_PRODUCTION.badgeEnabled,
+    badgeText: String(raw.badgeText ?? '').trim().slice(0, 28),
+    priceTag: String(raw.priceTag ?? '').trim().slice(0, 18),
+    transition,
+    transitionDuration,
+    bgmDucking: raw.bgmDucking !== undefined ? Boolean(raw.bgmDucking) : DEFAULT_POST_PRODUCTION.bgmDucking,
+    coverCardEnabled: raw.coverCardEnabled !== undefined ? Boolean(raw.coverCardEnabled) : DEFAULT_POST_PRODUCTION.coverCardEnabled,
+    coverTitle: String(raw.coverTitle ?? '').trim().slice(0, 32),
+  };
+}
+
+/** 跨平台探测系统中文字体名称（用于 ASS Style Fontname）。 */
+let cachedCjkFont = undefined;
+export function detectCjkFont() {
+  if (cachedCjkFont !== undefined) return cachedCjkFont;
+  const candidates = [
+    // Linux
+    { file: '/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc', name: 'Noto Sans CJK SC' },
+    { file: '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc', name: 'Noto Sans CJK SC' },
+    { file: '/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc', name: 'Noto Sans CJK SC' },
+    { file: '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc', name: 'WenQuanYi Zen Hei' },
+    { file: '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc', name: 'WenQuanYi Micro Hei' },
+    { file: '/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf', name: 'Droid Sans Fallback' },
+    // macOS
+    { file: '/System/Library/Fonts/PingFang.ttc', name: 'PingFang SC' },
+    { file: '/System/Library/Fonts/STHeiti Medium.ttc', name: 'Heiti SC' },
+    { file: '/System/Library/Fonts/Hiragino Sans GB.ttc', name: 'Hiragino Sans GB' },
+    // Windows
+    { file: 'C:\\Windows\\Fonts\\msyhbd.ttc', name: 'Microsoft YaHei' },
+    { file: 'C:\\Windows\\Fonts\\msyh.ttc', name: 'Microsoft YaHei' },
+    { file: 'C:\\Windows\\Fonts\\simhei.ttf', name: 'SimHei' },
+  ];
+  for (const item of candidates) {
+    try {
+      if (existsSync(item.file)) {
+        cachedCjkFont = item;
+        return item;
+      }
+    } catch {
+      // ignore fs access error
+    }
+  }
+  cachedCjkFont = { file: null, name: 'Sans' };
+  return cachedCjkFont;
+}
+
+export function escapeAssText(text) {
+  return String(text ?? '')
+    .replace(/\\/g, '\\\\')
+    .replace(/\{/g, '\\{')
+    .replace(/\}/g, '\\}')
+    .replace(/\r?\n/g, '\\N');
+}
+
+export function formatAssTime(seconds) {
+  const safe = Math.max(0, Number(seconds) || 0);
+  const totalCs = Math.round(safe * 100);
+  const cs = totalCs % 100;
+  const totalSec = Math.floor(totalCs / 100);
+  const sec = totalSec % 60;
+  const totalMin = Math.floor(totalSec / 60);
+  const min = totalMin % 60;
+  const hr = Math.floor(totalMin / 60);
+  const pad2 = (n) => String(n).padStart(2, '0');
+  return `${hr}:${pad2(min)}:${pad2(sec)}.${pad2(cs)}`;
+}
+
+/** 按中文标点与单行最大字数切分短句，保证每条字幕 1 行或 2 行清晰易读。 */
+export function splitCaptionSegments(text, maxCharsPerCue = 14) {
+  const cleaned = String(text ?? '')
+    .replace(/\s+/g, ' ')
+    .replace(/[""「」『』【】]/g, '')
+    .trim();
+  if (!cleaned) return [];
+
+  const rawParts = cleaned
+    .split(/(?<=[。！？!?；;，,、])/u)
+    .map((s) => s.replace(/^[，,、。！？!?；;\s]+|[，,、。；;\s]+$/gu, '').trim())
+    .filter(Boolean);
+
+  const segments = [];
+  for (const part of rawParts) {
+    if (part.length <= maxCharsPerCue) {
+      if (segments.length && segments[segments.length - 1].length + part.length + 1 <= maxCharsPerCue) {
+        segments[segments.length - 1] = `${segments[segments.length - 1]} ${part}`;
+      } else {
+        segments.push(part);
+      }
+      continue;
+    }
+    // 过长子句按 maxCharsPerCue 均匀切分
+    const chunks = Math.ceil(part.length / maxCharsPerCue);
+    const chunkLen = Math.ceil(part.length / chunks);
+    for (let i = 0; i < part.length; i += chunkLen) {
+      const slice = part.slice(i, i + chunkLen).trim();
+      if (slice) segments.push(slice);
+    }
+  }
+  return segments;
+}
+
+const PROMO_KEYWORD_RE = /(¥\s?\d+(?:\.\d+)?|\d+(?:\.\d+)?\s?(?:元|块|折|%|秒|小时|天|瓶|盒|件)|限时|直降|立减|包邮|买一送一|买\d+送\d+|同款|小黄车|左下角|必冲|闭眼冲|真香|性价比)/g;
+
+/** 提取项目中的价格与核心卖点关键词，用于字幕高亮与角标自动推导。 */
+export function extractCommerceHighlights(project = {}) {
+  const sellingPoints = Array.isArray(project.sellingPoints)
+    ? project.sellingPoints.map((s) => String(s ?? '').trim()).filter(Boolean)
+    : [];
+  const shortPoints = sellingPoints
+    .map((s) => s.replace(/[，。！？、]/g, '').trim())
+    .filter((s) => s.length >= 2 && s.length <= 8);
+
+  // 自动从卖点、钩子、口播中抓取价格
+  const textPool = [
+    ...sellingPoints,
+    ...(Array.isArray(project.hooks) ? project.hooks : []),
+    ...(Array.isArray(project.shots) ? project.shots.map((s) => s?.voiceover || '') : []),
+  ].join(' ');
+  const priceMatch = textPool.match(/(?:¥|￥)\s?\d+(?:\.\d+)?|\d+(?:\.\d+)?\s?(?:元|块)/);
+  const autoPriceTag = priceMatch ? priceMatch[0].replace(/\s+/g, '') : '';
+  const autoBadgeText = sellingPoints[0]?.slice(0, 14) || String(project.productName ?? '').trim().slice(0, 14) || '';
+
+  return {
+    keywords: Array.from(new Set(shortPoints)).slice(0, 6),
+    autoPriceTag,
+    autoBadgeText,
+  };
+}
+
+/** 将字幕中的价格/促销词/核心卖点包裹为 ASS 颜色高亮标签。 */
+export function highlightAssKeywords(text, keywords = [], highlightColour = '&H0000D4FF') {
+  const escaped = escapeAssText(text);
+  const hlStart = `{\\c${highlightColour}}`;
+  const hlEnd = '{\\r}';
+
+  // 先匹配促销/数字关键词，再匹配用户卖点关键词
+  const extraEscaped = keywords
+    .filter((kw) => kw && kw.length >= 2)
+    .map((kw) => escapeAssText(kw).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+
+  const pattern = extraEscaped.length
+    ? new RegExp(`(${PROMO_KEYWORD_RE.source}|${extraEscaped.join('|')})`, 'g')
+    : PROMO_KEYWORD_RE;
+
+  return escaped.replace(pattern, (m) => `${hlStart}${m}${hlEnd}`);
+}
+
+/**
+ * 根据项目分镜与总时长生成带起止时间戳的字幕序列。
+ * - 多镜模式按 `shotDurations` 精确对齐每镜时间窗口（并扣除 xfade 重叠时长）；
+ * - 单镜模式按每句字数比例铺满 `totalDuration`。
+ */
+export function buildSubtitleCues(project = {}, { totalDuration = 0, shotDurations = [], transitionDuration = 0 } = {}) {
+  const shots = Array.isArray(project.shots) ? project.shots : [];
+  const cues = [];
+  const td = Math.max(0, Number(transitionDuration) || 0);
+
+  if (Array.isArray(shotDurations) && shotDurations.length > 0 && shots.length > 0) {
+    let cursor = 0;
+    const count = Math.min(shots.length, shotDurations.length);
+    for (let i = 0; i < count; i += 1) {
+      const shot = shots[i];
+      const dur = Math.max(0.5, Number(shotDurations[i]) || Number(shot?.seconds) || 3);
+      const startWin = i === 0 ? 0 : Math.max(0, cursor - td);
+      const endWin = startWin + dur;
+      const text = String(shot?.voiceover || shot?.onScreenText || '').trim();
+      const segs = splitCaptionSegments(text, 14);
+      if (segs.length) {
+        const totalChars = segs.reduce((sum, s) => sum + Math.max(1, s.length), 0);
+        let segCursor = startWin + 0.08;
+        const usable = Math.max(0.4, dur - 0.16);
+        segs.forEach((seg, idx) => {
+          const share = usable * (Math.max(1, seg.length) / totalChars);
+          const segEnd = idx === segs.length - 1 ? Math.max(segCursor + 0.35, endWin - 0.08) : segCursor + share;
+          cues.push({
+            start: Number(segCursor.toFixed(2)),
+            end: Number(segEnd.toFixed(2)),
+            text: seg,
+            shotIndex: i,
+          });
+          segCursor = segEnd;
+        });
+      }
+      cursor = endWin;
+    }
+    return cues;
+  }
+
+  // 单镜或实拍拼接：合并全稿口播，按字数比例分配到 [0.15, totalDuration - 0.15]
+  const fullText = shots
+    .map((s) => String(s?.voiceover || s?.onScreenText || '').trim())
+    .filter(Boolean)
+    .join('，');
+  const segs = splitCaptionSegments(fullText, 14);
+  if (!segs.length) return [];
+
+  const duration = Math.max(2, Number(totalDuration) || Number(project.duration) || 8);
+  const totalChars = segs.reduce((sum, s) => sum + Math.max(1, s.length), 0);
+  let cursor = 0.15;
+  const usable = Math.max(1.2, duration - 0.3);
+  segs.forEach((seg, idx) => {
+    const share = usable * (Math.max(1, seg.length) / totalChars);
+    const end = idx === segs.length - 1 ? Math.max(cursor + 0.4, duration - 0.12) : cursor + share;
+    cues.push({
+      start: Number(cursor.toFixed(2)),
+      end: Number(end.toFixed(2)),
+      text: seg,
+      shotIndex: 0,
+    });
+    cursor = end;
+  });
+  return cues;
+}
+
+/**
+ * 生成完整 ASS 字幕脚本（同时承载底部口播字幕 + 顶部卖点/价格角标）。
+ */
+export function generateAssDocument({
+  project = {},
+  postProduction = DEFAULT_POST_PRODUCTION,
+  cues = [],
+  width = 720,
+  height = 1280,
+  totalDuration = 10,
+  fontName = '',
+} = {}) {
+  const cfg = normalizePostProduction(postProduction);
+  const styleDef = SUBTITLE_STYLES[cfg.subtitleStyle] ?? SUBTITLE_STYLES.commerce_pop;
+  const resolvedFont = fontName || detectCjkFont().name || 'Sans';
+  const highlights = extractCommerceHighlights(project);
+
+  const isPortrait = height >= width;
+  const subFontSize = isPortrait ? Math.round(width * 0.058) : Math.round(height * 0.062);
+  const badgeFontSize = isPortrait ? Math.round(width * 0.036) : Math.round(height * 0.042);
+  const priceFontSize = isPortrait ? Math.round(width * 0.042) : Math.round(height * 0.048);
+  // 竖屏留出抖音/快手底部小黄车与文案安全区（约 19% 高度），横屏留 10%
+  const marginV = isPortrait ? Math.round(height * 0.19) : Math.round(height * 0.1);
+  const sideMargin = Math.round(width * 0.07);
+  const topMargin = isPortrait ? Math.round(height * 0.085) : Math.round(height * 0.055);
+
+  const header = [
+    '[Script Info]',
+    'ScriptType: v4.00+',
+    'WrapStyle: 2',
+    'ScaledBorderAndShadow: yes',
+    `PlayResX: ${width}`,
+    `PlayResY: ${height}`,
+    '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    `Style: Subtitle,${resolvedFont},${subFontSize},${styleDef.primaryColour},&H000000FF,${styleDef.outlineColour},${styleDef.backColour},${styleDef.bold},0,0,0,100,100,1,0,${styleDef.borderStyle},${styleDef.outline},${styleDef.shadow},2,${sideMargin},${sideMargin},${marginV},1`,
+    `Style: Badge,${resolvedFont},${badgeFontSize},&H00FFFFFF,&H000000FF,&HAA181818,&HAA181818,-1,0,0,0,100,100,1,0,3,10,0,7,${sideMargin},${sideMargin},${topMargin},1`,
+    `Style: Price,${resolvedFont},${priceFontSize},&H00FFFFFF,&H000000FF,&HCC2E3BFF,&HCC2E3BFF,-1,0,0,0,100,100,1,0,3,11,0,9,${sideMargin},${sideMargin},${topMargin},1`,
+    '',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+  ];
+
+  const events = [];
+  const endAll = formatAssTime(Math.max(1, Number(totalDuration) || 10));
+
+  if (cfg.badgeEnabled) {
+    const badgeText = cfg.badgeText || highlights.autoBadgeText;
+    const priceTag = cfg.priceTag || highlights.autoPriceTag;
+    if (badgeText) {
+      events.push(`Dialogue: 2,0:00:00.20,${endAll},Badge,,0,0,0,,{\\fad(220,220)}✦ ${escapeAssText(badgeText)}`);
+    }
+    if (priceTag) {
+      events.push(`Dialogue: 2,0:00:00.35,${endAll},Price,,0,0,0,,{\\fad(220,220)}${escapeAssText(priceTag)}`);
+    }
+  }
+
+  if (cfg.subtitlesEnabled && Array.isArray(cues) && cues.length > 0) {
+    const animTag = styleDef.popAnimation ? '{\\fscx108\\fscy108\\t(0,110,\\fscx100\\fscy100)}' : '';
+    for (const cue of cues) {
+      if (!cue?.text) continue;
+      const styled = highlightAssKeywords(cue.text, highlights.keywords, styleDef.highlightColour);
+      events.push(
+        `Dialogue: 1,${formatAssTime(cue.start)},${formatAssTime(cue.end)},Subtitle,,0,0,0,,${animTag}${styled}`,
+      );
+    }
+  }
+
+  if (!events.length) return '';
+  return `${header.join('\n')}\n${events.join('\n')}\n`;
+}
+
+/**
+ * 生成带货爆款封面卡 ASS 叠加脚本（用于单帧封面烧录大字标题 + 卖点角标）。
+ */
+export function generateCoverCardAss({
+  project = {},
+  postProduction = DEFAULT_POST_PRODUCTION,
+  width = 720,
+  height = 1280,
+  fontName = '',
+} = {}) {
+  const cfg = normalizePostProduction(postProduction);
+  const resolvedFont = fontName || detectCjkFont().name || 'Sans';
+  const highlights = extractCommerceHighlights(project);
+
+  const selectedHook = Array.isArray(project.hooks)
+    ? String(project.hooks[project.selectedHookIndex || 0] ?? '').replace(/^[^：]+：\s*"?|"?$/g, '').trim()
+    : '';
+  const rawTitle = cfg.coverTitle || selectedHook || String(project.productName || '爆款好物推荐').trim();
+  const titleLines = splitCaptionSegments(rawTitle, 10).slice(0, 2);
+  const titleText = titleLines.length ? titleLines.map(escapeAssText).join('\\N') : escapeAssText(rawTitle.slice(0, 18));
+  const badgeText = cfg.badgeText || highlights.autoBadgeText;
+  const priceTag = cfg.priceTag || highlights.autoPriceTag;
+
+  const isPortrait = height >= width;
+  const titleSize = isPortrait ? Math.round(width * 0.085) : Math.round(height * 0.095);
+  const badgeSize = isPortrait ? Math.round(width * 0.042) : Math.round(height * 0.05);
+  const marginH = Math.round(width * 0.07);
+  const bottomMargin = isPortrait ? Math.round(height * 0.14) : Math.round(height * 0.1);
+  const topMargin = isPortrait ? Math.round(height * 0.08) : Math.round(height * 0.06);
+
+  const lines = [
+    '[Script Info]',
+    'ScriptType: v4.00+',
+    'WrapStyle: 2',
+    'ScaledBorderAndShadow: yes',
+    `PlayResX: ${width}`,
+    `PlayResY: ${height}`,
+    '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    `Style: CoverTitle,${resolvedFont},${titleSize},&H0000E5FF,&H000000FF,&H00000000,&HB0000000,-1,0,0,0,100,100,2,0,1,6,3,2,${marginH},${marginH},${bottomMargin},1`,
+    `Style: CoverBadge,${resolvedFont},${badgeSize},&H00FFFFFF,&H000000FF,&HDD2E3BFF,&HDD2E3BFF,-1,0,0,0,100,100,1,0,3,12,0,7,${marginH},${marginH},${topMargin},1`,
+    `Style: CoverPrice,${resolvedFont},${badgeSize},&H00000000,&H000000FF,&HEE00D4FF,&HEE00D4FF,-1,0,0,0,100,100,1,0,3,12,0,9,${marginH},${marginH},${topMargin},1`,
+    '',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+    `Dialogue: 2,0:00:00.00,0:00:05.00,CoverTitle,,0,0,0,,${titleText}`,
+  ];
+  if (badgeText) {
+    lines.push(`Dialogue: 2,0:00:00.00,0:00:05.00,CoverBadge,,0,0,0,,🔥 ${escapeAssText(badgeText)}`);
+  }
+  if (priceTag) {
+    lines.push(`Dialogue: 2,0:00:00.00,0:00:05.00,CoverPrice,,0,0,0,,${escapeAssText(priceTag)}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
