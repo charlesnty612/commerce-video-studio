@@ -80,6 +80,53 @@ export function renderWorks(root) {
         `}
       </div>
 
+      <div class="card" style="margin-bottom:16px;" id="analyticsPanelCard">
+        <div class="card-title">
+          <span>📊 爆款复盘排行榜与转化洞察（v2.9）</span>
+          <button class="btn btn-sm" id="refreshAnalyticsBtn" ${state.busyAction === 'analytics' ? 'disabled' : ''}>
+            ${state.busyAction === 'analytics' ? '分析中...' : '🔄 刷新复盘看板'}
+          </button>
+        </div>
+        ${state.analyticsSummary ? `
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin-bottom:10px;">
+            <div class="clip-row" style="flex-direction:column;align-items:flex-start;padding:8px 10px;">
+              <div class="clip-sub">已回填 / 总作品</div>
+              <div class="clip-name">${esc(state.analyticsSummary.trackedCount)} / ${esc(state.analyticsSummary.totalProjects)}</div>
+            </div>
+            <div class="clip-row" style="flex-direction:column;align-items:flex-start;padding:8px 10px;">
+              <div class="clip-sub">平均 3 秒留存</div>
+              <div class="clip-name">${esc(state.analyticsSummary.avgRetention3s)}%</div>
+            </div>
+            <div class="clip-row" style="flex-direction:column;align-items:flex-start;padding:8px 10px;">
+              <div class="clip-sub">平均 CTR</div>
+              <div class="clip-name">${esc(state.analyticsSummary.avgCtr)}%</div>
+            </div>
+            <div class="clip-row" style="flex-direction:column;align-items:flex-start;padding:8px 10px;">
+              <div class="clip-sub">累计成交单量</div>
+              <div class="clip-name">${esc(state.analyticsSummary.totalOrders)}</div>
+            </div>
+          </div>
+          ${(state.analyticsSummary.leaderboard || []).length ? `
+            <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px;">
+              ${state.analyticsSummary.leaderboard.slice(0, 5).map((item, i) => `
+                <div class="clip-row" style="justify-content:space-between;align-items:center;gap:8px;">
+                  <div style="min-width:0;flex:1;">
+                    <div class="clip-name">#${i + 1} ${esc(item.title)} <span class="mini-chip">${esc(item.score)} 分</span></div>
+                    <div class="clip-sub">${esc(item.sceneName)} · 3秒留存 ${esc(item.retention3s)}% · CTR ${esc(item.ctr)}% · 成交 ${esc(item.orders)}</div>
+                  </div>
+                  <button class="btn btn-sm" data-open-proj="${esc(item.projectId)}">查看</button>
+                </div>
+              `).join('')}
+            </div>
+          ` : ''}
+          <div style="display:flex;flex-direction:column;gap:4px;">
+            ${(state.analyticsSummary.insights || []).map((tip) => `<div class="section-sub" style="margin:0;font-size:12px;">💡 ${esc(tip)}</div>`).join('')}
+          </div>
+        ` : `
+          <div class="section-sub" style="margin:0;">点击「刷新复盘看板」汇总全作品库的投流综合分排行榜、分场景转化表现与爆款复刻建议。</div>
+        `}
+      </div>
+
       <div class="card" style="margin-bottom:16px;" id="storagePanelCard">
         <div class="card-title">
           <span>🧹 本地媒体存储管理（v2.7）</span>
@@ -392,6 +439,22 @@ export function renderWorks(root) {
         toast(err.message, 'error');
       }
     });
+  });
+
+  document.getElementById('refreshAnalyticsBtn')?.addEventListener('click', async () => {
+    if (state.busyAction) return;
+    state.busyAction = 'analytics';
+    render();
+    try {
+      const data = await apiFetch('/api/analytics/summary');
+      state.analyticsSummary = data.summary || null;
+      toast('爆款复盘看板已更新', 'success');
+    } catch (err) {
+      toast('读取复盘数据失败：' + err.message, 'error');
+    } finally {
+      state.busyAction = '';
+      render();
+    }
   });
 
   document.getElementById('refreshStorageBtn')?.addEventListener('click', async () => {
