@@ -1971,6 +1971,11 @@ test('11. Phase 3: reusable asset library, multi-image vision analysis & platfor
   const channelsFixed = autoFixComplianceText(channelsText, rules, { platform: 'channels' });
   assert.equal(checkComplianceText(channelsFixed, rules, { platform: 'channels' }).passed, true);
 
+  // P1 non-contradiction: global redirect fix under xiaohongshu must not re-introduce '小黄车'
+  const xhsRedirectFixed = autoFixComplianceText('加微信领福利', rules, { platform: 'xiaohongshu' });
+  assert.ok(!xhsRedirectFixed.includes('小黄车'), `小红书合规修复不应替换为小黄车: ${xhsRedirectFixed}`);
+  assert.equal(checkComplianceText(xhsRedirectFixed, rules, { platform: 'xiaohongshu' }).passed, true);
+
   // 11.2 Full HTTP + MCP integration: multi-image vision + asset library CRUD & apply
   const tempRoot = await mkdtemp(join(tmpdir(), 'cvs-phase3-'));
   const dataDir = join(tempRoot, 'data');
@@ -2124,7 +2129,55 @@ test('11. Phase 3: reusable asset library, multi-image vision analysis & platfor
     assert.equal(applyProdRes.status, 200);
     const { project: projBAfterProd } = await applyProdRes.json();
     assert.equal(projBAfterProd.productName, '冰感防晒衣');
+    assert.ok(projBAfterProd.title.includes('冰感防晒衣'), `套用商品资产应更新项目标题: ${projBAfterProd.title}`);
     assert.equal(projBAfterProd.productMedia.length, 2);
+    assert.notEqual(projBAfterProd.productMedia[0].id, uploadedImgs[0].id, '资产媒体应独立克隆保存');
+
+    // P0 media survival: deleting source Project A must NOT break Asset or Project B's productMedia!
+    const delProjARes = await fetch(`${base}/api/projects/${projA.id}`, { method: 'DELETE' });
+    assert.equal((await delProjARes.json()).ok, true);
+    for (const m of projBAfterProd.productMedia) {
+      const imgRes = await fetch(`${base}${m.url}`);
+      assert.equal(imgRes.status, 200, `源项目删除后，资产/复用项目图片 ${m.url} 必须仍可访问`);
+      assert.ok((await imgRes.arrayBuffer()).byteLength > 100);
+    }
+
+    // Create Project C, apply prodAsset again after Project A deletion, and verify still readable
+    const pCRes = await fetch(`${base}/api/projects`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sceneId: 'apparel' }),
+    });
+    const { project: projC } = await pCRes.json();
+    await fetch(`${base}/api/projects/${projC.id}/apply-asset`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ assetId: prodAsset.id }),
+    });
+    const imgCRes = await fetch(`${base}${prodAsset.payload.productMedia[0].url}`);
+    assert.equal(imgCRes.status, 200);
+
+    // P2 model asset appearanceNotes roundtrip + compileVideoPrompt integration
+    const saveModelMcp = await mcp('tools/call', {
+      name: 'commerce_save_asset',
+      arguments: {
+        type: 'model',
+        name: '干练职场女主播',
+        voiceId: 'female-tianmei',
+        voiceEmotion: 'happy',
+        appearanceNotes: '25岁短发干练职场女生，米白色西装外套',
+      },
+    });
+    assert.ok(!saveModelMcp.result.isError);
+    const modelAssetId = saveModelMcp.result.structuredContent.asset.id;
+    const applyModelMcp = await mcp('tools/call', {
+      name: 'commerce_apply_asset',
+      arguments: { projectId: projB.id, assetId: modelAssetId },
+    });
+    assert.ok(!applyModelMcp.result.isError);
+    const projBAfterModel = applyModelMcp.result.structuredContent.project;
+    assert.equal(projBAfterModel.modelAppearanceNotes, '25岁短发干练职场女生，米白色西装外套');
+    assert.ok(compileVideoPrompt({ project: projBAfterModel }).includes('25岁短发干练职场女生'));
 
     const applyBrandMcp = await mcp('tools/call', {
       name: 'commerce_apply_asset',
@@ -2142,9 +2195,11 @@ test('11. Phase 3: reusable asset library, multi-image vision analysis & platfor
     assert.equal(compMcp.result.structuredContent.passed, false);
     assert.equal(compMcp.result.structuredContent.platform, 'xiaohongshu');
 
-    // Delete asset via REST
+    // Delete asset via REST: Project B & Project C media must STILL remain accessible (protectedIds!)
     const delRes = await fetch(`${base}/api/assets/${prodAsset.id}`, { method: 'DELETE' });
     assert.equal((await delRes.json()).ok, true);
+    const surviveAfterAssetDel = await fetch(`${base}${projBAfterProd.productMedia[0].url}`);
+    assert.equal(surviveAfterAssetDel.status, 200, '删除资产后仍被项目引用的图片文件不应被误删');
   } finally {
     await handle.dispose();
     mockCdn.close();

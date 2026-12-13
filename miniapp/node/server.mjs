@@ -344,8 +344,7 @@ export async function start(context) {
         return sendJson(res, 200, { project });
       }
       if (req.method === 'DELETE') {
-        const ok = await store.deleteProject(id);
-        if (ok) await mediaStore.deleteByProject(id).catch(() => {});
+        const ok = await pipeline.deleteProject(id);
         return sendJson(res, 200, { ok });
       }
     }

@@ -94,7 +94,7 @@
     "category": "站外导流敏感词",
     "severity": "high",
     "reason": "抖音/小红书/视频号严禁短视频内硬性导流站外联系方式。",
-    "suggestion": "看左下角小黄车 / 点击商品卡了解详情",
+    "suggestion": "点击商品卡了解详情 / 看看主页商品橱窗",
     "platforms": [
       "all"
     ]

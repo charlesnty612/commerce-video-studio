@@ -925,8 +925,10 @@ function renderStep1(container, proj) {
                 ${(state.assets || []).map((a) => `<option value="${esc(a.id)}">[${a.type === 'product' ? '商品' : a.type === 'model' ? '人设' : '品牌'}] ${esc(a.name)}</option>`).join('')}
               </select>
               <button class="btn btn-sm" id="applyAssetBtn">套用资产</button>
-              <button class="btn btn-sm" id="saveProductAssetBtn">💾 存为商品资产</button>
-              <button class="btn btn-sm" id="saveBrandAssetBtn">🎨 存为品牌规范</button>
+              <button class="btn btn-sm" id="deleteAssetBtn" title="删除当前选中资产">🗑️</button>
+              <button class="btn btn-sm" id="saveProductAssetBtn">💾 存为商品</button>
+              <button class="btn btn-sm" id="saveModelAssetBtn">👤 存为人设</button>
+              <button class="btn btn-sm" id="saveBrandAssetBtn">🎨 存为品牌</button>
             </div>
           </div>
 
@@ -1084,13 +1086,32 @@ function renderStep1(container, proj) {
       toast(err.message, 'error');
     }
   });
+  document.getElementById('deleteAssetBtn')?.addEventListener('click', async () => {
+    const assetId = document.getElementById('assetApplySelect')?.value;
+    if (!assetId) return toast('请先选择要删除的资产', 'error');
+    try {
+      await apiFetch(`/api/assets/${assetId}`, { method: 'DELETE' });
+      state.assets = (state.assets || []).filter((a) => a.id !== assetId);
+      toast('已从资产库移除');
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
   const saveQuickAsset = async (type, label) => {
     try {
-      await persistCurrentProject(collectInputs());
+      const inputs = collectInputs();
+      await persistCurrentProject(inputs);
+      const pName = inputs.productName || proj.productName || '';
+      const name = type === 'brand'
+        ? `${pName ? `${pName} · ` : ''}品牌规范`
+        : type === 'model'
+          ? `${proj.style || '自然种草'} · 出镜人设`
+          : (pName || '未命名商品资产');
       const data = await apiFetch('/api/assets', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ type, projectId: proj.id }),
+        body: JSON.stringify({ type, name, projectId: proj.id }),
       });
       if (data?.asset) {
         state.assets = [data.asset, ...(state.assets || []).filter((a) => a.id !== data.asset.id)];
@@ -1102,6 +1123,7 @@ function renderStep1(container, proj) {
     }
   };
   document.getElementById('saveProductAssetBtn')?.addEventListener('click', () => saveQuickAsset('product', '商品资产'));
+  document.getElementById('saveModelAssetBtn')?.addEventListener('click', () => saveQuickAsset('model', '出镜人设'));
   document.getElementById('saveBrandAssetBtn')?.addEventListener('click', () => saveQuickAsset('brand', '品牌规范'));
   container.querySelectorAll('[data-tier]').forEach((card) => {
     card.addEventListener('click', async () => {
@@ -2141,6 +2163,15 @@ function connectEvents() {
       render();
     } else if (state.tab === 'works') {
       render();
+    }
+  });
+  es.addEventListener('assets.updated', (e) => {
+    const payload = JSON.parse(e.data);
+    if (Array.isArray(payload.assets)) {
+      state.assets = payload.assets;
+      if (state.tab === 'workspace' && state.step === 1 && !isEditingWorkspaceForm()) {
+        render();
+      }
     }
   });
 }
