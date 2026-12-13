@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { access, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +11,13 @@ import { decodeHostConnectorValue } from '../miniapp/node/host-connector-value.m
 import { createUploadSignal } from '../miniapp/node/provider-upload.mjs';
 import { createMediaStore } from '../miniapp/node/media-store.mjs';
 import { createStore } from '../miniapp/node/store.mjs';
-import { buildUnderstandCompressionArgs, understandingPlan } from '../miniapp/node/ffmpeg.mjs';
+import {
+  buildUnderstandCompressionArgs,
+  canApplyXfade,
+  createFfmpeg,
+  escapeFilterPath,
+  understandingPlan,
+} from '../miniapp/node/ffmpeg.mjs';
 import { autoFixComplianceText, checkComplianceText, loadComplianceRules } from '../miniapp/node/compliance.mjs';
 import {
   buildCreativePitches,
@@ -25,6 +31,15 @@ import {
 } from '../miniapp/node/creative-engine.mjs';
 import { start } from '../miniapp/node/server.mjs';
 import { isJobPollExpired } from '../miniapp/node/pipeline.mjs';
+import {
+  buildSubtitleCues,
+  extractCommerceHighlights,
+  generateAssDocument,
+  generateCoverCardAss,
+  highlightAssKeywords,
+  normalizePostProduction,
+  splitCaptionSegments,
+} from '../miniapp/node/post-production.mjs';
 
 const PLUGIN_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -1507,5 +1522,163 @@ test('8. Review fixes: atomic media-store + GC, orphaned running recovery, 409 c
     await handle.dispose();
     mockCdn.close();
     await rm(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 120 }).catch(() => {});
+  }
+});
+
+
+test('9. Phase 1 Commercial Post-Production: ASS subtitles, badges, xfade transitions, BGM ducking & cover card', async () => {
+  // 9.1 Pure unit tests for post-production.mjs
+  const norm = normalizePostProduction({
+    subtitleStyle: 'yellow_stroke',
+    transition: 'wipeleft',
+    transitionDuration: 0.4,
+    badgeText: '限时买一送一',
+    priceTag: '¥89',
+    bgmDucking: true,
+    coverCardEnabled: true,
+  });
+  assert.equal(norm.subtitleStyle, 'yellow_stroke');
+  assert.equal(norm.transition, 'wipeleft');
+  assert.equal(norm.transitionDuration, 0.4);
+  assert.equal(norm.badgeText, '限时买一送一');
+  assert.equal(norm.priceTag, '¥89');
+
+  const fallbackNorm = normalizePostProduction({ subtitleStyle: 'invalid_style', transition: 'bad_tx', transitionDuration: 99 });
+  assert.equal(fallbackNorm.subtitleStyle, 'commerce_pop');
+  assert.equal(fallbackNorm.transition, 'fade');
+  assert.equal(fallbackNorm.transitionDuration, 0.35);
+
+  const segs = splitCaptionSegments('姐妹们快看！这款防晒霜限时直降¥89，清爽不黏腻，出门3秒成膜！', 14);
+  assert.ok(segs.length >= 2 && segs.every((s) => s.length <= 16), `字幕切分应控制在短句内: ${JSON.stringify(segs)}`);
+
+  const mockProject = {
+    productName: '清透防晒乳',
+    sellingPoints: ['3秒成膜', '限时¥89包邮'],
+    hooks: ['痛点反问：夏天涂防晒总是搓泥闷痘？'],
+    selectedHookIndex: 0,
+    ratio: '9:16',
+    duration: 6,
+    shots: [
+      { id: 's1', order: 1, seconds: 2, voiceover: '夏天涂防晒总是搓泥？试试这款清透防晒乳！', onScreenText: '3秒成膜' },
+      { id: 's2', order: 2, seconds: 2, voiceover: '限时¥89包邮到手，闭眼冲！', onScreenText: '限时¥89' },
+    ],
+  };
+
+  const hl = extractCommerceHighlights(mockProject);
+  assert.equal(hl.autoPriceTag, '¥89');
+  assert.ok(hl.autoBadgeText.includes('3秒成膜'));
+
+  const cues = buildSubtitleCues(mockProject, { shotDurations: [2, 2], transitionDuration: 0.35 });
+  assert.ok(cues.length >= 2);
+  assert.ok(cues[0].start >= 0 && cues[0].end > cues[0].start);
+
+  const assDoc = generateAssDocument({
+    project: mockProject,
+    postProduction: norm,
+    cues,
+    width: 720,
+    height: 1280,
+    totalDuration: 3.65,
+  });
+  assert.ok(assDoc.includes('[V4+ Styles]') && assDoc.includes('Style: Subtitle,'));
+  assert.ok(assDoc.includes('Style: Badge,') && assDoc.includes('Style: Price,'));
+  assert.ok(assDoc.includes('&H26181818') && assDoc.includes('&H182E3BFF'), 'ASS 角标应使用高不透明度底框');
+  assert.ok(!assDoc.includes('&HAA181818') && !assDoc.includes('&HCC2E3BFF'), '不应使用反转透明度 Alpha');
+  assert.ok(assDoc.includes('限时买一送一') && assDoc.includes('¥89'));
+  assert.ok(assDoc.includes('{\\c&H'), '应包含关键词高亮标签');
+  assert.ok(!assDoc.includes('{\\r}'), '高亮结束不应重置整句缩放动画');
+
+  const hlLine = highlightAssKeywords('限时¥89包邮', ['包邮'], '&H0000D4FF', '&H00FFFFFF');
+  assert.ok(hlLine.includes('{\\c&H00FFFFFF}') && !hlLine.includes('{\\r}'));
+
+  const coverAss = generateCoverCardAss({ project: mockProject, postProduction: norm, width: 720, height: 1280 });
+  assert.ok(coverAss.includes('Style: CoverTitle,') && coverAss.includes('Style: CoverBadge,'));
+  assert.ok(coverAss.includes('&H142E3BFF') && coverAss.includes('&H0D00D4FF'));
+  assert.ok(!coverAss.includes('&HDD2E3BFF') && !coverAss.includes('&HEE00D4FF'));
+
+  assert.equal(canApplyXfade({ clipDurations: [0.5, 0.5], transition: 'fade', transitionDuration: 0.35, hasXfade: true }), false);
+  assert.equal(canApplyXfade({ clipDurations: [2, 2], transition: 'fade', transitionDuration: 0.35, hasXfade: true }), true);
+  assert.equal(escapeFilterPath("C:\\Users\\O'Brien\\sub.ass"), "C\\:/Users/O'\\\\\\''Brien/sub.ass");
+
+  // 9.2 Real FFmpeg integration: ASS burn-in + sidechaincompress ducking + xfade + cover card
+  const ff = createFfmpeg();
+  const avail = await ff.checkAvailable();
+  if (!avail.available) return;
+
+  const caps = await ff.checkCapabilities();
+  const tmpDir = await mkdtemp(join(tmpdir(), 'cvs-phase1-'));
+  try {
+    const clip1 = join(tmpDir, 'clip1.mp4');
+    const clip2 = join(tmpDir, 'clip2.mp4');
+    const voiceWav = join(tmpDir, 'voice.wav');
+    const bgmWav = join(tmpDir, 'bgm.wav');
+    const assFile = join(tmpDir, 'sub.ass');
+    const coverAssFile = join(tmpDir, 'cover.ass');
+    const muxOut = join(tmpDir, 'mux_out.mp4');
+    const multiOut = join(tmpDir, 'multi_out.mp4');
+    const coverOut = join(tmpDir, 'cover.jpg');
+
+    await writeFile(assFile, assDoc, 'utf8');
+    await writeFile(coverAssFile, coverAss, 'utf8');
+
+    // Generate synthetic 2s clips + mono voice + stereo BGM via ffmpeg lavfi
+    const runFf = (ffArgs) => new Promise((resolve, reject) => {
+      const child = spawn('ffmpeg', ffArgs, { shell: false });
+      const errs = [];
+      child.stderr?.on('data', (c) => errs.push(c));
+      child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(Buffer.concat(errs).toString('utf8').slice(-400)))));
+      child.on('error', reject);
+    });
+
+    await Promise.all([
+      runFf(['-y', '-f', 'lavfi', '-i', 'color=c=0x1e293b:s=360x640:r=30:d=2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clip1]),
+      runFf(['-y', '-f', 'lavfi', '-i', 'color=c=0x334155:s=360x640:r=30:d=2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clip2]),
+      runFf(['-y', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=24000:duration=3.5', '-ac', '1', voiceWav]),
+      runFf(['-y', '-f', 'lavfi', '-i', 'sine=frequency=220:sample_rate=44100:duration=4', '-ac', '2', bgmWav]),
+    ]);
+
+    // Single-shot mux with ASS + BGM sidechain ducking (mono voice + stereo bgm!)
+    await ff.muxVideoWithAudio({
+      videoPath: clip1,
+      voicePath: voiceWav,
+      bgmPath: bgmWav,
+      outputPath: muxOut,
+      assPath: assFile,
+      bgmDucking: true,
+    });
+    const muxProbe = await ff.probe(muxOut);
+    assert.ok(muxProbe.bytes > 1000 && muxProbe.hasAudio && muxProbe.duration >= 1.8);
+
+    // Multi-shot assemble with xfade + ASS + BGM sidechain ducking
+    await ff.assembleMultiShotVideo({
+      clipPaths: [clip1, clip2],
+      voicePath: voiceWav,
+      bgmPath: bgmWav,
+      outputPath: multiOut,
+      ratio: '9:16',
+      shotDurations: [2, 2],
+      assPath: assFile,
+      transition: 'fade',
+      transitionDuration: 0.35,
+      bgmDucking: true,
+    });
+    const multiProbe = await ff.probe(multiOut);
+    assert.ok(multiProbe.bytes > 1000 && multiProbe.hasAudio && multiProbe.width === 720 && multiProbe.height === 1280);
+    if (caps.xfade) {
+      // Two 2.0s clips with 0.35s xfade overlap => ~3.65s (and voice is 3.5s with -shortest)
+      assert.ok(multiProbe.duration >= 3.2 && multiProbe.duration <= 3.85, `xfade 拼接时长应反映转场重叠，实际=${multiProbe.duration}`);
+    }
+
+    // Cover card rendering
+    await ff.renderCoverCard({
+      videoPath: multiOut,
+      outputPath: coverOut,
+      assPath: coverAssFile,
+      ratio: '9:16',
+    });
+    const coverStat = await stat(coverOut);
+    assert.ok(coverStat.size > 1000, '封面卡 JPG 应成功生成且非空');
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
   }
 });
