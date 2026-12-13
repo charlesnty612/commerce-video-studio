@@ -168,6 +168,8 @@ test('v2.2 批量矩阵配额预估、HTTP 接口、质检端点与 MCP 批次�
     }
     assert.equal(doneBatch2.completedCount, 2);
     assert.equal(doneBatch2.status, 'completed');
+    const skuProj1 = (await fetch(`${base}/api/projects/${doneBatch2.items[0].projectId}`).then((r) => r.json())).project;
+    assert.deepEqual(skuProj1.sellingPoints, ['显瘦收腰', '雪纺透气']);
 
     const getBatchRpc = await mcp('tools/call', {
       name: 'commerce_get_batch',

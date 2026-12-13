@@ -295,7 +295,7 @@ export function createDeliveryHandlers({
   }
 
   /** v2.1：口播配音试听（不创建生成任务，直接返回临时音频供试听） */
-  async function previewVoiceover({ text = '', voiceId = 'male-qn-qingse', voiceEmotion = 'happy', projectId = null } = {}) {
+  async function previewVoiceover({ text = '', voiceId = 'male-qn-qingse', voiceEmotion = '', emotion = '', projectId = null } = {}) {
     const cleanText = String(text ?? '').trim();
     if (!cleanText) {
       throw Object.assign(new Error('请先输入试听口播台词'), { code: 'INVALID_ARGUMENTS', status: 400 });
@@ -303,7 +303,7 @@ export function createDeliveryHandlers({
     const media = await matrix.synthesizeSpeech({
       text: cleanText.slice(0, 120),
       voiceId: String(voiceId || 'male-qn-qingse').trim(),
-      emotion: String(voiceEmotion || 'happy').trim(),
+      emotion: String(voiceEmotion || emotion || 'happy').trim(),
       projectId: projectId || null,
     });
     return { ok: true, media, audio: media };

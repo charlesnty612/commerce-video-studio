@@ -10,6 +10,16 @@ const TIER_CREDIT_WEIGHT = {
 const ITEM_POLL_MS = 250;
 const ITEM_TIMEOUT_MS = 10 * 60 * 1000;
 
+function normalizeSellingPoints(value) {
+  if (Array.isArray(value)) {
+    return value.map((s) => String(s ?? '').trim()).filter(Boolean);
+  }
+  if (typeof value === 'string') {
+    return value.split(/[、，,\n]+/).map((s) => s.trim()).filter(Boolean);
+  }
+  return [];
+}
+
 export function estimateBatchQuota({ itemCount = 0, tier = 'token_plan', productionMode = 'single', autoGenerate = true } = {}) {
   const count = Math.max(0, Number(itemCount) || 0);
   const weight = TIER_CREDIT_WEIGHT[tier] ?? 1;
@@ -167,9 +177,10 @@ export function createBatchManager({ store, pipeline, emit }) {
     const sourceProject = input.sourceProjectId ? await store.getProject(input.sourceProjectId) : null;
     const baseFields = {
       productName: String(input.productName ?? sourceProject?.productName ?? '').trim(),
-      sellingPoints: Array.isArray(input.sellingPoints) && input.sellingPoints.length
-        ? input.sellingPoints
-        : (sourceProject?.sellingPoints || []),
+      sellingPoints: (() => {
+        const pts = normalizeSellingPoints(input.sellingPoints);
+        return pts.length ? pts : (sourceProject?.sellingPoints || []);
+      })(),
       targetAudience: String(input.targetAudience ?? sourceProject?.targetAudience ?? '').trim(),
       productMedia: Array.isArray(input.productMedia) && input.productMedia.length
         ? input.productMedia
@@ -241,7 +252,7 @@ export function createBatchManager({ store, pipeline, emit }) {
             sceneId: templateSceneId,
             presetId: input.presetId || sourceProject?.presetId || undefined,
             productName: skuName,
-            sellingPoints: Array.isArray(sku.sellingPoints) && sku.sellingPoints.length ? sku.sellingPoints : baseFields.sellingPoints,
+            sellingPoints: (() => { const pts = normalizeSellingPoints(sku.sellingPoints); return pts.length ? pts : baseFields.sellingPoints; })(),
             targetAudience: String(sku.targetAudience || baseFields.targetAudience || '').trim(),
             productMedia: Array.isArray(sku.productMedia) && sku.productMedia.length ? sku.productMedia : baseFields.productMedia,
             realClips: Array.isArray(sku.realClips) && sku.realClips.length ? sku.realClips : baseFields.realClips,
