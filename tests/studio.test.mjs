@@ -456,7 +456,7 @@ test('5. Full HTTP, Media Range, Mock Matrix Pipeline (with real ffmpeg muxing),
     assert.equal(initRpc.result.serverInfo.name, 'commerce-video-studio');
 
     const toolsRpc = await mcpCall('tools/list');
-    assert.equal(toolsRpc.result.tools.length, 23);
+    assert.equal(toolsRpc.result.tools.length, 25);
 
     const listScenesRpc = await mcpCall('tools/call', { name: 'commerce_list_scenes', arguments: {} });
     assert.equal(listScenesRpc.result.structuredContent.scenes.length, 8);
@@ -1189,7 +1189,7 @@ test('7. v2.0 end-to-end: dual lock-frame FL2VA, multi-shot assembly with real f
     assert.equal(initRpc.result.serverInfo.version, '2.0.0');
 
     const toolsRpc = await mcp('tools/list');
-    assert.equal(toolsRpc.result.tools.length, 23);
+    assert.equal(toolsRpc.result.tools.length, 25);
     const toolNames = toolsRpc.result.tools.map((t) => t.name);
     assert.deepEqual(toolNames, [
       'commerce_list_scenes',
@@ -1215,6 +1215,8 @@ test('7. v2.0 end-to-end: dual lock-frame FL2VA, multi-shot assembly with real f
       'commerce_attach_shot_clip',
       'commerce_create_ip_avatar',
       'commerce_bind_ip_avatar',
+      'commerce_export_batch_bundle',
+      'commerce_set_cover_frame',
     ]);
 
     const analyzeRpc = await mcp('tools/call', { name: 'commerce_analyze_product', arguments: { projectId: pidA } });
