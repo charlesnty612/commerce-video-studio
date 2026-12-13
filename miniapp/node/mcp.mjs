@@ -3,8 +3,21 @@ import { checkComplianceText, loadComplianceRules } from './compliance.mjs';
 export const MCP_PATH = '/mcp/commerce';
 const PROTOCOL_VERSION = '2025-03-26';
 
+function matchesSchemaType(value, expectedType) {
+  if (!expectedType) return true;
+  if (expectedType === 'string') return typeof value === 'string';
+  if (expectedType === 'number') return typeof value === 'number' && Number.isFinite(value);
+  if (expectedType === 'boolean') return typeof value === 'boolean';
+  if (expectedType === 'array') return Array.isArray(value);
+  if (expectedType === 'object') return typeof value === 'object' && value !== null && !Array.isArray(value);
+  return true;
+}
+
 export function checkArgs(schema, args) {
   const problems = [];
+  if (args !== undefined && (typeof args !== 'object' || args === null || Array.isArray(args))) {
+    return ['参数必须为 JSON 对象'];
+  }
   const properties = schema?.properties ?? {};
   const required = Array.isArray(schema?.required) ? schema.required : [];
   for (const key of required) {
@@ -21,6 +34,17 @@ export function checkArgs(schema, args) {
   for (const [key, spec] of Object.entries(properties)) {
     const value = args?.[key];
     if (value === undefined) continue;
+    if (spec?.type && !matchesSchemaType(value, spec.type)) {
+      problems.push(`${key} 类型应为 ${spec.type}`);
+      continue;
+    }
+    if (spec?.type === 'array' && spec?.items?.type && Array.isArray(value)) {
+      const badIdx = value.findIndex((item) => !matchesSchemaType(item, spec.items.type));
+      if (badIdx >= 0) {
+        problems.push(`${key}[${badIdx}] 类型应为 ${spec.items.type}`);
+        continue;
+      }
+    }
     if (Array.isArray(spec?.enum) && !spec.enum.includes(value)) {
       problems.push(`${key} 只能取 ${spec.enum.join(' / ')}，当前为 ${String(value)}`);
     }
@@ -64,7 +88,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'commerce_create_project',
-    description: '在带货快拍工作台里新建一个带货项目，可指定场景 ID、模板 ID、商品名、卖点与目标人群，并自动生成初始大白话脚本。',
+    description: '在带货快拍工作台里新建一个带货项目，可指定场景 ID、模板 ID、专属玩法、成片结构模式（单镜/多镜）、商品名、卖点与目标人群，并自动生成初始大白话脚本。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -75,6 +99,8 @@ export const MCP_TOOLS = [
         },
         presetId: { type: 'string', description: '可选爆款参考模板 ID' },
         mode: { type: 'string', enum: ['product', 'remix'], description: 'product=从商品开始，remix=爆款复刻' },
+        workflowOptionId: { type: 'string', description: '可选：该场景下的专属玩法 ID' },
+        productionMode: { type: 'string', enum: ['single', 'multi_shot'], description: '可选：single=极速单镜，multi_shot=完整多镜' },
         productName: { type: 'string', description: '商品名称' },
         sellingPoints: { type: 'array', items: { type: 'string' }, description: '核心卖点数组' },
         targetAudience: { type: 'string', description: '目标人群' },
@@ -90,6 +116,26 @@ export const MCP_TOOLS = [
       type: 'object',
       properties: {
         projectId: { type: 'string', description: '项目 ID（需已上传至少 1 张商品图）' },
+      },
+      required: ['projectId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'commerce_apply_pitch',
+    description: '一键套用商品解读产出的创意企划卡（或切换场景玩法/单多镜模式），自动重建差异化分镜、重算口播节奏与合规状态，不消耗视频额度。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: '项目 ID' },
+        pitchId: { type: 'string', description: '可选：创意企划卡 ID（来自 commerce_analyze_product）' },
+        sceneId: {
+          type: 'string',
+          enum: ['drama', 'template', 'apparel', 'store_visit', 'talking_head', 'ugc', 'snacks_daily', 'beauty'],
+          description: '可选：覆盖目标场景 ID',
+        },
+        workflowOptionId: { type: 'string', description: '可选：覆盖场景专属玩法 ID' },
+        productionMode: { type: 'string', enum: ['single', 'multi_shot'], description: '可选：覆盖单镜/多镜模式' },
       },
       required: ['projectId'],
       additionalProperties: false,
@@ -133,16 +179,26 @@ export const MCP_TOOLS = [
   },
   {
     name: 'commerce_start_generation',
-    description: '发起带货锁品首帧生图（lock_frame）或视频成片生成（video）。警告：此操作会真实调用内置生图/生视频模型并消耗用户 MiniMax 额度，视频任务可能需要数分钟；请务必在用户明确确认后再调用。',
+    description: '发起带货锁品首/尾帧生图（lock_frame）或视频成片生成（video）。警告：此操作会真实调用内置生图/生视频模型并消耗用户 MiniMax 额度，视频任务可能需要数分钟；请务必在用户明确确认后再调用。',
     inputSchema: {
       type: 'object',
       properties: {
         projectId: { type: 'string', description: '项目 ID' },
-        target: { type: 'string', enum: ['lock_frame', 'video'], description: 'lock_frame=生成锁品首帧图，video=生成完整视频' },
+        target: { type: 'string', enum: ['lock_frame', 'video'], description: 'lock_frame=生成锁品首/尾帧图，video=生成完整视频' },
+        slot: {
+          type: 'string',
+          enum: ['first', 'last'],
+          description: '仅 target=lock_frame 时有效：first=锁品首帧（默认），last=尾帧对比图',
+        },
         tier: {
           type: 'string',
           enum: ['token_plan', 'fast_h3_max', 'flagship_h3', 'real_cut'],
           description: '仅 target=video 时有效：出片档位',
+        },
+        productionMode: {
+          type: 'string',
+          enum: ['single', 'multi_shot'],
+          description: '仅 target=video 时有效：single=极速单镜，multi_shot=完整多镜',
         },
       },
       required: ['projectId', 'target'],
@@ -213,6 +269,11 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
     });
   }
 
+  if (typeof method === 'string' && method.startsWith('notifications/') && id === undefined) {
+    res.writeHead(202, { 'cache-control': 'no-store' });
+    return res.end();
+  }
+
   if (method === 'notifications/initialized' || method === 'ping') {
     return jsonRpcResult(res, id, {});
   }
@@ -281,8 +342,18 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
           creativePitches: result.creativePitches,
           suggestedSceneId: result.suggestedSceneId,
           visionDescription: result.visionDescription,
-          note: '已生成 4 张创意企划卡，可用 commerce_update_script 微调，或在工作台里一键套用企划卡。',
+          note: '已生成 4 张创意企划卡，可用 commerce_apply_pitch 一键套用，或用 commerce_update_script 微调。',
         }));
+      }
+
+      if (toolName === 'commerce_apply_pitch') {
+        const project = await pipeline.applyCreativePitch(args.projectId, {
+          pitchId: args.pitchId,
+          sceneId: args.sceneId,
+          workflowOptionId: args.workflowOptionId,
+          productionMode: args.productionMode,
+        });
+        return jsonRpcResult(res, id, toolSuccess({ project }));
       }
 
       if (toolName === 'commerce_update_script') {
@@ -313,14 +384,24 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
 
       if (toolName === 'commerce_start_generation') {
         if (args.target === 'lock_frame') {
-          const project = await pipeline.generateLockFrame(args.projectId);
-          return jsonRpcResult(res, id, toolSuccess({ target: 'lock_frame', lockFrame: project.lockFrame }));
+          const slot = args.slot === 'last' ? 'last' : 'first';
+          const project = await pipeline.generateLockFrame(args.projectId, { slot });
+          return jsonRpcResult(res, id, toolSuccess({
+            target: 'lock_frame',
+            slot,
+            lockFrame: slot === 'last' ? project.endLockFrame : project.lockFrame,
+            endLockFrame: project.endLockFrame,
+          }));
         }
-        const job = await pipeline.startVideoGeneration(args.projectId, { tier: args.tier });
+        const job = await pipeline.startVideoGeneration(args.projectId, {
+          tier: args.tier,
+          productionMode: args.productionMode,
+        });
         return jsonRpcResult(res, id, toolSuccess({
           target: 'video',
           jobId: job.id,
           status: job.status,
+          productionMode: job.productionMode,
           stageLabel: job.stageLabel,
           note: '视频生成已在后台排队，请使用 commerce_get_project 查询最新进度与成片路径。',
         }));
