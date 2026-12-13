@@ -437,6 +437,10 @@ export async function start(context) {
         });
         return sendJson(res, 200, result);
       }
+      if (action === 'cover-frame') {
+        const result = await pipeline.extractCustomCoverFrame(projectId, body);
+        return sendJson(res, 200, result);
+      }
       if (action === 'qc') {
         const result = await pipeline.runProjectQc(projectId);
         return sendJson(res, 200, result);
@@ -510,10 +514,29 @@ export async function start(context) {
       return sendJson(res, 200, { batches });
     }
 
+    if (path === '/api/batches/import-csv' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = await batchManager.importBatchFromCsv(body ?? {});
+      return sendJson(res, 200, { ok: true, ...result });
+    }
+
     if (path === '/api/batches' && req.method === 'POST') {
       const body = await readJsonBody(req);
       const batch = await batchManager.createBatch(body ?? {});
       return sendJson(res, 201, { batch });
+    }
+
+    const batchBundleMatch = /^\/api\/batches\/([A-Za-z0-9_-]+)\/export-bundle$/.exec(path);
+    if (batchBundleMatch && req.method === 'GET') {
+      const bundle = await batchManager.exportBatchBundle(batchBundleMatch[1], { mediaStore });
+      const safeName = encodeURIComponent(bundle.filename);
+      res.writeHead(200, {
+        'content-type': 'application/zip',
+        'content-length': String(bundle.buffer.length),
+        'content-disposition': `attachment; filename="commerce-batch.zip"; filename*=UTF-8''${safeName}`,
+        'cache-control': 'no-store',
+      });
+      return res.end(bundle.buffer);
     }
 
     const batchRetryMatch = /^\/api\/batches\/([A-Za-z0-9_-]+)\/retry$/.exec(path);
