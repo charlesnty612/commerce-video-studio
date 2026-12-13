@@ -456,7 +456,7 @@ test('5. Full HTTP, Media Range, Mock Matrix Pipeline (with real ffmpeg muxing),
     assert.equal(initRpc.result.serverInfo.name, 'commerce-video-studio');
 
     const toolsRpc = await mcpCall('tools/list');
-    assert.equal(toolsRpc.result.tools.length, 15);
+    assert.equal(toolsRpc.result.tools.length, 18);
 
     const listScenesRpc = await mcpCall('tools/call', { name: 'commerce_list_scenes', arguments: {} });
     assert.equal(listScenesRpc.result.structuredContent.scenes.length, 8);
@@ -1189,7 +1189,7 @@ test('7. v2.0 end-to-end: dual lock-frame FL2VA, multi-shot assembly with real f
     assert.equal(initRpc.result.serverInfo.version, '2.0.0');
 
     const toolsRpc = await mcp('tools/list');
-    assert.equal(toolsRpc.result.tools.length, 15);
+    assert.equal(toolsRpc.result.tools.length, 18);
     const toolNames = toolsRpc.result.tools.map((t) => t.name);
     assert.deepEqual(toolNames, [
       'commerce_list_scenes',
@@ -1207,6 +1207,9 @@ test('7. v2.0 end-to-end: dual lock-frame FL2VA, multi-shot assembly with real f
       'commerce_list_assets',
       'commerce_save_asset',
       'commerce_apply_asset',
+      'commerce_rerender_post',
+      'commerce_transcode_ratio',
+      'commerce_export_bundle',
     ]);
 
     const analyzeRpc = await mcp('tools/call', { name: 'commerce_analyze_product', arguments: { projectId: pidA } });
@@ -2209,6 +2212,284 @@ test('11. Phase 3: reusable asset library, multi-image vision analysis & platfor
     assert.equal(surviveAfterAssetDel.status, 200, '删除资产后仍被项目引用的图片文件不应被误删');
   } finally {
     await handle.dispose();
+    mockCdn.close();
+    await rm(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 120 }).catch(() => {});
+  }
+});
+test('12. v2.1 仅重渲后期 + 多画幅转码 + TTS 试听 + 零依赖 ZIP 交付包与 SRT 字幕导出', async () => {
+  const { generateSrtDocument } = await import('../miniapp/node/post-production.mjs');
+  const { createZipBuffer, buildPublishCopyText } = await import('../miniapp/node/zip-bundle.mjs');
+
+  const srt = generateSrtDocument({
+    shots: [
+      { id: 's1', order: 1, seconds: 2, voiceover: '夏天防晒不搓泥！' },
+      { id: 's2', order: 2, seconds: 2, voiceover: '限时¥89包邮带走！' },
+    ],
+    totalDuration: 4,
+  });
+  assert.ok(srt.includes(' --> ') && srt.includes('00:00:0'));
+  assert.ok(srt.includes('00:00:03,'), `SRT 应该严格在 4s 内结束，实际：\n${srt}`);
+  assert.ok(!srt.includes('00:00:07,'), `SRT 不应回退为 8s 默认时长，实际：\n${srt}`);
+  assert.ok(srt.includes('夏天防晒不搓泥！'));
+
+  const zipBuf = createZipBuffer([
+    { name: 'subtitles.srt', data: srt },
+    { name: 'publish-copy.txt', data: buildPublishCopyText({ productName: '清透防晒乳', publishCopy: { title: '爆款标题', hashtags: ['#防晒'] }, shots: [] }) },
+  ]);
+  assert.equal(zipBuf[0], 0x50);
+  assert.equal(zipBuf[1], 0x4b);
+  assert.ok(zipBuf.includes(Buffer.from('subtitles.srt')));
+
+  const tempRoot = await mkdtemp(join(tmpdir(), 'cvs-v21-'));
+  const dataDir = join(tempRoot, 'data');
+  const synthDir = join(tempRoot, 'synth');
+  await mkdir(synthDir, { recursive: true });
+  const clipMp4 = join(synthDir, 'clip.mp4');
+  const voiceWav = join(synthDir, 'voice.wav');
+  const runFf = (args) => new Promise((resolve, reject) => {
+    const proc = spawn('ffmpeg', args, { stdio: 'ignore' });
+    proc.on('close', (c) => (c === 0 ? resolve() : reject(new Error(`ffmpeg exit ${c}`))));
+  });
+  await runFf(['-y', '-f', 'lavfi', '-i', 'color=c=0x1e293b:s=360x640:r=30:d=2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clipMp4]);
+  await runFf(['-y', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=24000:duration=1.8', '-ac', '1', voiceWav]);
+  const clipBytes = await readFile(clipMp4);
+  const voiceBytes = await readFile(voiceWav);
+
+  const mockCdn = createServer((req, res) => {
+    if (req.url === '/voice.wav' || req.url === '/bgm.wav') {
+      res.writeHead(200, { 'content-type': 'audio/wav', connection: 'close' });
+      return res.end(voiceBytes);
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  let handle = null;
+  let ff = null;
+  try {
+    await new Promise((resolve) => mockCdn.listen(0, '127.0.0.1', resolve));
+    const cdnBase = `http://127.0.0.1:${mockCdn.address().port}`;
+
+    let videoCalls = 0;
+    let ttsCalls = 0;
+    let musicCalls = 0;
+    const mockTools = [
+      { name: 'matrix__synthesize_speech', toolRef: 'ref_tts', provider: 'matrix' },
+      { name: 'matrix__batch_text_to_music', toolRef: 'ref_music', provider: 'matrix' },
+      { name: 'matrix__generate_video', toolRef: 'ref_video', provider: 'matrix' },
+    ];
+    const context = {
+      pluginId: 'commerce-video-studio',
+      pluginRoot: PLUGIN_ROOT,
+      dataDir,
+      listen: { host: '127.0.0.1', port: 0 },
+      logger: { info() {}, warn() {}, error() {} },
+      connector: {
+        async list() {
+          return { tools: mockTools, partial: false };
+        },
+        async call(ref) {
+          if (ref === 'ref_tts') {
+            ttsCalls += 1;
+            return { kind: 'connector', value: { code: 0, success_items: [{ url: `${cdnBase}/voice.wav` }] } };
+          }
+          if (ref === 'ref_music') {
+            musicCalls += 1;
+            return { kind: 'connector', value: { code: 0, success_items: [{ url: `${cdnBase}/bgm.wav` }] } };
+          }
+          if (ref === 'ref_video') {
+            videoCalls += 1;
+            throw new Error('v2.1 rerender-post should NOT invoke cloud generate_video');
+          }
+          return { kind: 'text', value: '{}' };
+        },
+      },
+    };
+
+    handle = await start(context);
+    const base = `http://127.0.0.1:${handle.port}`;
+    const mcp = async (method, params) => {
+      const r = await fetch(`${base}/mcp/commerce`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      });
+      return r.json();
+    };
+
+    const projRes = await fetch(`${base}/api/projects`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sceneId: 'product-showcase',
+        productName: '清透防晒乳',
+        sellingPoints: ['3秒成膜', '不搓泥'],
+        priceInfo: '限时¥89',
+        productionMode: 'single_shot',
+      }),
+    });
+    const proj = (await projRes.json()).project;
+
+    const upClip = await fetch(`${base}/api/media/upload?kind=video&filename=raw.mp4&projectId=${proj.id}`, {
+      method: 'POST',
+      headers: { 'content-type': 'video/mp4' },
+      body: clipBytes,
+    });
+    const rawMedia = (await upClip.json()).media;
+
+    const upVoice = await fetch(`${base}/api/media/upload?kind=audio&filename=voice.wav&projectId=${proj.id}`, {
+      method: 'POST',
+      headers: { 'content-type': 'audio/wav' },
+      body: voiceBytes,
+    });
+    const voiceMedia = (await upVoice.json()).media;
+
+    const storeDirect = createStore(dataDir);
+    await storeDirect.saveJob({
+      id: 'job_v21_seed',
+      projectId: proj.id,
+      status: 'completed',
+      mode: 'single_shot',
+      rawVideoMediaId: rawMedia.id,
+      voiceMediaId: voiceMedia.id,
+      outputVideo: rawMedia,
+    });
+    await storeDirect.updateProject(proj.id, (cur) => ({
+      ...cur,
+      latestJobId: 'job_v21_seed',
+      outputVideo: rawMedia,
+      shots: [
+        { id: 's1', order: 1, seconds: 2, visualCn: '特写涂抹', voiceover: '夏天涂防晒不搓泥！', onScreenText: '3秒成膜' },
+      ],
+    }));
+
+    ff = createFfmpeg();
+
+    // 1) TTS Preview endpoint with 1.25x speed
+    const previewRes = await fetch(`${base}/api/tts/preview`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ projectId: proj.id, text: '试听一句带货口播', voiceSpeed: 1.25 }),
+    });
+    const previewJson = await previewRes.json();
+    assert.equal(previewRes.status, 200);
+    assert.equal(previewJson.ok, true);
+    assert.ok(previewJson.audio?.url);
+    assert.equal(ttsCalls, 1);
+    const previewMeta = await createMediaStore(dataDir).getMeta(previewJson.audio.id);
+    const previewInfo = await ff.probe(previewMeta.filePath);
+    assert.ok(previewInfo.duration > 1.0 && previewInfo.duration < 1.65, `1.25x 语速试听时长应缩短，实际 ${previewInfo.duration}`);
+
+    // 2) Rerender Post-Production WITHOUT invoking cloud AI video (reuse seeded voice, no BGM yet)
+    const rerenderRes = await fetch(`${base}/api/projects/${proj.id}/rerender-post`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        postProduction: { subtitleStyle: 'yellow_stroke', voiceSpeed: 1.15, normalizeLoudness: true, badgeText: '爆款直降' },
+        includeBgm: false,
+        reSynthesizeVoice: false,
+      }),
+    });
+    const rerenderJson = await rerenderRes.json();
+    assert.equal(rerenderRes.status, 200);
+    assert.equal(rerenderJson.ok, true);
+    assert.equal(videoCalls, 0, '仅重渲后期绝不能调用云端 generate_video');
+    assert.equal(rerenderJson.project.postProduction.subtitleStyle, 'yellow_stroke');
+    assert.equal(rerenderJson.project.postProduction.voiceSpeed, 1.15);
+    assert.ok(rerenderJson.project.outputVideo?.url);
+
+    const waitRerenderDone = async (jobId) => {
+      for (let i = 0; i < 60; i += 1) {
+        const jRes = await fetch(`${base}/api/jobs/${jobId}`);
+        const jData = await jRes.json();
+        const curJob = jData.job;
+        if (curJob?.id === jobId && (curJob.status === 'completed' || curJob.status === 'succeeded' || curJob.status === 'failed')) {
+          return curJob;
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      throw new Error(`rerender job ${jobId} did not finish in time`);
+    };
+    const doneJob1 = await waitRerenderDone(rerenderJson.job.id);
+    assert.ok(doneJob1.status === 'completed' || doneJob1.status === 'succeeded', `job1 failed: ${doneJob1.error}`);
+    assert.equal(ttsCalls, 1, '复用已合成口播时不应再次调用 TTS');
+    assert.equal(musicCalls, 0);
+    const out1Meta = await createMediaStore(dataDir).getMeta(doneJob1.outputVideo.id);
+    const out1Info = await ff.probe(out1Meta.filePath);
+    assert.equal(out1Info.audioSampleRate, 44100, `开启 loudnorm 后输出音频采样率仍应为 44100Hz，实际 ${out1Info.audioSampleRate}`);
+
+    // Toggle includeBgm=true while reusing voice: BGM must still be generated!
+    const bgmRes = await fetch(`${base}/api/projects/${proj.id}/rerender-post`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ includeBgm: true, reSynthesizeVoice: false }),
+    });
+    const bgmJson = await bgmRes.json();
+    assert.equal(bgmRes.status, 200);
+    const doneJobBgm = await waitRerenderDone(bgmJson.job.id);
+    assert.ok(doneJobBgm.status === 'completed' || doneJobBgm.status === 'succeeded', `jobBgm failed: ${doneJobBgm.error}`);
+    assert.equal(ttsCalls, 1, '开启 BGM 时仍可复用已合成口播');
+    assert.equal(musicCalls, 1, '复用口播但尚无 BGM 时必须补生成背景音乐');
+
+    // MCP commerce_rerender_post changing voiceId & voiceEmotion MUST trigger re-TTS
+    const rerenderMcp = await mcp('tools/call', {
+      name: 'commerce_rerender_post',
+      arguments: {
+        projectId: proj.id,
+        voiceId: 'female-shaonv',
+        voiceEmotion: 'excited',
+        postProduction: { subtitleStyle: 'clean_white' },
+      },
+    });
+    assert.ok(!rerenderMcp.result.isError, JSON.stringify(rerenderMcp));
+    assert.equal(rerenderMcp.result.structuredContent.projectId, proj.id);
+    const doneJob2 = await waitRerenderDone(rerenderMcp.result.structuredContent.jobId);
+    assert.ok(doneJob2.status === 'completed' || doneJob2.status === 'succeeded', `job2 failed: ${doneJob2.error}`);
+    assert.equal(ttsCalls, 2, '切换音色/情绪后必须重新调用 TTS 合成');
+    assert.equal(videoCalls, 0);
+
+    // 3) Multi-platform aspect ratio transcode (1:1 & 16:9)
+    const transcodeRes = await fetch(`${base}/api/projects/${proj.id}/transcode-ratio`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ratio: '1:1', fitMode: 'blur_pad' }),
+    });
+    const transcodeJson = await transcodeRes.json();
+    assert.equal(transcodeRes.status, 200);
+    assert.equal(transcodeJson.ok, true);
+    assert.equal(transcodeJson.ratioExport.ratio, '1:1');
+    const sqMeta = await createMediaStore(dataDir).getMeta(transcodeJson.ratioExport.video.id);
+    const sqInfo = await ff.probe(sqMeta.filePath);
+    assert.equal(sqInfo.width, 1024);
+    assert.equal(sqInfo.height, 1024);
+
+    const transcodeMcp = await mcp('tools/call', {
+      name: 'commerce_transcode_ratio',
+      arguments: { projectId: proj.id, ratio: '16:9', fitMode: 'crop' },
+    });
+    assert.ok(!transcodeMcp.result.isError);
+    assert.equal(transcodeMcp.result.structuredContent.exportItem.ratio, '16:9');
+
+    // 4) Delivery ZIP bundle (HTTP download + MCP)
+    const zipRes = await fetch(`${base}/api/projects/${proj.id}/export-bundle`);
+    assert.equal(zipRes.status, 200);
+    assert.ok(String(zipRes.headers.get('content-type') || '').includes('application/zip'));
+    const zipBytes = Buffer.from(await zipRes.arrayBuffer());
+    assert.equal(zipBytes[0], 0x50);
+    assert.equal(zipBytes[1], 0x4b);
+    assert.ok(zipBytes.includes(Buffer.from('subtitles.srt')));
+    assert.ok(zipBytes.includes(Buffer.from('publish-copy.txt')));
+    assert.ok(zipBytes.includes(Buffer.from('manifest.json')));
+
+    const bundleMcp = await mcp('tools/call', {
+      name: 'commerce_export_bundle',
+      arguments: { projectId: proj.id },
+    });
+    assert.ok(!bundleMcp.result.isError);
+    assert.ok(bundleMcp.result.structuredContent.downloadPath.includes('/export-bundle'));
+    assert.ok(bundleMcp.result.structuredContent.entryNames.includes('subtitles.srt'));
+  } finally {
+    ff?.dispose();
+    if (handle) await handle.dispose();
     mockCdn.close();
     await rm(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 120 }).catch(() => {});
   }

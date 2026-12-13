@@ -69,6 +69,8 @@ export const DEFAULT_POST_PRODUCTION = Object.freeze({
   transition: 'fade',
   transitionDuration: 0.35,
   bgmDucking: true,
+  voiceSpeed: 1.0,
+  normalizeLoudness: true,
   coverCardEnabled: true,
   coverTitle: '',
 });
@@ -85,6 +87,10 @@ export function normalizePostProduction(input = null) {
   const transitionDuration = Number.isFinite(tdNum) && tdNum >= 0.15 && tdNum <= 1.0
     ? Number(tdNum.toFixed(2))
     : DEFAULT_POST_PRODUCTION.transitionDuration;
+  const speedNum = Number(raw.voiceSpeed);
+  const voiceSpeed = Number.isFinite(speedNum) && speedNum >= 0.8 && speedNum <= 1.4
+    ? Number(speedNum.toFixed(2))
+    : DEFAULT_POST_PRODUCTION.voiceSpeed;
 
   return {
     subtitlesEnabled: raw.subtitlesEnabled !== undefined ? Boolean(raw.subtitlesEnabled) : DEFAULT_POST_PRODUCTION.subtitlesEnabled,
@@ -95,6 +101,8 @@ export function normalizePostProduction(input = null) {
     transition,
     transitionDuration,
     bgmDucking: raw.bgmDucking !== undefined ? Boolean(raw.bgmDucking) : DEFAULT_POST_PRODUCTION.bgmDucking,
+    voiceSpeed,
+    normalizeLoudness: raw.normalizeLoudness !== undefined ? Boolean(raw.normalizeLoudness) : DEFAULT_POST_PRODUCTION.normalizeLoudness,
     coverCardEnabled: raw.coverCardEnabled !== undefined ? Boolean(raw.coverCardEnabled) : DEFAULT_POST_PRODUCTION.coverCardEnabled,
     coverTitle: String(raw.coverTitle ?? '').trim().slice(0, 32),
   };
@@ -431,4 +439,48 @@ export function generateCoverCardAss({
     lines.push(`Dialogue: 2,0:00:00.00,0:00:05.00,CoverPrice,,0,0,0,,${escapeAssText(priceTag)}`);
   }
   return `${lines.join('\n')}\n`;
+}
+
+export function formatSrtTime(seconds) {
+  const safe = Math.max(0, Number(seconds) || 0);
+  const totalMs = Math.round(safe * 1000);
+  const ms = totalMs % 1000;
+  const totalSec = Math.floor(totalMs / 1000);
+  const sec = totalSec % 60;
+  const totalMin = Math.floor(totalSec / 60);
+  const min = totalMin % 60;
+  const hr = Math.floor(totalMin / 60);
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const pad3 = (n) => String(n).padStart(3, '0');
+  return `${pad2(hr)}:${pad2(min)}:${pad2(sec)},${pad3(ms)}`;
+}
+
+/** 导出标准外挂 SRT 字幕文本，供剪映/抖音/视频号二次编辑或挂载。 */
+export function generateSrtDocument(input = []) {
+  let cues = [];
+  if (Array.isArray(input)) {
+    cues = input;
+  } else if (input && typeof input === 'object') {
+    const shots = Array.isArray(input.shots) && input.shots.length
+      ? input.shots
+      : (input.voiceText ? [{ voiceover: String(input.voiceText) }] : []);
+    const totalDuration = Number(input.totalDuration ?? input.duration) || 0;
+    cues = buildSubtitleCues(
+      { ...input, shots },
+      {
+        totalDuration,
+        shotDurations: Array.isArray(input.shotDurations) ? input.shotDurations : [],
+        transitionDuration: Number(input.transitionDuration) || 0,
+      },
+    );
+  }
+  const list = cues.filter((c) => c && String(c.text || '').trim());
+  if (!list.length) return '';
+  return list
+    .map((cue, i) => [
+      String(i + 1),
+      `${formatSrtTime(cue.start)} --> ${formatSrtTime(cue.end)}`,
+      String(cue.text).trim(),
+    ].join('\r\n'))
+    .join('\r\n\r\n') + '\r\n';
 }

@@ -1388,6 +1388,8 @@ function postProductionCardHtml(proj) {
     priceTag: '',
     transition: 'fade',
     bgmDucking: true,
+    normalizeLoudness: true,
+    voiceSpeed: 1.0,
     coverCardEnabled: true,
     coverTitle: '',
     ...(proj?.postProduction || {}),
@@ -1450,9 +1452,35 @@ function postProductionCardHtml(proj) {
           <input class="input" id="ppPriceTag" maxlength="18" placeholder="例如：¥99 / 限时5折" value="${esc(pp.priceTag || '')}" />
         </div>
       </div>
-      <div class="field" style="margin-bottom:0;">
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
+        <div class="field" style="margin-bottom:0;">
+          <label>口播语速</label>
+          <select class="select" id="ppVoiceSpeed">
+            ${[
+              [0.85, '0.85x 舒缓种草'],
+              [1.0, '1.0x 标准语速'],
+              [1.1, '1.1x 紧凑节奏'],
+              [1.2, '1.2x 强促快口播'],
+              [1.3, '1.3x 极速信息流'],
+            ].map(([val, lbl]) => `<option value="${val}" ${Math.abs((Number(pp.voiceSpeed) || 1.0) - val) < 0.03 ? 'selected' : ''}>${lbl}</option>`).join('')}
+          </select>
+        </div>
+        <div class="field" style="margin-bottom:0;display:flex;align-items:flex-end;">
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px;padding-bottom:8px;">
+            <input type="checkbox" id="ppLoudnorm" ${pp.normalizeLoudness !== false ? 'checked' : ''} />
+            广播级响度均衡 (-16 LUFS)
+          </label>
+        </div>
+      </div>
+      <div class="field" style="margin-bottom:8px;">
         <label>封面大字标题（留空自动取黄金 3 秒开头）</label>
         <input class="input" id="ppCoverTitle" maxlength="32" placeholder="例如：29块拿下专柜同款质感" value="${esc(pp.coverTitle || '')}" />
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <button class="btn btn-sm" id="previewVoiceBtn" type="button" ${state.busyAction === 'tts_preview' ? 'disabled' : ''}>
+          ${state.busyAction === 'tts_preview' ? '正在合成试听...' : '🔊 试听当前口播音色'}
+        </button>
+        <audio id="voicePreviewAudio" controls style="display:none;height:30px;max-width:220px;"></audio>
       </div>
     </div>
   `;
@@ -1581,8 +1609,51 @@ function renderStep2(container, proj) {
     priceTag: (document.getElementById('ppPriceTag')?.value || '').trim(),
     transition: document.getElementById('ppTransition')?.value || 'fade',
     bgmDucking: Boolean(document.getElementById('ppDucking')?.checked),
+    normalizeLoudness: Boolean(document.getElementById('ppLoudnorm')?.checked),
+    voiceSpeed: Number(document.getElementById('ppVoiceSpeed')?.value || 1.0),
     coverCardEnabled: Boolean(document.getElementById('ppCover')?.checked),
     coverTitle: (document.getElementById('ppCoverTitle')?.value || '').trim(),
+  });
+
+  document.getElementById('previewVoiceBtn')?.addEventListener('click', async () => {
+    if (state.busyAction) return;
+    const previewBtn = document.getElementById('previewVoiceBtn');
+    const sampleText = (collectShots()[0]?.voiceover || proj.productName || '欢迎试听当前带货配音效果').slice(0, 80);
+    const voiceSpeed = Number(document.getElementById('ppVoiceSpeed')?.value || 1.0);
+    state.busyAction = 'tts_preview';
+    if (previewBtn) {
+      previewBtn.disabled = true;
+      previewBtn.textContent = '正在合成试听...';
+    }
+    try {
+      const data = await apiFetch('/api/tts/preview', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          projectId: proj.id,
+          text: sampleText,
+          voiceId: proj.voiceId,
+          voiceEmotion: proj.voiceEmotion,
+          emotion: proj.voiceEmotion,
+          voiceSpeed,
+        }),
+      });
+      const audioEl = document.getElementById('voicePreviewAudio');
+      if (audioEl && data?.audio?.url) {
+        audioEl.src = data.audio.url;
+        audioEl.style.display = 'inline-block';
+        audioEl.play().catch(() => {});
+      }
+      toast('音色试听已生成');
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      state.busyAction = '';
+      if (previewBtn) {
+        previewBtn.disabled = false;
+        previewBtn.textContent = '🔊 试听当前口播音色';
+      }
+    }
   });
 
   // 口播字数改动时，节奏徽章实时跟着变
@@ -1882,7 +1953,20 @@ function renderStep3(container, proj) {
           ${videoUrl ? `
             <div style="display:flex;flex-direction:column;gap:10px;margin-top:14px;">
               <a class="btn btn-primary btn-full" href="${esc(videoUrl)}?download=${encodeURIComponent((proj.productName || '带货成片') + '.mp4')}" download>⬇️ 保存成品视频（MP4）</a>
+              <a class="btn btn-full" href="/api/projects/${esc(proj.id)}/export-bundle" download>📦 一键打包下载全套交付包（ZIP：成片+封面+SRT+文案）</a>
               ${proj.outputThumbnail?.url ? `<a class="btn btn-full" href="${esc(proj.outputThumbnail.url)}?download=${encodeURIComponent((proj.productName || '爆款封面') + '.jpg')}" download>🖼️ 保存爆款封面图（JPG）</a>` : ''}
+              <button class="btn btn-full" id="rerenderPostBtn" ${state.busyAction === 'rerender_post' || isRunning ? 'disabled' : ''}>
+                ${state.busyAction === 'rerender_post' ? '正在快速重渲后期...' : '🎛️ 仅重渲后期（免重跑 AI 视频，省额度）'}
+              </button>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+                <button class="btn btn-sm" data-transcode-ratio="1:1" ${state.busyAction === 'transcode' || isRunning ? 'disabled' : ''}>📐 导出 1:1 方屏版</button>
+                <button class="btn btn-sm" data-transcode-ratio="16:9" ${state.busyAction === 'transcode' || isRunning ? 'disabled' : ''}>🖥️ 导出 16:9 横屏版</button>
+              </div>
+              ${(proj.ratioExports || []).length ? `
+                <div style="display:flex;flex-wrap:wrap;gap:8px;font-size:12px;">
+                  ${(proj.ratioExports || []).map((r) => r.video?.url ? `<a class="mini-chip" href="${esc(r.video.url)}?download=${encodeURIComponent((proj.productName || '成片') + '_' + r.ratio.replace(':', 'x') + '.mp4')}" download style="text-decoration:none;color:var(--brand);font-weight:700;">⬇️ ${esc(r.ratio)} (${esc(r.fitMode || 'blur_pad')})</a>` : '').join('')}
+                </div>
+              ` : ''}
               <button class="btn btn-full" id="copyPublishBtn">📋 一键复制标题 / 话题 / 口播全稿</button>
               <button class="btn btn-full" id="genAbVariantsBtn" ${state.busyAction === 'ab' || isRunning ? 'disabled' : ''}>
                 ${state.busyAction === 'ab' ? '正在批量合成 A/B 测款成片...' : '🧪 一键生成多版 Hook A/B 测款成片'}
@@ -1931,6 +2015,50 @@ function renderStep3(container, proj) {
   document.getElementById('retryHookBtn')?.addEventListener('click', () => {
     state.step = 2;
     render();
+  });
+
+  document.getElementById('rerenderPostBtn')?.addEventListener('click', async () => {
+    if (state.busyAction) return;
+    state.busyAction = 'rerender_post';
+    render();
+    try {
+      const data = await apiFetch(`/api/projects/${proj.id}/rerender-post`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ reSynthesizeVoice: false }),
+      });
+      if (data?.project) upsertProject(data.project);
+      if (data?.job) upsertJob(data.job);
+      toast('已启动本地秒级重渲，完成后自动刷新！');
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      state.busyAction = '';
+      render();
+    }
+  });
+
+  container.querySelectorAll('[data-transcode-ratio]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const ratio = btn.dataset.transcodeRatio;
+      if (!ratio || state.busyAction) return;
+      state.busyAction = 'transcode';
+      render();
+      try {
+        const data = await apiFetch(`/api/projects/${proj.id}/transcode-ratio`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ ratio, fitMode: 'blur_pad' }),
+        });
+        if (data?.project) upsertProject(data.project);
+        toast(`已导出 ${ratio} 适配版本！`);
+      } catch (err) {
+        toast(err.message, 'error');
+      } finally {
+        state.busyAction = '';
+        render();
+      }
+    });
   });
 
   document.getElementById('copyPublishBtn')?.addEventListener('click', async () => {

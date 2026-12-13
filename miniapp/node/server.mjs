@@ -290,6 +290,13 @@ export async function start(context) {
       return sendJson(res, 200, { ok: deleted });
     }
 
+    // 5.8 Voiceover TTS preview
+    if (path === '/api/tts/preview' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = await pipeline.previewVoiceover(body);
+      return sendJson(res, 200, result);
+    }
+
     // 6. Media upload & Range-enabled playback/download
     if (path === '/api/media/upload' && req.method === 'POST') {
       const filename = url.searchParams.get('filename') || 'upload.bin';
@@ -383,7 +390,7 @@ export async function start(context) {
       }
       if (action === 'reassemble') {
         const result = await pipeline.reassembleMultiShot(projectId);
-        return sendJson(res, 200, { job: result.job, project: result.project });
+        return sendJson(res, 200, { ok: true, job: result.job, project: result.project });
       }
       if (action === 'ab-variants') {
         const result = await pipeline.generateAbHookVariants(projectId, {
@@ -398,6 +405,17 @@ export async function start(context) {
       if (action === 'compliance-fix') {
         const project = await pipeline.fixProjectCompliance(projectId);
         return sendJson(res, 200, { project });
+      }
+      if (action === 'rerender-post') {
+        const result = await pipeline.rerenderPostProduction(projectId, body);
+        return sendJson(res, 200, { ok: true, job: result.job, project: result.project });
+      }
+      if (action === 'transcode-ratio') {
+        const result = await pipeline.transcodeProjectRatio(projectId, {
+          ratio: body.ratio || '1:1',
+          fitMode: body.fitMode || 'blur_pad',
+        });
+        return sendJson(res, 200, result);
       }
       if (action === 'export-copy') {
         const project = await store.getProject(projectId);
@@ -439,6 +457,20 @@ export async function start(context) {
       const body = await readJsonBody(req);
       const result = await pipeline.regenerateSingleShot(projectId, shotId, { tier: body.tier });
       return sendJson(res, 200, { job: result.job, project: result.project });
+    }
+
+    const bundleMatch = /^\/api\/projects\/([A-Za-z0-9_-]+)\/export-bundle$/.exec(path);
+    if (bundleMatch && req.method === 'GET') {
+      const bundle = await pipeline.exportDeliveryBundle(bundleMatch[1]);
+      const encoded = encodeURIComponent(bundle.filename);
+      res.writeHead(200, {
+        'content-type': 'application/zip',
+        'content-length': String(bundle.buffer.length),
+        'content-disposition': `attachment; filename="commerce-bundle.zip"; filename*=UTF-8''${encoded}`,
+        'cache-control': 'no-store',
+      });
+      res.end(bundle.buffer);
+      return;
     }
 
     const jobMatch = /^\/api\/jobs\/([A-Za-z0-9_-]+)$/.exec(path);

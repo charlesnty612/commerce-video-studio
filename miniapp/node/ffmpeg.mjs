@@ -114,22 +114,46 @@ function parseFrameRate(raw) {
 }
 
 /** 构造人声 + BGM 混音滤镜（支持 sidechaincompress 人声闪避与自动降级）。 */
-function appendAudioMixFilters(filterParts, { voiceIdx, bgmIdx, bgmDucking = true, hasSidechain = false, staticBgmVol = 0.16 }) {
+function appendAudioMixFilters(
+  filterParts,
+  {
+    voiceIdx,
+    bgmIdx,
+    bgmDucking = true,
+    hasSidechain = false,
+    staticBgmVol = 0.16,
+    voiceSpeed = 1.0,
+    normalizeLoudness = false,
+    hasLoudnorm = false,
+    hasAtempo = false,
+  },
+) {
+  const speed = Number.isFinite(Number(voiceSpeed)) ? Math.max(0.8, Math.min(1.4, Number(voiceSpeed))) : 1.0;
+  const voiceFx = ['aresample=44100'];
+  if (hasAtempo && Math.abs(speed - 1.0) >= 0.02) {
+    voiceFx.push(`atempo=${speed.toFixed(2)}`);
+  }
+  if (normalizeLoudness && hasLoudnorm) {
+    // loudnorm 内部会上采样到 192kHz，后续必须再 resample 回 44.1kHz，避免输出非标准 96kHz AAC
+    voiceFx.push('loudnorm=I=-16:TP=-1.5:LRA=11', 'aresample=44100');
+  }
+  const voiceBase = voiceFx.join(',');
+
   if (voiceIdx !== -1 && bgmIdx !== -1) {
     if (bgmDucking && hasSidechain) {
-      filterParts.push(`[${voiceIdx}:a]aresample=44100,aformat=channel_layouts=stereo,volume=1.0,asplit=2[va_mix][va_sc]`);
+      filterParts.push(`[${voiceIdx}:a]${voiceBase},aformat=channel_layouts=stereo,volume=1.0,asplit=2[va_mix][va_sc]`);
       filterParts.push(`[${bgmIdx}:a]aresample=44100,aformat=channel_layouts=stereo,volume=0.28[ba_raw]`);
       filterParts.push('[ba_raw][va_sc]sidechaincompress=threshold=0.03:ratio=6:attack=25:release=250:makeup=1[ba_duck]');
       filterParts.push('[va_mix][ba_duck]amix=inputs=2:duration=first:dropout_transition=2,alimiter=limit=0.95[aout]');
     } else {
-      filterParts.push(`[${voiceIdx}:a]aresample=44100,volume=1.0[va]`);
+      filterParts.push(`[${voiceIdx}:a]${voiceBase},volume=1.0[va]`);
       filterParts.push(`[${bgmIdx}:a]aresample=44100,volume=${staticBgmVol}[ba]`);
       filterParts.push('[va][ba]amix=inputs=2:duration=first:dropout_transition=2[aout]');
     }
     return '[aout]';
   }
   if (voiceIdx !== -1) {
-    filterParts.push(`[${voiceIdx}:a]aresample=44100,volume=1.0[aout]`);
+    filterParts.push(`[${voiceIdx}:a]${voiceBase},volume=1.0[aout]`);
     return '[aout]';
   }
   if (bgmIdx !== -1) {
@@ -253,9 +277,11 @@ export function createFfmpeg(context = {}) {
         ass: /\sass\s+V->V/.test(stdout),
         xfade: /\sxfade\s+VV->V/.test(stdout),
         sidechaincompress: /\ssidechaincompress\s+AA->A/.test(stdout),
+        loudnorm: /\sloudnorm\s+A->A/.test(stdout),
+        atempo: /\satempo\s+A->A/.test(stdout),
       };
     } catch {
-      cachedCaps = { ass: false, xfade: false, sidechaincompress: false };
+      cachedCaps = { ass: false, xfade: false, sidechaincompress: false, loudnorm: false, atempo: false };
     }
     return cachedCaps;
   }
@@ -268,7 +294,7 @@ export function createFfmpeg(context = {}) {
         '-v',
         'error',
         '-show_entries',
-        'stream=codec_type,width,height,avg_frame_rate,duration:format=duration',
+        'stream=codec_type,width,height,avg_frame_rate,duration,sample_rate:format=duration',
         '-of',
         'json',
         String(filePath),
@@ -279,7 +305,7 @@ export function createFfmpeg(context = {}) {
     const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
     const videoStream = streams.find((s) => s.codec_type === 'video');
     const audioStream = streams.find((s) => s.codec_type === 'audio');
-    const duration = Number(parsed.format?.duration ?? videoStream?.duration ?? 0) || 0;
+    const duration = Number(parsed.format?.duration ?? videoStream?.duration ?? audioStream?.duration ?? 0) || 0;
     return {
       bytes: fileInfo.size,
       width: Number(videoStream?.width ?? 0) || 0,
@@ -287,6 +313,7 @@ export function createFfmpeg(context = {}) {
       fps: parseFrameRate(videoStream?.avg_frame_rate),
       duration,
       hasAudio: Boolean(audioStream),
+      audioSampleRate: Number(audioStream?.sample_rate ?? 0) || 0,
     };
   }
 
@@ -327,6 +354,8 @@ export function createFfmpeg(context = {}) {
     targetDuration = 0,
     assPath = null,
     bgmDucking = true,
+    voiceSpeed = 1.0,
+    normalizeLoudness = true,
   }) {
     const [info, caps] = await Promise.all([probe(videoPath), checkCapabilities()]);
     const useAss = Boolean(assPath && caps.ass);
@@ -379,6 +408,10 @@ export function createFfmpeg(context = {}) {
       bgmDucking,
       hasSidechain: caps.sidechaincompress,
       staticBgmVol: 0.16,
+      voiceSpeed,
+      normalizeLoudness,
+      hasLoudnorm: caps.loudnorm,
+      hasAtempo: caps.atempo,
     });
 
     if (filterParts.length) {
@@ -419,6 +452,8 @@ export function createFfmpeg(context = {}) {
     transition = 'fade',
     transitionDuration = 0.35,
     bgmDucking = true,
+    voiceSpeed = 1.0,
+    normalizeLoudness = true,
   }) {
     if (!Array.isArray(clipPaths) || clipPaths.length === 0) {
       throw new Error('请至少上传 1 段实拍视频素材');
@@ -473,6 +508,10 @@ export function createFfmpeg(context = {}) {
       bgmDucking,
       hasSidechain: caps.sidechaincompress,
       staticBgmVol: 0.18,
+      voiceSpeed,
+      normalizeLoudness,
+      hasLoudnorm: caps.loudnorm,
+      hasAtempo: caps.atempo,
     });
 
     args.push('-filter_complex', filterParts.join(';'));
@@ -499,6 +538,8 @@ export function createFfmpeg(context = {}) {
     transition = 'fade',
     transitionDuration = 0.35,
     bgmDucking = true,
+    voiceSpeed = 1.0,
+    normalizeLoudness = true,
   } = {}) {
     if (!Array.isArray(clipPaths) || clipPaths.length < 1) {
       throw new Error('多镜拼接至少需要 1 段视频素材，请先上传分镜视频');
@@ -584,6 +625,10 @@ export function createFfmpeg(context = {}) {
       bgmDucking,
       hasSidechain: caps.sidechaincompress,
       staticBgmVol: 0.16,
+      voiceSpeed,
+      normalizeLoudness,
+      hasLoudnorm: caps.loudnorm,
+      hasAtempo: caps.atempo,
     });
 
     args.push('-filter_complex', filterParts.join(';'));
@@ -638,6 +683,48 @@ export function createFfmpeg(context = {}) {
     }
   }
 
+  async function transcodeAspectRatio({ videoPath, outputPath, ratio = '1:1', fitMode = 'blur_pad' } = {}) {
+    const dims = RATIO_DIMENSIONS[ratio] ?? RATIO_DIMENSIONS['1:1'];
+    const info = await probe(videoPath).catch(() => ({ hasAudio: false }));
+    const args = ['-y', '-i', String(videoPath)];
+    if (fitMode === 'crop') {
+      args.push(
+        '-vf',
+        `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=increase,crop=${dims.width}:${dims.height},setsar=1,format=yuv420p`,
+      );
+    } else {
+      const filter = [
+        `[0:v]split=2[bg][fg]`,
+        `[bg]scale=${dims.width}:${dims.height}:force_original_aspect_ratio=increase,crop=${dims.width}:${dims.height},gblur=sigma=22[bgb]`,
+        `[fg]scale=${dims.width}:${dims.height}:force_original_aspect_ratio=decrease[fgs]`,
+        `[bgb][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[vout]`,
+      ].join(';');
+      args.push('-filter_complex', filter, '-map', '[vout]');
+      if (info.hasAudio) args.push('-map', '0:a:0');
+    }
+    args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p');
+    if (info.hasAudio) {
+      args.push('-c:a', 'copy');
+    } else {
+      args.push('-an');
+    }
+    args.push('-movflags', '+faststart', String(outputPath));
+    await runBinary('ffmpeg', args, 180_000);
+    return outputPath;
+  }
+
+  /** 对单段人声音频执行本地 FFmpeg 语速调整（atempo 0.8–1.4）。 */
+  async function applyAudioSpeed({ audioPath, outputPath, voiceSpeed = 1.0 } = {}) {
+    const num = Number(voiceSpeed);
+    const speed = Number.isFinite(num) ? Math.max(0.8, Math.min(1.4, num)) : 1.0;
+    await runBinary(
+      'ffmpeg',
+      ['-y', '-i', String(audioPath), '-af', `aresample=44100,atempo=${speed.toFixed(2)}`, '-c:a', 'pcm_s16le', String(outputPath)],
+      60_000,
+    );
+    return outputPath;
+  }
+
   function dispose() {
     for (const child of activeChildren) {
       try {
@@ -659,6 +746,8 @@ export function createFfmpeg(context = {}) {
     assembleMultiShotVideo,
     extractThumbnail,
     renderCoverCard,
+    transcodeAspectRatio,
+    applyAudioSpeed,
     dispose,
   };
 }
