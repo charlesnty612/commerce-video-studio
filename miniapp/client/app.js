@@ -1706,6 +1706,7 @@ function renderStep2(container, proj) {
           projectId: proj.id,
           text: sampleText,
           voiceId: proj.voiceId,
+          voiceEmotion: proj.voiceEmotion,
           emotion: proj.voiceEmotion,
           voiceSpeed: Number(document.getElementById('ppVoiceSpeed')?.value || 1.0),
         }),
@@ -2132,7 +2133,7 @@ function renderStep3(container, proj) {
       });
       if (data?.project) upsertProject(data.project);
       if (data?.job) upsertJob(data.job);
-      toast('后期重渲完成，已保留原画面素材！');
+      toast('已启动本地秒级重渲，完成后自动刷新！');
     } catch (err) {
       toast(err.message, 'error');
     } finally {
