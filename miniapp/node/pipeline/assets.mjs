@@ -48,6 +48,11 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
         addId(p.postProduction.customBgmMedia?.id);
         addId(p.postProduction.watermarkMedia?.id);
       }
+      // v2.6 多语种出海本地化成片与封面保护
+      for (const loc of (p.localizedExports || [])) {
+        addId(loc?.video?.id);
+        addId(loc?.thumbnail?.id);
+      }
     }
 
     for (const a of assets) {

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "name": "commerce-video-studio",
   "displayName": "带货快拍",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "description": "面向电商小白的场景化短视频带货工作台：首页按短剧带货、爆款复刻、服装展示、探店、口播、UGC种草、零食百货、美妆个护等场景一键进入，3 步完成商品锁帧、黄金 3 秒裂变、违禁词预检与 AI 有声成片导出。",
   "author": "VibeCoding",
   "icon": "icon.png",
