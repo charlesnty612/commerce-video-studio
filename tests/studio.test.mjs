@@ -2048,6 +2048,8 @@ test('11. Phase 3: reusable asset library, multi-image vision analysis & platfor
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         sceneId: 'apparel',
+        workflowOptionId: 'mirror_outfit',
+        duration: 8,
         productName: '冰感防晒衣',
         targetPlatform: 'xiaohongshu',
         postProduction: { subtitleStyle: 'clean_white', badgeText: 'UPF50+冰感' },
@@ -2084,6 +2086,9 @@ test('11. Phase 3: reusable asset library, multi-image vision analysis & platfor
     assert.equal(understoodUrls.length, 2);
     assert.ok(analyzed.visionDescription.includes('图1') && analyzed.visionDescription.includes('图2'));
     assert.ok(analyzed.project.shots.length >= 1);
+    assert.equal(analyzed.project.workflowChoice?.optionId, 'mirror_outfit', '识图刷新脚本时应保留已选玩法');
+    assert.equal(analyzed.project.pacing?.totalSeconds, 8, '识图刷新脚本时应保留项目自定义时长');
+    assert.ok(analyzed.project.shots[0].role.includes('镜前') && analyzed.project.shots[0].onScreenText.includes('对镜'), '动态脚本应按已选玩法 mirror_outfit 生成');
 
     // Save product & brand assets via REST and MCP, then apply to Project B
     const saveProdAssetRes = await fetch(`${base}/api/assets`, {
@@ -2178,6 +2183,8 @@ test('11. Phase 3: reusable asset library, multi-image vision analysis & platfor
     const projBAfterModel = applyModelMcp.result.structuredContent.project;
     assert.equal(projBAfterModel.modelAppearanceNotes, '25岁短发干练职场女生，米白色西装外套');
     assert.ok(compileVideoPrompt({ project: projBAfterModel }).includes('25岁短发干练职场女生'));
+    assert.ok(compileImagePrompt({ project: projBAfterModel, slot: 'first' }).includes('25岁短发干练职场女生'));
+    assert.ok(compileImagePrompt({ project: projBAfterModel, slot: 'last' }).includes('25岁短发干练职场女生'));
 
     const applyBrandMcp = await mcp('tools/call', {
       name: 'commerce_apply_asset',
