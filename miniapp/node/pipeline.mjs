@@ -35,6 +35,12 @@ import {
   pickWorkflowOption,
   shotSubmitDuration,
 } from './pipeline/helpers.mjs';
+import {
+  buildIpAvatarPrompt,
+  decorateShotsForIpTalk,
+  getIpAvatarStyle,
+  normalizeIpAvatar,
+} from './ip-avatar.mjs';
 import { createAssetHandlers } from './pipeline/assets.mjs';
 import { createDeliveryHandlers } from './pipeline/delivery.mjs';
 
@@ -1431,10 +1437,23 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
   }
 
   async function executeSingleShotSubmission(jobId, project, scene, tier) {
-    await updateJobProgress(jobId, 20, '正在上传商品锁定参考图...');
+    await updateJobProgress(jobId, 20, '正在上传商品与数字人参考图...');
     const productUrls = await uploadProjectImagesToProvider(project);
-    let firstFrameUrl = productUrls[0] || '';
-    if (project.lockFrame?.id) {
+    let ipAvatarUrl = '';
+    if (project.ipAvatar?.avatarMedia?.id) {
+      ipAvatarUrl = await uploadFrameUrl(project.ipAvatar.avatarMedia.id);
+    }
+    let voiceSampleUrl = '';
+    if (project.ipAvatar?.voiceSampleMedia?.id) {
+      try {
+        voiceSampleUrl = await uploadFrameUrl(project.ipAvatar.voiceSampleMedia.id);
+      } catch (err) {
+        context.logger?.warn?.('ip_voice_sample_upload_skip', { message: err?.message });
+      }
+    }
+
+    let firstFrameUrl = ipAvatarUrl || productUrls[0] || '';
+    if (!ipAvatarUrl && project.lockFrame?.id) {
       const lockUrl = await uploadFrameUrl(project.lockFrame.id);
       if (lockUrl) firstFrameUrl = lockUrl;
     }
@@ -1454,6 +1473,8 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     }
 
     await updateJobProgress(jobId, 60, `正在向 ${tier.label} 提交视频生成任务...`);
+    const hasIpAvatar = Boolean(ipAvatarUrl);
+    const hasVoiceSample = Boolean(voiceSampleUrl);
     const prompt = compileVideoPrompt({
       project,
       scene,
@@ -1462,10 +1483,12 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       tierId: tier.id,
       refCount: productUrls.length,
       useFirstLast,
+      hasIpAvatar,
+      hasVoiceSample,
     });
-    const refImgs = firstFrameUrl
-      ? [firstFrameUrl, ...productUrls.filter((u) => u !== firstFrameUrl)]
-      : productUrls;
+    const refImgs = hasIpAvatar
+      ? [ipAvatarUrl, ...productUrls.filter((u) => u !== ipAvatarUrl)]
+      : (firstFrameUrl ? [firstFrameUrl, ...productUrls.filter((u) => u !== firstFrameUrl)] : productUrls);
     const submitMode = useFirstLast
       ? 'firstLast'
       : (tier.id === 'flagship_h3' && refImgs.length ? 'collection' : 'keyframe');
@@ -1480,6 +1503,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       firstFrameUrl,
       lastFrameUrl: useFirstLast ? lastFrameUrl : '',
       referenceImageUrls: refImgs,
+      referenceAudioUrls: hasVoiceSample ? [voiceSampleUrl] : [],
     });
 
     await updateJobProgress(jobId, 68, '云端视频渲染排队中，可关闭弹窗稍后回来查看...', {
@@ -2374,6 +2398,151 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     emit,
   });
 
+  /**
+   * v2.4 数字人 IP 工坊：基于用户上传的 1-4 张真人照片调用 H3 Image 生成形神兼备的网感定妆候选图，
+   * 可选直接保存为可复用 `model` 资产（数字人 IP 档案）。
+   */
+  async function generateIpAvatar(input = {}) {
+    const sourceMediaIds = Array.isArray(input.sourceMediaIds)
+      ? input.sourceMediaIds.map((id) => String(id || '').trim()).filter(Boolean).slice(0, 4)
+      : [];
+    const sourcePhotos = [];
+    const refUrls = [];
+    for (const mid of sourceMediaIds) {
+      const meta = await mediaStore.getMeta(mid);
+      if (!meta) continue;
+      sourcePhotos.push({
+        id: meta.id,
+        kind: meta.kind,
+        filename: meta.filename,
+        mimeType: meta.mimeType,
+        bytes: meta.bytes,
+        url: meta.url || `/api/media/${meta.id}`,
+      });
+      const uploadedUrl = await uploadFrameUrl(meta.id);
+      if (uploadedUrl) refUrls.push(uploadedUrl);
+    }
+
+    const style = getIpAvatarStyle(input.styleId || 'studio_founder');
+    const ratio = String(input.ratio || '9:16').trim();
+    const count = Math.min(3, Math.max(1, Number(input.count) || 2));
+    const pose = input.pose === 'holding_product' ? 'holding_product' : 'talking_head';
+
+    const candidates = [];
+    for (let i = 0; i < count; i += 1) {
+      const prompt = buildIpAvatarPrompt({
+        styleId: style.id,
+        personaNotes: input.personaNotes || '',
+        appearanceNotes: input.appearanceNotes || '',
+        pose,
+        ratio,
+        variantIndex: i,
+      });
+      const img = await matrix.generateImage({
+        prompt,
+        ratio,
+        resolution: '2K',
+        referenceImageUrls: refUrls,
+        projectId: input.projectId || 'ip_avatars',
+      });
+      candidates.push({
+        id: img.id,
+        kind: 'image',
+        filename: img.filename,
+        mimeType: img.mimeType,
+        bytes: img.bytes,
+        url: img.url || `/api/media/${img.id}`,
+        styleId: style.id,
+        styleLabel: style.label,
+        pose,
+        variantIndex: i,
+      });
+    }
+
+    let voiceSampleMedia = null;
+    if (input.voiceSampleMediaId) {
+      const vm = await mediaStore.getMeta(String(input.voiceSampleMediaId).trim());
+      if (vm) {
+        voiceSampleMedia = {
+          id: vm.id,
+          kind: vm.kind,
+          filename: vm.filename,
+          mimeType: vm.mimeType,
+          bytes: vm.bytes,
+          url: vm.url || `/api/media/${vm.id}`,
+        };
+      }
+    }
+
+    let asset = null;
+    if (input.saveAsAsset !== false && candidates.length) {
+      const pickIdx = Math.min(candidates.length - 1, Math.max(0, Number(input.selectedIndex) || 0));
+      asset = await assetHandlers.saveAsset({
+        type: 'model',
+        name: String(input.name || `${style.label} · 我的数字人IP`).trim(),
+        styleId: style.id,
+        style: style.label,
+        personaNotes: input.personaNotes || '',
+        appearanceNotes: input.appearanceNotes || '',
+        catchphrases: input.catchphrases || [],
+        voiceId: input.voiceId || 'male-qn-qingse',
+        voiceEmotion: input.voiceEmotion || 'happy',
+        avatarMedia: candidates[pickIdx],
+        secondaryPoseMedia: candidates[pickIdx === 0 ? 1 : 0] ?? null,
+        sourcePhotos,
+        voiceSampleMedia,
+        isDigitalHuman: true,
+      });
+    }
+
+    return {
+      ok: true,
+      style,
+      candidates,
+      sourcePhotos,
+      voiceSampleMedia,
+      asset,
+    };
+  }
+
+  /**
+   * 将数字人 IP 档案绑定到项目，可选自动为分镜注入 IP 口播 + A/B-Roll 防站桩运镜提示。
+   */
+  async function bindIpAvatar(projectId, input = {}) {
+    const project = await store.getProject(projectId);
+    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
+
+    let ipAvatar = null;
+    let boundAsset = null;
+    if (input.assetId) {
+      const res = await assetHandlers.applyAssetToProject(projectId, input.assetId);
+      boundAsset = res.asset;
+      ipAvatar = res.project?.ipAvatar ?? null;
+    } else if (input.ipAvatar && typeof input.ipAvatar === 'object') {
+      ipAvatar = normalizeIpAvatar(input.ipAvatar);
+      const patch = {
+        ipAvatar,
+        voiceId: ipAvatar.voiceId || project.voiceId,
+        voiceEmotion: ipAvatar.voiceEmotion || project.voiceEmotion,
+      };
+      if (ipAvatar.avatarMedia) patch.lockFrame = ipAvatar.avatarMedia;
+      if (ipAvatar.appearanceNotes || ipAvatar.personaNotes) {
+        patch.modelAppearanceNotes = [ipAvatar.appearanceNotes, ipAvatar.personaNotes].filter(Boolean).join('；');
+      }
+      await updateScript(projectId, patch);
+    } else {
+      throw Object.assign(new Error('请提供 assetId 或 ipAvatar 对象'), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
+
+    let latest = await store.getProject(projectId);
+    if (input.applyAbRoll && ipAvatar && Array.isArray(latest?.shots) && latest.shots.length) {
+      const decorated = decorateShotsForIpTalk(latest.shots, ipAvatar, latest.productName);
+      latest = await updateScript(projectId, { shots: decorated });
+    }
+
+    return { ok: true, project: latest, asset: boundAsset, ipAvatar: latest?.ipAvatar ?? ipAvatar };
+  }
+
   return {
     loadScenes,
     loadPresets,
@@ -2399,6 +2568,8 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     saveAsset: assetHandlers.saveAsset,
     deleteAsset: assetHandlers.deleteAsset,
     applyAssetToProject: assetHandlers.applyAssetToProject,
+    generateIpAvatar,
+    bindIpAvatar,
     previewVoiceover: deliveryHandlers.previewVoiceover,
     rerenderPostProduction: deliveryHandlers.rerenderPostProduction,
     transcodeProjectRatio: deliveryHandlers.transcodeProjectRatio,
