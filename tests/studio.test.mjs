@@ -24,6 +24,7 @@ import {
   SPEAKING_CHARS_PER_SEC,
 } from '../miniapp/node/creative-engine.mjs';
 import { start } from '../miniapp/node/server.mjs';
+import { isJobPollExpired } from '../miniapp/node/pipeline.mjs';
 
 const PLUGIN_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -1067,8 +1068,11 @@ test('7. v2.0 end-to-end: dual lock-frame FL2VA, multi-shot assembly with real f
     const pollingProjectB = await getProject(pidB);
     assert.ok(pollingProjectB.shots.every((s) => s.clipStatus === 'polling' && s.clipTaskId));
 
-    // 模拟服务重启：用同一个 dataDir 重新启动，断点恢复轮询并真实拼接
+    // 模拟服务重启（且模拟停机超过 2 小时）：用同一个 dataDir 重新启动，断点恢复轮询并真实拼接
     await handle.dispose();
+    await createStore(dataDir).updateJob(jobBId, {
+      createdAt: new Date(Date.now() - 2 * 3600_000).toISOString(),
+    });
     handle = await start(context);
     base = `http://127.0.0.1:${handle.port}`;
 
@@ -1256,6 +1260,21 @@ test('8. Review fixes: atomic media-store + GC, orphaned running recovery, 409 c
   assert.ok(!imgPrompt169.includes('16:9 竖屏'), '16:9 图片提示词不应硬编码竖屏');
   assert.ok(vidPrompt169.includes('横屏16:9'), '16:9 视频提示词应标注横屏');
 
+  // 8.2b isJobPollExpired: single 30m / multi_shot 60m / pollResumedAt reset
+  const now = Date.now();
+  assert.equal(isJobPollExpired({ mode: 'single', createdAt: new Date(now - 2 * 3600_000).toISOString() }, now), true);
+  assert.equal(
+    isJobPollExpired(
+      { mode: 'single', createdAt: new Date(now - 2 * 3600_000).toISOString(), pollResumedAt: new Date(now).toISOString() },
+      now,
+    ),
+    false,
+  );
+  assert.equal(isJobPollExpired({ mode: 'single', createdAt: new Date(now - 45 * 60_000).toISOString() }, now), true);
+  assert.equal(isJobPollExpired({ mode: 'multi_shot', createdAt: new Date(now - 45 * 60_000).toISOString() }, now), false);
+  assert.equal(isJobPollExpired({ mode: 'multi_shot', createdAt: new Date(now - 61 * 60_000).toISOString() }, now), true);
+  assert.equal(isJobPollExpired({}, now), false);
+
   // 8.3 Concurrent media-store writes (atomic index) + deleteByProject GC
   const mediaStore = createMediaStore(dataDir);
   const savedBatch = await Promise.all(
@@ -1288,6 +1307,20 @@ test('8. Review fixes: atomic media-store + GC, orphaned running recovery, 409 c
     status: 'running',
     progress: 30,
     stageLabel: '正在提交...',
+  });
+  await preStore.saveJob({
+    id: 'job_stale_poll',
+    projectId: 'proj_stale',
+    tier: 'token_plan',
+    model: 'MiniMax-Hailuo-2.3',
+    mode: 'single',
+    productionMode: 'single',
+    status: 'polling',
+    providerTaskId: 'vt_stale',
+    providerModel: 'MiniMax-Hailuo-2.3',
+    progress: 70,
+    stageLabel: '云端渲染中',
+    createdAt: new Date(Date.now() - 2 * 3600_000).toISOString(),
   });
 
   const mockTools = [
@@ -1434,6 +1467,42 @@ test('8. Review fixes: atomic media-store + GC, orphaned running recovery, 409 c
       body: JSON.stringify({ tier: 'token_plan', productionMode: 'single' }),
     });
     assert.equal(gen2.status, 409);
+
+    // Concurrent simultaneous generate-video calls race guard (sync in-memory lock)
+    const concCreateRes = await fetch(`${base}/mcp/commerce`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'tools/call',
+        params: {
+          name: 'commerce_create_project',
+          arguments: { sceneId: 'beauty', productName: '清透防晒霜', productionMode: 'single' },
+        },
+      }),
+    });
+    const concProj = (await concCreateRes.json()).result.structuredContent.project;
+    const [raceA, raceB] = await Promise.all([
+      fetch(`${base}/api/projects/${concProj.id}/generate-video`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ tier: 'token_plan', productionMode: 'single' }),
+      }),
+      fetch(`${base}/api/projects/${concProj.id}/generate-video`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ tier: 'token_plan', productionMode: 'single' }),
+      }),
+    ]);
+    assert.deepEqual([raceA.status, raceB.status].sort((a, b) => a - b), [200, 409]);
+
+    // Restart poll window renewal: stale polling job stays polling after boot poll (800ms)
+    await new Promise((r) => setTimeout(r, 1500));
+    const staleRes = await fetch(`${base}/api/jobs/job_stale_poll`);
+    const staleJson = await staleRes.json();
+    assert.equal(staleJson.job.status, 'polling', '重启后旧 polling 任务应刷新窗口并继续轮询而非直接超时失败');
+    assert.ok(staleJson.job.pollResumedAt, 'restore() 应写入 pollResumedAt');
   } finally {
     await handle.dispose();
     mockCdn.close();
