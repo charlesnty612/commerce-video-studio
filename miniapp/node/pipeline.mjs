@@ -43,6 +43,7 @@ import {
 } from './ip-avatar.mjs';
 import { createAssetHandlers } from './pipeline/assets.mjs';
 import { createDeliveryHandlers } from './pipeline/delivery.mjs';
+import { buildWinnerClonePayload, normalizeMetrics } from './metrics.mjs';
 
 export { isJobPollExpired };
 
@@ -2570,6 +2571,38 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     return { ok: true, project: latest, asset: boundAsset, ipAvatar: latest?.ipAvatar ?? ipAvatar };
   }
 
+  async function updateProjectMetrics(projectId, input = {}) {
+    const project = await store.getProject(projectId);
+    if (!project) {
+      throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
+    }
+    const metrics = normalizeMetrics(input, project.metrics);
+    const updated = await store.updateProject(projectId, (cur) => ({ ...cur, metrics }));
+    emit('project.updated', { project: updated });
+    return { ok: true, metrics, project: updated };
+  }
+
+  async function cloneWinnerProject(projectId, { variantTag = '' } = {}) {
+    const project = await store.getProject(projectId);
+    if (!project) {
+      throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
+    }
+    const payload = buildWinnerClonePayload(project, { variantTag });
+    const created = await createProject(payload);
+    const hydrated = await store.updateProject(created.id, (cur) => ({
+      ...cur,
+      hooks: payload.hooks ?? cur.hooks,
+      selectedHookIndex: payload.selectedHookIndex ?? 0,
+      shots: payload.shots ?? cur.shots,
+      ipAvatar: payload.ipAvatar ?? cur.ipAvatar,
+      postProduction: payload.postProduction ?? cur.postProduction,
+      clonedFromProjectId: payload.clonedFromProjectId,
+      clonedWinningVariant: payload.clonedWinningVariant,
+    }));
+    emit('project.updated', { project: hydrated });
+    return { ok: true, project: hydrated, sourceProjectId: projectId, variantTag: payload.clonedWinningVariant };
+  }
+
   return {
     loadScenes,
     loadPresets,
@@ -2602,6 +2635,9 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     transcodeProjectRatio: deliveryHandlers.transcodeProjectRatio,
     exportDeliveryBundle: deliveryHandlers.exportDeliveryBundle,
     extractCustomCoverFrame: deliveryHandlers.extractCustomCoverFrame,
+    localizeProject: deliveryHandlers.localizeProject,
+    updateProjectMetrics,
+    cloneWinnerProject,
     runProjectQc: deliveryHandlers.runProjectQc,
     pollPendingJobsOnce,
     restore,
