@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
 import { normalizePlatform } from '../compliance.mjs';
+import { normalizeIpAvatar } from '../ip-avatar.mjs';
 import { normalizePostProduction } from '../post-production.mjs';
 
 const ASSET_TYPES = new Set(['product', 'model', 'brand']);
@@ -35,6 +36,13 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
       for (const r of (p.ratioExports || [])) {
         addId(r?.video?.id);
       }
+      // v2.4 数字人 IP 媒体保护
+      if (p.ipAvatar) {
+        addId(p.ipAvatar.avatarMedia?.id);
+        addId(p.ipAvatar.secondaryPoseMedia?.id);
+        addId(p.ipAvatar.voiceSampleMedia?.id);
+        for (const sp of (p.ipAvatar.sourcePhotos || [])) addId(sp?.id);
+      }
     }
 
     for (const a of assets) {
@@ -42,6 +50,10 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
       const pl = a.payload || {};
       for (const m of (pl.productMedia || [])) addId(m?.id);
       addId(pl.lockFrame?.id);
+      addId(pl.avatarMedia?.id);
+      addId(pl.secondaryPoseMedia?.id);
+      addId(pl.voiceSampleMedia?.id);
+      for (const sp of (pl.sourcePhotos || [])) addId(sp?.id);
     }
     return protectedIds;
   }
@@ -93,15 +105,37 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
         lockFrame: clonedLock,
       };
     } else if (type === 'model') {
-      defaultName = String(input.name || input.modelName || '专属出镜人设').trim();
-      const rawLock = input.lockFrame ?? sourceProject?.lockFrame ?? null;
-      const clonedLock = rawLock ? await cloneMediaItem(rawLock, assetOwner) : null;
+      const srcIp = sourceProject?.ipAvatar ?? null;
+      defaultName = String(input.name || input.modelName || srcIp?.name || '专属出镜人设').trim();
+      const rawAvatar = input.avatarMedia ?? input.lockFrame ?? srcIp?.avatarMedia ?? sourceProject?.lockFrame ?? null;
+      const rawSecondary = input.secondaryPoseMedia ?? srcIp?.secondaryPoseMedia ?? null;
+      const rawVoiceSample = input.voiceSampleMedia ?? srcIp?.voiceSampleMedia ?? null;
+      const rawSourcePhotos = Array.isArray(input.sourcePhotos) ? input.sourcePhotos : (srcIp?.sourcePhotos || []);
+      const [clonedAvatar, clonedSecondary, clonedVoiceSample, clonedSourcePhotos] = await Promise.all([
+        rawAvatar ? cloneMediaItem(rawAvatar, assetOwner) : null,
+        rawSecondary ? cloneMediaItem(rawSecondary, assetOwner) : null,
+        rawVoiceSample ? cloneMediaItem(rawVoiceSample, assetOwner) : null,
+        Promise.all(rawSourcePhotos.slice(0, 4).map((m) => cloneMediaItem(m, assetOwner))),
+      ]);
+      const normalized = normalizeIpAvatar({
+        assetId: id,
+        name: String(input.name || defaultName).trim(),
+        styleId: input.styleId ?? srcIp?.styleId ?? 'studio_founder',
+        personaNotes: input.personaNotes ?? srcIp?.personaNotes ?? '',
+        appearanceNotes: input.appearanceNotes ?? srcIp?.appearanceNotes ?? sourceProject?.modelAppearanceNotes ?? '',
+        catchphrases: input.catchphrases ?? srcIp?.catchphrases ?? [],
+        voiceId: input.voiceId ?? srcIp?.voiceId ?? sourceProject?.voiceId ?? 'male-qn-qingse',
+        voiceEmotion: input.voiceEmotion ?? srcIp?.voiceEmotion ?? sourceProject?.voiceEmotion ?? 'happy',
+        avatarMedia: clonedAvatar,
+        secondaryPoseMedia: clonedSecondary,
+        sourcePhotos: clonedSourcePhotos.filter(Boolean),
+        voiceSampleMedia: clonedVoiceSample,
+      });
       payload = {
-        voiceId: String(input.voiceId ?? sourceProject?.voiceId ?? 'male-qn-qingse').trim(),
-        voiceEmotion: String(input.voiceEmotion ?? sourceProject?.voiceEmotion ?? 'happy').trim(),
-        style: String(input.style ?? sourceProject?.style ?? '真实种草').trim(),
-        appearanceNotes: String(input.appearanceNotes ?? sourceProject?.modelAppearanceNotes ?? '').trim(),
-        lockFrame: clonedLock,
+        ...normalized,
+        style: String(input.style ?? sourceProject?.style ?? normalized.styleLabel ?? '真实种草').trim(),
+        lockFrame: clonedAvatar,
+        isDigitalHuman: Boolean(input.isDigitalHuman ?? (clonedAvatar && (clonedSourcePhotos.length > 0 || input.styleId))),
       };
     } else {
       defaultName = String(input.name || input.brandName || '品牌视觉规范').trim();
@@ -156,8 +190,25 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
       if (p.voiceId) patch.voiceId = p.voiceId;
       if (p.voiceEmotion) patch.voiceEmotion = p.voiceEmotion;
       if (p.style) patch.style = p.style;
-      if (p.appearanceNotes) patch.modelAppearanceNotes = p.appearanceNotes;
-      if (p.lockFrame) patch.lockFrame = p.lockFrame;
+      if (p.appearanceNotes || p.personaNotes) {
+        patch.modelAppearanceNotes = [p.appearanceNotes, p.personaNotes].filter(Boolean).join('；');
+      }
+      const primaryImg = p.avatarMedia ?? p.lockFrame ?? null;
+      if (primaryImg) patch.lockFrame = primaryImg;
+      const isDigitalHumanAsset = p.isDigitalHuman === true || (
+        p.isDigitalHuman === undefined && Boolean(
+          p.avatarMedia?.id
+          || (Array.isArray(p.sourcePhotos) && p.sourcePhotos.length > 0),
+        )
+      );
+      if (isDigitalHumanAsset) {
+        patch.ipAvatar = normalizeIpAvatar({
+          ...p,
+          assetId: asset.id,
+          name: asset.name || p.name,
+          avatarMedia: primaryImg,
+        });
+      }
     } else if (asset.type === 'brand') {
       if (p.targetPlatform) patch.targetPlatform = normalizePlatform(p.targetPlatform);
       if (p.postProduction) {

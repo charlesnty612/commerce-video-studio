@@ -440,7 +440,53 @@ export const MCP_TOOLS = [
       },
       required: ['projectId', 'shotId', 'mediaId'],
     },
-  }
+  },
+  {
+    name: 'commerce_create_ip_avatar',
+    description:
+      '基于用户上传的 1-4 张真人照片调用 H3 Image 生成「形神兼备、更有网感」的数字人 IP 定妆照，并自动保存为可复用的数字人 IP 档案（model 资产），支持绑定本人原声样本与人设口吻。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        name: { type: 'string', description: '数字人 IP 名称（如：老陈选品主理人）' },
+        sourceMediaIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '已上传的本人照片 mediaId 数组（1-4 张）',
+        },
+        styleId: {
+          type: 'string',
+          enum: ['studio_founder', 'cozy_lifestyle', 'pro_educator', 'outdoor_vlog'],
+          description: '网感风格：studio_founder 质感主理人棚拍 / cozy_lifestyle 自然居家 / pro_educator 轻职场干货 / outdoor_vlog 户外随拍',
+        },
+        personaNotes: { type: 'string', description: '人设气质与口播风格（如：接地气选品主理人、犀利成分党）' },
+        appearanceNotes: { type: 'string', description: '需保留的个人特征补充（如：戴黑框眼镜、齐肩短发）' },
+        voiceId: { type: 'string', description: '默认配音音色 ID' },
+        voiceEmotion: { type: 'string', description: '默认口播情绪' },
+        voiceSampleMediaId: { type: 'string', description: '可选：10-30 秒本人原声样本 mediaId（供 H3 旗舰声线参考）' },
+        count: { type: 'number', description: '生成候选图张数（1-3，默认 2）' },
+        ratio: { type: 'string', description: '画幅，默认 9:16' },
+        saveAsAsset: { type: 'boolean', description: '是否自动存为可复用数字人 IP 档案（默认 true）' },
+      },
+      required: ['sourceMediaIds'],
+    },
+  },
+  {
+    name: 'commerce_bind_ip_avatar',
+    description:
+      '为指定带货项目一键绑定已创建的数字人 IP 档案（assetId），在 H3 旗舰出片时自动通过 @图片1 锁定数字人形象、@音频1 参考声线并开启原生有声口播；可选 applyAbRoll 自动编排防站桩多镜结构。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        projectId: { type: 'string', description: '项目 ID' },
+        assetId: { type: 'string', description: '数字人 IP 档案资产 ID（model 类型）' },
+        applyAbRoll: { type: 'boolean', description: '是否自动为分镜注入 IP 近景口播 + 商品同框防站桩提示' },
+      },
+      required: ['projectId', 'assetId'],
+    },
+  },
 ];
 
 function jsonRpcResult(res, id, result) {
@@ -773,6 +819,27 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
           shot: result.shot,
           project: result.project,
           note: `已为分镜 ${args.shotId} 挂载实拍素材，多镜生成时将跳过该镜云端渲染并直接混剪拼接。`,
+        }));
+      }
+      if (toolName === 'commerce_create_ip_avatar') {
+        const result = await pipeline.generateIpAvatar(args ?? {});
+        return jsonRpcResult(res, id, toolSuccess({
+          style: result.style,
+          candidates: result.candidates,
+          asset: result.asset,
+          note: `已生成 ${result.candidates.length} 张「${result.style.label}」网感数字人定妆照${result.asset ? `，并保存为数字人 IP 档案（${result.asset.id}）` : ''}。`,
+        }));
+      }
+      if (toolName === 'commerce_bind_ip_avatar') {
+        const result = await pipeline.bindIpAvatar(args?.projectId, {
+          assetId: args?.assetId,
+          applyAbRoll: Boolean(args?.applyAbRoll),
+        });
+        return jsonRpcResult(res, id, toolSuccess({
+          projectId: args?.projectId,
+          ipAvatar: result.ipAvatar,
+          project: result.project,
+          note: `已绑定数字人 IP「${result.ipAvatar?.name || ''}」到当前项目，选择旗舰 H3 档位即可直出口型同步的有声 IP 口播视频。`,
         }));
       }
     } catch (err) {
