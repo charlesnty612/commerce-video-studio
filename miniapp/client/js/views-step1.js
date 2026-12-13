@@ -277,7 +277,7 @@ export function renderStep1(container, proj) {
               <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px;">
                 <img src="${esc(proj.ipAvatar.avatarMedia.url)}" alt="" style="width:44px;height:58px;object-fit:cover;border-radius:8px;border:1px solid rgba(0,0,0,0.1);" />
                 <div style="font-size:12px;line-height:1.5;">
-                  <div><strong>已绑定 IP：${esc(proj.ipAvatar.name || '我的数字人')}</strong>（${esc(proj.ipAvatar.styleLabel || '网感定妆')}）</div>
+                  <div><strong>已绑定 IP：${esc(proj.ipAvatar.name || '我的数字人')}</strong>（${esc(proj.ipAvatar.styleLabel || '网感定妆')}${proj.ipAvatar.posePack && Object.keys(proj.ipAvatar.posePack).length >= 3 ? ' · 📸 3 机位防站桩包' : ''}）</div>
                   <div class="section-sub">${proj.ipAvatar.voiceSampleMedia ? '🎙️ 已绑定本人原声样本 · ' : ''}选择「有声旗舰版 H3」即可直出口型同步 IP 口播</div>
                 </div>
               </div>
@@ -301,6 +301,10 @@ export function renderStep1(container, proj) {
                   <button class="btn btn-sm" id="ipUploadPhotoBtn" type="button">📷 上传本人照片 (${state.ipStudio.sourcePhotos.length}/3)</button>
                   <input type="file" id="ipVoiceFileInput" accept="audio/*" class="hidden" />
                   <button class="btn btn-sm" id="ipUploadVoiceBtn" type="button">${state.ipStudio.voiceSample ? '🎙️ 已传原声样本' : '🎙️ 可选：传本人原声 (10-30s)'}</button>
+                  <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;margin:0;cursor:pointer;">
+                    <input type="checkbox" id="ipPosePackCheck" ${state.ipStudio.generatePosePack ? 'checked' : ''} />
+                    <span>📸 3 机位定妆包</span>
+                  </label>
                   <button class="btn btn-primary btn-sm" id="ipGenerateBtn" type="button" ${state.busyAction === 'ip_gen' ? 'disabled' : ''}>
                     ${state.busyAction === 'ip_gen' ? 'H3 Image 精修中...' : '✨ 生成网感数字人并绑定'}
                   </button>
@@ -516,6 +520,7 @@ export function renderStep1(container, proj) {
   document.getElementById('ipNameInput')?.addEventListener('input', (e) => { state.ipStudio.name = e.target.value; });
   document.getElementById('ipPersonaInput')?.addEventListener('input', (e) => { state.ipStudio.personaNotes = e.target.value; });
   document.getElementById('ipStyleSelect')?.addEventListener('change', (e) => { state.ipStudio.styleId = e.target.value; });
+  document.getElementById('ipPosePackCheck')?.addEventListener('change', (e) => { state.ipStudio.generatePosePack = e.target.checked; });
   document.getElementById('ipUploadPhotoBtn')?.addEventListener('click', () => document.getElementById('ipPhotoFileInput')?.click());
   document.getElementById('ipPhotoFileInput')?.addEventListener('change', async (e) => {
     const files = [...(e.target.files || [])].slice(0, 3);
@@ -553,7 +558,8 @@ export function renderStep1(container, proj) {
           personaNotes: state.ipStudio.personaNotes,
           sourceMediaIds: state.ipStudio.sourcePhotos.map((m) => m.id),
           voiceSampleMediaId: state.ipStudio.voiceSample?.id || '',
-          count: 2,
+          generatePosePack: Boolean(state.ipStudio.generatePosePack),
+          count: state.ipStudio.generatePosePack ? 3 : 2,
           saveAsAsset: true,
         }),
       });
