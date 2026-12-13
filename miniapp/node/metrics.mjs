@@ -51,12 +51,15 @@ export function normalizeMetrics(input = {}, prev = null) {
       };
     });
 
-  let winningVariantTag = String(src.winningVariantTag ?? prev?.winningVariantTag ?? '').trim().toUpperCase().slice(0, 4) || null;
+  const hasExplicitWinner = Object.prototype.hasOwnProperty.call(src, 'winningVariantTag');
+  let winningVariantTag = hasExplicitWinner
+    ? (String(src.winningVariantTag ?? '').trim().toUpperCase().slice(0, 4) || null)
+    : (String(prev?.winningVariantTag ?? '').trim().toUpperCase().slice(0, 4) || null);
   let bestVariant = null;
   for (const vm of variantMetrics) {
     if (!bestVariant || vm.score > bestVariant.score) {
       bestVariant = vm;
-      winningVariantTag = vm.variantTag;
+      if (!hasExplicitWinner) winningVariantTag = vm.variantTag;
     }
   }
 
@@ -116,20 +119,31 @@ export function buildWinnerClonePayload(project, { variantTag = '' } = {}) {
     ? [winningHook, ...existingHooks.filter((h) => h !== winningHook)].slice(0, 3)
     : existingHooks;
 
-  const nextShots = (Array.isArray(project.shots) ? project.shots : []).map((s, idx) => ({
-    ...s,
-    voiceover: idx === 0 && winningHook ? winningHook.replace(/^[^：:]{1,12}[：:]\s*"?|"?$/g, '').trim() || winningHook : s.voiceover,
-    clipStatus: 'idle',
-    clipMedia: null,
-    clipTaskId: null,
-    clipError: null,
-  }));
+  const nextShots = (Array.isArray(project.shots) ? project.shots : []).map((s, idx) => {
+    const { clipSource: _cs, trimStart: _ts, trimEnd: _te, ...restShot } = s || {};
+    return {
+      ...restShot,
+      voiceover: idx === 0 && winningHook ? winningHook.replace(/^[^：:]{1,12}[：:]\s*"?|"?$/g, '').trim() || winningHook : s.voiceover,
+      clipStatus: 'idle',
+      clipMedia: null,
+      clipTaskId: null,
+      clipError: null,
+    };
+  });
+
+  const nextPost = project.postProduction
+    ? {
+        ...project.postProduction,
+        ...(winningHook ? { coverTitle: '', coverTimestamp: null } : {}),
+      }
+    : undefined;
 
   return {
     title: `${project.productName || project.title || '爆款项目'} · 爆款复刻${desiredTag ? `(Hook ${desiredTag})` : ''}`,
     sceneId: project.sceneId || 'template',
     workflowOptionId: project.workflowChoice?.optionId || '',
     productionMode: project.productionMode || 'single',
+    mode: project.mode || 'product',
     ratio: project.ratio || '9:16',
     duration: Number(project.duration) || 6,
     tier: project.tier || 'token_plan',
@@ -140,8 +154,17 @@ export function buildWinnerClonePayload(project, { variantTag = '' } = {}) {
     style: project.style || '',
     voiceId: project.voiceId || '',
     voiceEmotion: project.voiceEmotion || '',
+    includeBgm: project.includeBgm !== false,
     productMedia: Array.isArray(project.productMedia) ? project.productMedia.map((m) => ({ ...m })) : [],
-    postProduction: project.postProduction ? { ...project.postProduction } : undefined,
+    realClips: Array.isArray(project.realClips) ? project.realClips.map((m) => ({ ...m })) : [],
+    referenceVideo: project.referenceVideo ? { ...project.referenceVideo } : null,
+    lockFrame: project.lockFrame ? { ...project.lockFrame } : null,
+    endLockFrame: project.endLockFrame ? { ...project.endLockFrame } : null,
+    publishCopy: project.publishCopy ? {
+      ...project.publishCopy,
+      hashtags: Array.isArray(project.publishCopy.hashtags) ? [...project.publishCopy.hashtags] : [],
+    } : undefined,
+    postProduction: nextPost,
     ipAvatar: project.ipAvatar ? { ...project.ipAvatar } : null,
     hooks: nextHooks,
     selectedHookIndex: 0,

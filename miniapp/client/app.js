@@ -2263,7 +2263,7 @@ function localizeCardHtml(proj) {
           ${exportsList.map((item) => `
             <div style="padding:10px;border:1px solid var(--border);border-radius:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
               <div>
-                <div style="font-weight:700;font-size:13px;">${esc(item.label || item.lang)} <span class="mini-chip">${esc(item.translationSource === 'agent' ? 'AI 翻译' : '本地转译')}</span></div>
+                <div style="font-weight:700;font-size:13px;">${esc(item.label || item.lang)} <span class="mini-chip">${esc(item.usedAgent ? 'AI 翻译' : '本地转译')}</span></div>
                 <div class="muted" style="font-size:12px;">${esc(item.publishCopy?.title || '')}</div>
               </div>
               ${item.video?.url ? `<a class="btn btn-sm" href="${esc(item.video.url)}?download=${encodeURIComponent((proj.productName || '成片') + '_' + item.lang + '.mp4')}" download>⬇️ 下载成片</a>` : ''}
@@ -2755,16 +2755,16 @@ function renderStep3(container, proj) {
 
   document.getElementById('saveMetricsBtn')?.addEventListener('click', async () => {
     if (state.busyAction) return;
+    const body = {
+      impressions: Number(document.getElementById('metricsImpressions')?.value || 0),
+      retention3s: Number(document.getElementById('metricsRetention3s')?.value || 0),
+      ctr: Number(document.getElementById('metricsCtr')?.value || 0),
+      orders: Number(document.getElementById('metricsOrders')?.value || 0),
+      winningVariantTag: document.getElementById('metricsWinnerVariant')?.value || '',
+    };
     state.busyAction = 'metrics';
     render();
     try {
-      const body = {
-        impressions: Number(document.getElementById('metricsImpressions')?.value || 0),
-        retention3s: Number(document.getElementById('metricsRetention3s')?.value || 0),
-        ctr: Number(document.getElementById('metricsCtr')?.value || 0),
-        orders: Number(document.getElementById('metricsOrders')?.value || 0),
-        winningVariantTag: document.getElementById('metricsWinnerVariant')?.value || '',
-      };
       const data = await apiFetch(`/api/projects/${proj.id}/metrics`, {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
@@ -2782,10 +2782,10 @@ function renderStep3(container, proj) {
 
   document.getElementById('cloneWinnerBtn')?.addEventListener('click', async () => {
     if (state.busyAction) return;
+    const variantTag = document.getElementById('metricsWinnerVariant')?.value || proj.metrics?.winningVariantTag || '';
     state.busyAction = 'clone_winner';
     render();
     try {
-      const variantTag = document.getElementById('metricsWinnerVariant')?.value || proj.metrics?.winningVariantTag || '';
       const data = await apiFetch(`/api/projects/${proj.id}/clone-winner`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
