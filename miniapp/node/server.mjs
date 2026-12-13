@@ -331,13 +331,24 @@ export async function start(context) {
         const project = await pipeline.generateScript(projectId, body);
         return sendJson(res, 200, { project });
       }
+      if (action === 'apply-pitch') {
+        const project = await pipeline.applyCreativePitch(projectId, body);
+        return sendJson(res, 200, { project });
+      }
       if (action === 'lock-frame') {
-        const project = await pipeline.generateLockFrame(projectId);
+        const project = await pipeline.generateLockFrame(projectId, { slot: body.slot || 'first' });
         return sendJson(res, 200, { project });
       }
       if (action === 'generate-video') {
-        const job = await pipeline.startVideoGeneration(projectId, { tier: body.tier });
+        const job = await pipeline.startVideoGeneration(projectId, {
+          tier: body.tier,
+          productionMode: body.productionMode,
+        });
         return sendJson(res, 200, { job });
+      }
+      if (action === 'reassemble') {
+        const result = await pipeline.reassembleMultiShot(projectId);
+        return sendJson(res, 200, { job: result.job, project: result.project });
       }
       if (action === 'compliance-fix') {
         const project = await pipeline.fixProjectCompliance(projectId);
@@ -356,6 +367,14 @@ export async function start(context) {
         ].join('\n');
         return sendJson(res, 200, { copyText });
       }
+    }
+
+    const shotRegenerateMatch = /^\/api\/projects\/([A-Za-z0-9_-]+)\/shots\/([A-Za-z0-9_-]+)\/regenerate$/.exec(path);
+    if (shotRegenerateMatch && req.method === 'POST') {
+      const [, projectId, shotId] = shotRegenerateMatch;
+      const body = await readJsonBody(req);
+      const result = await pipeline.regenerateSingleShot(projectId, shotId, { tier: body.tier });
+      return sendJson(res, 200, { job: result.job, project: result.project });
     }
 
     const jobMatch = /^\/api\/jobs\/([A-Za-z0-9_-]+)$/.exec(path);

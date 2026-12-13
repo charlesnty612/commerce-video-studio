@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +10,16 @@ import { fileURLToPath } from 'node:url';
 import { decodeHostConnectorValue } from '../miniapp/node/host-connector-value.mjs';
 import { buildUnderstandCompressionArgs, understandingPlan } from '../miniapp/node/ffmpeg.mjs';
 import { autoFixComplianceText, checkComplianceText, loadComplianceRules } from '../miniapp/node/compliance.mjs';
+import {
+  buildCreativePitches,
+  buildDeterministicProductDna,
+  buildSceneWorkflowScript,
+  compileImagePrompt,
+  compileVideoPrompt,
+  evaluateProjectPacing,
+  evaluateShotPacing,
+  SPEAKING_CHARS_PER_SEC,
+} from '../miniapp/node/creative-engine.mjs';
 import { start } from '../miniapp/node/server.mjs';
 
 const PLUGIN_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -81,6 +91,41 @@ test('2. 8 scenes and 8 viral presets integrity', async () => {
     assert.ok(sceneIds.has(p.sceneId), `preset ${p.id} references valid scene ${p.sceneId}`);
     assert.ok(p.sampleHooks.length >= 3 && p.shotTemplates.length >= 3);
   }
+
+  // v2.0：每个场景都必须带玩法（workflow）元数据，供单镜 / 多镜与双锁品首尾帧调度。
+  for (const s of scenes) {
+    assert.ok(
+      typeof s.workflowPromptLabel === 'string' && s.workflowPromptLabel.trim().length > 0,
+      `scene ${s.id} 缺少 workflowPromptLabel`,
+    );
+    assert.equal(typeof s.supportsDualLockFrame, 'boolean', `scene ${s.id} 缺少 supportsDualLockFrame`);
+    assert.ok(
+      ['single', 'multi_shot'].includes(s.recommendedProductionMode),
+      `scene ${s.id} 的 recommendedProductionMode 只能是 single / multi_shot`,
+    );
+    assert.ok(
+      Array.isArray(s.workflowOptions) && s.workflowOptions.length >= 3,
+      `scene ${s.id} 至少要有 3 套玩法`,
+    );
+    for (const option of s.workflowOptions) {
+      assert.ok(option.id && option.label && option.visualStyle && option.toneHint && option.cameraStyle);
+      assert.equal(typeof option.supportsFirstLast, 'boolean');
+    }
+    assert.equal(new Set(s.workflowOptions.map((o) => o.id)).size, s.workflowOptions.length);
+  }
+
+  const drama = scenes.find((s) => s.id === 'drama');
+  assert.equal(drama.workflowOptions.length, 4);
+  assert.deepEqual(
+    drama.workflowOptions.map((o) => o.id),
+    ['bestie_twist', 'office_awkward', 'family_daily', 'ancient_travel'],
+  );
+  assert.equal(drama.recommendedProductionMode, 'multi_shot');
+
+  const apparel = scenes.find((s) => s.id === 'apparel');
+  assert.equal(apparel.supportsDualLockFrame, true);
+  assert.equal(apparel.recommendedProductionMode, 'single');
+  assert.ok(apparel.workflowOptions.every((o) => o.supportsFirstLast === true));
 });
 
 test('3. Compliance scanner and auto-fix across all 4 risk categories', async () => {
@@ -378,7 +423,7 @@ test('5. Full HTTP, Media Range, Mock Matrix Pipeline (with real ffmpeg muxing),
     assert.ok(finalJob.outputVideo.url.startsWith('/api/media/'));
     assert.ok(finalJob.outputThumbnail.url.startsWith('/api/media/'));
 
-    // MCP Streamable HTTP tests (initialize, tools/list, all 7 tools, and invalid arg rejection)
+    // MCP Streamable HTTP tests (initialize, tools/list, all 9 tools, and invalid arg rejection)
     const mcpCall = async (method, params = {}, id = 1) => {
       const r = await fetch(`${restartedBase}/mcp/commerce`, {
         method: 'POST',
@@ -392,7 +437,7 @@ test('5. Full HTTP, Media Range, Mock Matrix Pipeline (with real ffmpeg muxing),
     assert.equal(initRpc.result.serverInfo.name, 'commerce-video-studio');
 
     const toolsRpc = await mcpCall('tools/list');
-    assert.equal(toolsRpc.result.tools.length, 7);
+    assert.equal(toolsRpc.result.tools.length, 9);
 
     const listScenesRpc = await mcpCall('tools/call', { name: 'commerce_list_scenes', arguments: {} });
     assert.equal(listScenesRpc.result.structuredContent.scenes.length, 8);
@@ -441,5 +486,734 @@ test('5. Full HTTP, Media Range, Mock Matrix Pipeline (with real ffmpeg muxing),
     await handle.dispose();
     mockCdn.close();
     await rm(tempRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* 通用小工具                                                          */
+/* ------------------------------------------------------------------ */
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function waitUntil(predicate, { attempts = 80, interval = 200, label = '条件' } = {}) {
+  for (let i = 0; i < attempts; i += 1) {
+    const value = await predicate();
+    if (value) return value;
+    await sleep(interval);
+  }
+  throw new Error(`等待超时：${label}`);
+}
+
+/* ------------------------------------------------------------------ */
+/* Test 6 — creative-engine v2.0 单元测试                              */
+/* ------------------------------------------------------------------ */
+
+test('6. creative-engine v2.0 unit: pacing states, Product DNA, 4 pitches, per-scene scripts, dual-track prompts', async () => {
+  const scenes = JSON.parse(await readFile(join(PLUGIN_ROOT, 'miniapp', 'templates', 'scenes.json'), 'utf8'));
+  const sceneById = new Map(scenes.map((s) => [s.id, s]));
+
+  /* 6.1 口播节奏：ok / tight / overflow 三态精确输出 + 超字提示 */
+  assert.equal(SPEAKING_CHARS_PER_SEC, 4.5);
+  assert.deepEqual(evaluateShotPacing('这件衣服真好用', 6), {
+    charCount: 7,
+    recommendedMin: 18,
+    recommendedMax: 27,
+    estimatedSeconds: 1.6,
+    status: 'ok',
+    tip: '节奏刚好（约 1.6s）',
+  });
+
+  const tight = evaluateShotPacing('好'.repeat(25), 6);
+  assert.deepEqual(tight, {
+    charCount: 25,
+    recommendedMin: 18,
+    recommendedMax: 27,
+    estimatedSeconds: 5.6,
+    status: 'tight',
+    tip: '节奏略满，注意语速',
+  });
+
+  const overflow = evaluateShotPacing('好'.repeat(30), 6);
+  assert.deepEqual(overflow, {
+    charCount: 30,
+    recommendedMin: 18,
+    recommendedMax: 27,
+    estimatedSeconds: 6.7,
+    status: 'overflow',
+    tip: '约需 6.7s，超出 6s 镜头约 3 字，建议精简',
+  });
+
+  // 标点、空白不计入发音字数；并以 6 秒镜头的字数上限为分界线
+  assert.equal(evaluateShotPacing('好用，真的！', 3).charCount, 4);
+  assert.equal(evaluateShotPacing('', 6).status, 'ok');
+  assert.equal(evaluateShotPacing('好'.repeat(27), 6).status, 'tight');
+  assert.equal(evaluateShotPacing('好'.repeat(28), 6).status, 'overflow');
+
+  const pacingSummary = evaluateProjectPacing([
+    { voiceover: '好'.repeat(30), seconds: 6 },
+    { voiceover: '好用', seconds: 3 },
+  ]);
+  assert.equal(pacingSummary.shotsWithPacing.length, 2);
+  assert.equal(pacingSummary.shotsWithPacing[0].pacing.status, 'overflow');
+  assert.equal(pacingSummary.shotsWithPacing[1].pacing.status, 'ok');
+  assert.deepEqual(pacingSummary.summary, {
+    totalSeconds: 9,
+    totalChars: 32,
+    overflowCount: 1,
+    status: 'overflow',
+  });
+
+  /* 6.2 Product DNA：确定性解构 */
+  const dnaInput = {
+    productName: '奶杏色针织开衫',
+    filename: 'cardigan_cream.png',
+    visionDescription: '奶杏色针织开衫，微宽松版型，领口罗纹清晰',
+    sellingPoints: ['遮肉显瘦', '面料软糯'],
+    targetAudience: '通勤女生',
+    sceneId: 'apparel',
+  };
+  const dna = buildDeterministicProductDna(dnaInput);
+  assert.equal(dna.productName, '奶杏色针织开衫');
+  assert.equal(dna.category, '服装穿搭');
+  assert.equal(dna.recommendedSceneId, 'apparel');
+  assert.equal(dna.targetAudience, '通勤女生');
+  assert.ok(dna.visualAnchor.includes('领口') && dna.visualAnchor.includes('锁品要求'));
+  assert.ok(dna.painScene.includes('通勤女生'));
+  assert.ok(dna.moneyShot.length >= 12);
+  assert.ok(dna.sellingPoints.length >= 3);
+  assert.deepEqual(buildDeterministicProductDna(dnaInput), dna, '同一入参必须返回完全一致的 Product DNA');
+
+  const fallbackDna = buildDeterministicProductDna({});
+  assert.equal(fallbackDna.productName, '精选好物');
+  assert.equal(fallbackDna.category, '通用好物');
+  assert.equal(fallbackDna.recommendedSceneId, 'template');
+  assert.ok(fallbackDna.visualAnchor && fallbackDna.painScene && fallbackDna.moneyShot);
+  assert.ok(fallbackDna.sellingPoints.length >= 3);
+
+  /* 6.3 创意企划卡：稳定产出 4 张差异化方向 */
+  const pitches = buildCreativePitches(dna, scenes);
+  assert.equal(pitches.length, 4);
+  assert.deepEqual(pitches.map((p) => p.id), ['pitch_1', 'pitch_2', 'pitch_3', 'pitch_4']);
+  assert.equal(new Set(pitches.map((p) => p.sceneId)).size, 4, '4 张企划卡必须落在 4 个不同场景');
+  assert.equal(new Set(pitches.map((p) => p.title)).size, 4);
+  assert.equal(new Set(pitches.map((p) => p.angle)).size, 4);
+  assert.equal(new Set(pitches.map((p) => p.hookPreview)).size, 4);
+  assert.equal(pitches[0].sceneId, dna.recommendedSceneId);
+  assert.deepEqual(buildCreativePitches(dna, scenes), pitches);
+  for (const card of pitches) {
+    const scene = sceneById.get(card.sceneId);
+    assert.ok(scene, `企划卡 ${card.id} 指向合法场景 ${card.sceneId}`);
+    assert.ok(card.title.includes(dna.productName) && card.title.includes(card.angle));
+    assert.ok(card.summary.includes(dna.sellingPoints[0]));
+    assert.ok(card.hookPreview.length > 6 && card.workflowOptionLabel);
+    assert.equal(card.productionMode, scene.recommendedProductionMode);
+    assert.ok(scene.workflowOptions.some((o) => o.id === card.workflowOptionId));
+  }
+
+  /* 6.4 场景 / 玩法差异化脚本 + 每条 shot 都带 pacing */
+  const buildSpec = (sceneId, productionMode = sceneById.get(sceneId).recommendedProductionMode, optionIndex = 0, duration) => {
+    const scene = sceneById.get(sceneId);
+    return buildSceneWorkflowScript({
+      project: {
+        productName: '奶杏色针织开衫',
+        sellingPoints: ['遮肉显瘦', '面料软糯', '三色可选好搭配'],
+        targetAudience: '通勤女生',
+        style: '真实种草',
+        sceneId,
+        duration: duration ?? scene.defaultDuration,
+      },
+      scene,
+      productDna: null,
+      workflowOption: scene.workflowOptions[optionIndex],
+      productionMode,
+      hookIndex: 0,
+    });
+  };
+
+  const dramaScript = buildSpec('drama', 'multi_shot');
+  const apparelScript = buildSpec('apparel', 'single');
+  const ugcScript = buildSpec('ugc', 'multi_shot');
+
+  assert.equal(dramaScript.shots.length, 3);
+  assert.deepEqual(dramaScript.shots.map((s) => s.seconds), [4, 6, 5]);
+  assert.equal(dramaScript.pacing.totalSeconds, 15);
+  assert.ok(dramaScript.shots[0].role.includes('冲突'));
+  assert.ok(dramaScript.hooks.length === 3 && new Set(dramaScript.hooks).size === 3);
+
+  assert.equal(apparelScript.shots.length, 3);
+  assert.deepEqual(apparelScript.shots.map((s) => s.seconds), [2, 2, 2]);
+  assert.equal(apparelScript.pacing.totalSeconds, 6);
+
+  assert.equal(ugcScript.shots.length, 3);
+  assert.equal(ugcScript.pacing.totalSeconds, 15);
+
+  for (const [label, script] of [['drama', dramaScript], ['apparel', apparelScript], ['ugc', ugcScript]]) {
+    assert.equal(script.pacing.overflowCount, 0, `${label} 场景不应有超字镜头`);
+    script.shots.forEach((shot, index) => {
+      assert.equal(shot.id, `shot_${index + 1}`);
+      assert.equal(shot.order, index + 1);
+      assert.ok(shot.seconds >= 1);
+      assert.ok(shot.visualCn && shot.cameraHint && shot.voiceover && shot.onScreenText, `${label} 第 ${index + 1} 镜字段齐全`);
+      assert.ok(shot.pacing && typeof shot.pacing.charCount === 'number');
+      assert.ok(['ok', 'tight', 'overflow'].includes(shot.pacing.status));
+      assert.ok(shot.pacing.charCount > 0);
+      assert.ok(
+        shot.pacing.charCount <= shot.pacing.recommendedMax,
+        `${label} 第 ${index + 1} 镜口播 ${shot.pacing.charCount} 字超出预算 ${shot.pacing.recommendedMax} 字`,
+      );
+    });
+  }
+
+  // 三个场景的同名商品，分镜角色 / 运镜 / 台词必须完全不同
+  const cameraKey = (script) => script.shots.map((s) => s.cameraHint).join('|');
+  const voiceKey = (script) => script.shots.map((s) => s.voiceover).join('|');
+  const roleKey = (script) => script.shots.map((s) => s.role).join('|');
+  assert.equal(new Set([cameraKey(dramaScript), cameraKey(apparelScript), cameraKey(ugcScript)]).size, 3);
+  assert.equal(new Set([voiceKey(dramaScript), voiceKey(apparelScript), voiceKey(ugcScript)]).size, 3);
+  assert.equal(new Set([roleKey(dramaScript), roleKey(apparelScript), roleKey(ugcScript)]).size, 3);
+  assert.notEqual(dramaScript.shots[0].voiceover, apparelScript.shots[0].voiceover);
+  assert.notEqual(dramaScript.shots[0].voiceover, ugcScript.shots[0].voiceover);
+  assert.notEqual(apparelScript.hooks[0], ugcScript.hooks[0]);
+
+  // 同一场景切换玩法也要出完全不同的脚本（闺蜜反差 vs 职场尴尬）
+  const dramaAlt = buildSpec('drama', 'multi_shot', 1);
+  assert.notDeepEqual(dramaAlt.shots.map((s) => s.voiceover), dramaScript.shots.map((s) => s.voiceover));
+  assert.notDeepEqual(dramaAlt.shots.map((s) => s.role), dramaScript.shots.map((s) => s.role));
+  assert.notEqual(dramaAlt.hooks[0], dramaScript.hooks[0]);
+
+  /* 6.5 双轨提示词：锁品首 / 尾帧 + 分档视频提示词 */
+  const apparelScene = sceneById.get('apparel');
+  const promptProject = {
+    productName: '奶杏色针织开衫',
+    ratio: '9:16',
+    style: '真实种草',
+    duration: 6,
+    shots: [
+      { order: 1, seconds: 3, visualCn: '模特正面全身展示版型', cameraHint: '缓慢推进', voiceover: '这件真的显瘦', onScreenText: '显瘦版型' },
+      { order: 2, seconds: 3, visualCn: '近景展示面料纹理', cameraHint: '微距推近', voiceover: '面料很软', onScreenText: '软糯面料' },
+    ],
+  };
+  const firstFramePrompt = compileImagePrompt({
+    project: promptProject, scene: apparelScene, productDna: dna, slot: 'first',
+  });
+  const lastFramePrompt = compileImagePrompt({
+    project: promptProject, scene: apparelScene, productDna: dna, slot: 'last',
+  });
+
+  assert.notEqual(firstFramePrompt, lastFramePrompt);
+  assert.ok(firstFramePrompt.includes('首帧构图') && firstFramePrompt.includes('模特正面全身'));
+  assert.ok(lastFramePrompt.includes('尾帧定妆') && lastFramePrompt.includes('近景展示面料纹理'));
+  assert.ok(lastFramePrompt.includes('与首帧保持同一模特'));
+  for (const prompt of [firstFramePrompt, lastFramePrompt]) {
+    assert.ok(prompt.includes('奶杏色针织开衫'));
+    assert.ok(prompt.includes('外观锁定') && prompt.includes('9:16'));
+    assert.ok(!prompt.includes('{{'), '提示词不允许残留模板占位符');
+  }
+  assert.ok(!firstFramePrompt.includes('尾帧'));
+
+  const flagshipPrompt = compileVideoPrompt({
+    project: promptProject, scene: apparelScene, productDna: dna, tierId: 'flagship_h3', refCount: 2, useFirstLast: true,
+  });
+  assert.ok(flagshipPrompt.includes('@图片1'), '有声旗舰版必须用 @图片1 指代商品参考图');
+  assert.ok(flagshipPrompt.includes('FL2VA 首尾帧衔接'));
+  assert.ok(flagshipPrompt.includes('integrated_multimodal_description'));
+  assert.ok(flagshipPrompt.includes('overall_soundscape') && flagshipPrompt.includes('non_diegetic_music'));
+  assert.ok(flagshipPrompt.includes('(S1)') && flagshipPrompt.includes('[Shot 2]'));
+
+  const flagshipNoRef = compileVideoPrompt({
+    project: promptProject, scene: apparelScene, productDna: dna, tierId: 'flagship_h3', refCount: 0,
+  });
+  assert.ok(!flagshipNoRef.includes('@图片1'));
+  assert.ok(!flagshipNoRef.includes('FL2VA'));
+
+  const fastSingleShotPrompt = compileVideoPrompt({
+    project: promptProject, scene: apparelScene, productDna: dna, tierId: 'fast_h3_max', shot: promptProject.shots[1], refCount: 1,
+  });
+  assert.ok(fastSingleShotPrompt.includes('本段只生成整片第 2 镜'));
+  assert.ok(fastSingleShotPrompt.includes('[Shot 2]') && !fastSingleShotPrompt.includes('[Shot 1]'));
+  assert.ok(!fastSingleShotPrompt.includes('FL2VA'));
+
+  const fastFirstLastPrompt = compileVideoPrompt({
+    project: promptProject, scene: apparelScene, productDna: dna, tierId: 'fast_h3_max', refCount: 1, useFirstLast: true,
+  });
+  assert.ok(fastFirstLastPrompt.includes('FL2VA 首尾帧衔接'));
+  assert.ok(fastFirstLastPrompt.includes('以首帧（模特正面全身展示版型）为起点'));
+
+  const tokenPlanPrompt = compileVideoPrompt({
+    project: promptProject, scene: apparelScene, productDna: dna, tierId: 'token_plan', refCount: 1,
+  });
+  assert.ok(tokenPlanPrompt.includes('[Shot 1]') && tokenPlanPrompt.includes('[Shot 2]'));
+  assert.ok(tokenPlanPrompt.includes('画面干净'));
+  assert.ok(!tokenPlanPrompt.includes('FL2VA') && !tokenPlanPrompt.includes('{{'));
+});
+
+/* ------------------------------------------------------------------ */
+/* Test 7 — v2.0 全链路端到端集成测试                                   */
+/* ------------------------------------------------------------------ */
+
+test('7. v2.0 end-to-end: dual lock-frame FL2VA, multi-shot assembly with real ffmpeg, restart recovery, single-shot reroll, reassemble, new MCP tools', async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), 'commerce-studio-v2-'));
+  const dataDir = join(tempRoot, 'data');
+  const fixtureDir = join(tempRoot, 'fixtures');
+  await mkdir(fixtureDir, { recursive: true });
+
+  // 真实 1 秒测试素材（用于模拟厂商返回的视频 / 配音）
+  const sampleMp4 = join(fixtureDir, 'sample.mp4');
+  const sampleAudio = join(fixtureDir, 'voice.mp3');
+  await runFfmpeg([
+    '-y', '-f', 'lavfi', '-i', 'color=c=teal:s=360x640:d=1:r=24',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', sampleMp4,
+  ]);
+  await runFfmpeg([
+    '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1',
+    '-c:a', 'libmp3lame', sampleAudio,
+  ]);
+  const sampleMp4Bytes = await readFile(sampleMp4);
+  const sampleAudioBytes = await readFile(sampleAudio);
+  const iconPngBytes = await readFile(join(PLUGIN_ROOT, 'icon.png'));
+
+  let uploadedCount = 0;
+  const mockCdn = createServer(async (req, res) => {
+    const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (reqUrl.pathname === '/upload' && req.method === 'POST') {
+      for await (const _ of req) { /* drain */ }
+      uploadedCount += 1;
+      res.writeHead(200);
+      return res.end('ok');
+    }
+    if (reqUrl.pathname === '/lock.png') {
+      res.writeHead(200, { 'content-type': 'image/png' });
+      return res.end(iconPngBytes);
+    }
+    if (reqUrl.pathname === '/gen.mp4') {
+      res.writeHead(200, { 'content-type': 'video/mp4' });
+      return res.end(sampleMp4Bytes);
+    }
+    if (reqUrl.pathname === '/voice.mp3') {
+      res.writeHead(200, { 'content-type': 'audio/mpeg' });
+      return res.end(sampleAudioBytes);
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => mockCdn.listen(0, '127.0.0.1', r));
+  const cdnBase = `http://127.0.0.1:${mockCdn.address().port}`;
+
+  const mockTools = [
+    { name: 'matrix__upload_temp_url', toolRef: 'ref_upload', provider: 'matrix' },
+    { name: 'matrix__describe_images', toolRef: 'ref_img_understand', provider: 'matrix' },
+    { name: 'matrix__videos_understand', toolRef: 'ref_vid_understand', provider: 'matrix' },
+    { name: 'matrix__generate_image', toolRef: 'ref_gen_img', provider: 'matrix' },
+    { name: 'matrix__submit_video_generation', toolRef: 'ref_vid_sub', provider: 'matrix' },
+    { name: 'matrix__query_video_generation', toolRef: 'ref_vid_qry', provider: 'matrix' },
+    { name: 'matrix__synthesize_speech', toolRef: 'ref_tts', provider: 'matrix' },
+    { name: 'matrix__batch_text_to_music', toolRef: 'ref_music', provider: 'matrix' },
+    { name: 'matrix__get_asset_url', toolRef: 'ref_asset_url', provider: 'matrix' },
+  ];
+
+  /** 记录每次 submit_video_generation 的请求载荷，用于断言首尾帧参数 */
+  const submitCalls = [];
+  const queryPolls = new Map();
+  let submitSeq = 0;
+  // true 时提交的任务 id 带 vt_fast_ 前缀，查询第一次即返回成功（加快多镜 / 重抽链路）
+  let fastPolling = false;
+
+  const succeededVideo = { kind: 'connector', value: { code: 0, status: 'succeeded', video_url: `${cdnBase}/gen.mp4` } };
+
+  const mockConnector = {
+    async list() {
+      return { tools: mockTools, partial: false };
+    },
+    async call(ref, args) {
+      if (ref === 'ref_upload') {
+        return {
+          kind: 'connector',
+          value: {
+            code: 0,
+            upload_host: `${cdnBase}/upload`,
+            temp_url: `${cdnBase}/uploaded/${args.filename}`,
+            fields: { token: 'mock' },
+          },
+        };
+      }
+      if (ref === 'ref_img_understand') {
+        return { kind: 'connector', value: { code: 0, description: '奶杏色针织开衫，微宽松版型，领口罗纹清晰，通勤可穿' } };
+      }
+      if (ref === 'ref_vid_understand') {
+        return { kind: 'connector', value: { code: 0, description: '黄金3秒对镜试穿，紧接面料特写与促单' } };
+      }
+      if (ref === 'ref_gen_img') {
+        return { kind: 'connector', value: { code: 0, success_items: [{ url: `${cdnBase}/lock.png` }] } };
+      }
+      if (ref === 'ref_tts') {
+        return { kind: 'connector', value: { code: 0, success_items: [{ url: `${cdnBase}/voice.mp3` }] } };
+      }
+      if (ref === 'ref_music') {
+        return { kind: 'connector', value: { code: 0, success_items: [] } };
+      }
+      if (ref === 'ref_vid_sub') {
+        submitSeq += 1;
+        const taskId = `vt_${fastPolling ? 'fast' : 'slow'}_${submitSeq}`;
+        submitCalls.push({ taskId, payload: JSON.parse(JSON.stringify(args)) });
+        return { kind: 'connector', value: { code: 0, task_id: taskId } };
+      }
+      if (ref === 'ref_vid_qry') {
+        const taskId = String(args?.task_id ?? '');
+        const seen = (queryPolls.get(taskId) || 0) + 1;
+        queryPolls.set(taskId, seen);
+        if (taskId.includes('_fast_') || seen > 1) return succeededVideo;
+        return { kind: 'connector', value: { code: 0, status: 'processing' } };
+      }
+      throw new Error(`Unexpected tool ref ${ref}`);
+    },
+  };
+
+  const mockAgent = {
+    async run({ text }) {
+      if (String(text).includes('「Product DNA」')) {
+        return {
+          status: 'finished',
+          text: JSON.stringify({
+            productDna: {
+              productName: '奶杏色针织开衫',
+              category: '服装穿搭',
+              visualAnchor: '奶杏色针织面料，微宽松版型；锁品要求：领口罗纹、门襟纽扣位置与衣身廓形和参考图完全一致',
+              painScene: '换季没衣服穿，显胖还起球，通勤女生出门前只剩焦虑',
+              moneyShot: '模特侧身回眸、衣摆自然垂落的瞬间',
+              sellingPoints: ['遮肉显瘦', '面料软糯', '三色可选好搭配'],
+              targetAudience: '20-35岁通勤女生',
+              recommendedSceneId: 'apparel',
+            },
+          }),
+        };
+      }
+      return { status: 'finished', text: '{}' };
+    },
+  };
+
+  const context = {
+    pluginId: 'commerce-video-studio',
+    pluginRoot: PLUGIN_ROOT,
+    dataDir,
+    listen: { host: '127.0.0.1', port: 0 },
+    connector: mockConnector,
+    agent: mockAgent,
+  };
+
+  let handle = await start(context);
+  let base = `http://127.0.0.1:${handle.port}`;
+
+  const json = async (path, { method = 'GET', body } = {}) => {
+    const res = await fetch(`${base}${path}`, {
+      method,
+      headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      parsed = null;
+    }
+    return { status: res.status, json: parsed };
+  };
+  const getProject = async (id) => (await json(`/api/projects/${id}`)).json?.project;
+  const getJob = async (id) => (await json(`/api/jobs/${id}`)).json?.job;
+  const uploadMedia = async (bytes, filename, kind) => {
+    const res = await fetch(`${base}/api/media/upload?filename=${encodeURIComponent(filename)}&kind=${kind}`, {
+      method: 'POST',
+      body: bytes,
+    });
+    assert.equal(res.status, 200);
+    return (await res.json()).media;
+  };
+
+  try {
+    /* ============ 流程 A：单镜 + 双锁品首尾帧（FL2VA） ============ */
+    const productImageA = await uploadMedia(iconPngBytes, 'cardigan.png', 'image');
+    assert.ok(productImageA.id.startsWith('m_'));
+
+    const createdA = await json('/api/projects', {
+      method: 'POST',
+      body: { sceneId: 'apparel', productMedia: [productImageA] },
+    });
+    assert.equal(createdA.status, 200);
+    const pidA = createdA.json.project.id;
+    assert.equal(createdA.json.project.sceneId, 'apparel');
+    assert.equal(createdA.json.project.productionMode, 'single');
+    assert.equal(createdA.json.project.shots.length, 3);
+
+    const analyzedA = await json(`/api/projects/${pidA}/analyze-product`, { method: 'POST', body: {} });
+    assert.equal(analyzedA.status, 200);
+    assert.equal(analyzedA.json.productDna.productName, '奶杏色针织开衫');
+    assert.equal(analyzedA.json.productDna.category, '服装穿搭');
+    assert.equal(analyzedA.json.suggestedSceneId, 'apparel');
+    assert.equal(analyzedA.json.creativePitches.length, 4);
+    assert.ok(analyzedA.json.visionDescription.includes('针织开衫'));
+
+    const storedA = await getProject(pidA);
+    assert.ok(storedA.productDna && storedA.productDna.visualAnchor.includes('锁品要求'));
+    assert.equal(storedA.creativePitches.length, 4);
+    assert.equal(new Set(storedA.creativePitches.map((p) => p.sceneId)).size, 4);
+    assert.equal(storedA.productName, '奶杏色针织开衫');
+    assert.ok(storedA.sellingPoints.length >= 3);
+
+    // 切换玩法选项 → 脚本 + pacing 立即刷新
+    const appliedA = await json(`/api/projects/${pidA}/apply-pitch`, {
+      method: 'POST',
+      body: { workflowOptionId: 'mirror_outfit' },
+    });
+    assert.equal(appliedA.status, 200);
+    const afterPitch = appliedA.json.project;
+    assert.equal(afterPitch.workflowChoice.optionId, 'mirror_outfit');
+    assert.equal(afterPitch.workflowChoice.label, '居家对镜');
+    assert.equal(afterPitch.shots.length, 3);
+    assert.notEqual(afterPitch.hooks[0], storedA.hooks[0]);
+    assert.notEqual(afterPitch.shots[0].role, storedA.shots[0].role);
+    assert.notEqual(afterPitch.shots[0].voiceover, storedA.shots[0].voiceover);
+    assert.ok(afterPitch.pacing.totalSeconds > 0 && afterPitch.pacing.totalChars > 0);
+    assert.ok(['ok', 'tight', 'overflow'].includes(afterPitch.pacing.status));
+    assert.ok(afterPitch.shots.every((s) => s.pacing && typeof s.pacing.charCount === 'number'));
+
+    // 双锁品：首帧 + 尾帧
+    const firstLock = await json(`/api/projects/${pidA}/lock-frame`, { method: 'POST', body: { slot: 'first' } });
+    assert.equal(firstLock.status, 200);
+    assert.ok(firstLock.json.project.lockFrame.url.startsWith('/api/media/'));
+    assert.equal(firstLock.json.project.endLockFrame, null);
+    assert.ok(firstLock.json.project.lockFrame.prompt.includes('首帧'));
+
+    const lastLock = await json(`/api/projects/${pidA}/lock-frame`, { method: 'POST', body: { slot: 'last' } });
+    assert.equal(lastLock.status, 200);
+    assert.ok(lastLock.json.project.endLockFrame.url.startsWith('/api/media/'));
+    assert.ok(lastLock.json.project.lockFrame.url.startsWith('/api/media/'));
+    assert.notEqual(lastLock.json.project.endLockFrame.id, lastLock.json.project.lockFrame.id);
+    assert.ok(lastLock.json.project.endLockFrame.prompt.includes('尾帧'));
+
+    const persistedLockA = await getProject(pidA);
+    assert.ok(persistedLockA.lockFrame?.id && persistedLockA.endLockFrame?.id);
+
+    // 提交单镜成片：必须带 input_image + last_frame_image + reference_type: first_frame
+    const submitMarkA = submitCalls.length;
+    const genA = await json(`/api/projects/${pidA}/generate-video`, {
+      method: 'POST',
+      body: { tier: 'fast_h3_max', productionMode: 'single' },
+    });
+    assert.equal(genA.status, 200);
+    const jobAId = genA.json.job.id;
+    await waitUntil(() => submitCalls.length > submitMarkA, { label: '流程A 视频提交' });
+    const jobA = await waitUntil(async () => {
+      const j = await getJob(jobAId);
+      return j && ['polling', 'completed', 'failed'].includes(j.status) ? j : null;
+    }, { label: '流程A 任务进入轮询' });
+    assert.equal(jobA.status, 'polling');
+    assert.equal(jobA.mode, 'single');
+    assert.equal(jobA.useFirstLast, true);
+    assert.ok(jobA.providerTaskId);
+
+    const payloadA = submitCalls[submitMarkA].payload;
+    assert.equal(payloadA.model, 'MiniMax-H3-Max');
+    assert.ok(payloadA.input_image?.url, '首帧参考图 input_image 必须存在');
+    assert.ok(payloadA.last_frame_image?.url, '尾帧参考图 last_frame_image 必须存在');
+    assert.equal(payloadA.reference_type, 'first_frame');
+    assert.equal(payloadA.ratio, 'adaptive');
+    assert.notEqual(payloadA.input_image.url, payloadA.last_frame_image.url);
+    assert.ok(payloadA.input_image.url.includes('/uploaded/'));
+    assert.ok(payloadA.prompt.length > 40);
+
+    /* ============ 流程 B：多镜 + 重启断点恢复 + 真实 ffmpeg 拼接 + 单镜重抽 ============ */
+    const createdB = await json('/api/projects', {
+      method: 'POST',
+      body: { sceneId: 'drama', productionMode: 'multi_shot', productMedia: [productImageA] },
+    });
+    assert.equal(createdB.status, 200);
+    const pidB = createdB.json.project.id;
+    assert.equal(createdB.json.project.productionMode, 'multi_shot');
+    assert.equal(createdB.json.project.shots.length, 3);
+    assert.equal(createdB.json.project.duration, 15);
+    assert.equal(createdB.json.project.pacing.totalSeconds, 15);
+
+    fastPolling = true;
+    const genB = await json(`/api/projects/${pidB}/generate-video`, {
+      method: 'POST',
+      body: { tier: 'token_plan', productionMode: 'multi_shot' },
+    });
+    assert.equal(genB.status, 200);
+    const jobBId = genB.json.job.id;
+
+    const jobB = await waitUntil(async () => {
+      const j = await getJob(jobBId);
+      if (!j) return null;
+      if (j.status === 'failed') return j;
+      return j.status === 'polling' && Array.isArray(j.shotTasks) && j.shotTasks.length === 3 ? j : null;
+    }, { label: '流程B 三镜进入轮询' });
+    fastPolling = false;
+    assert.equal(jobB.status, 'polling');
+    assert.equal(jobB.mode, 'multi_shot');
+    assert.equal(jobB.shotTasks.length, 3);
+    assert.ok(jobB.shotTasks.every((t) => t.status === 'polling' && t.taskId && t.seconds > 0));
+    assert.deepEqual(jobB.shotTasks.map((t) => t.shotId), ['shot_1', 'shot_2', 'shot_3']);
+    const multiSubmitPayloads = submitCalls.slice(submitMarkA + 1).map((c) => c.payload);
+    assert.equal(multiSubmitPayloads.length, 3);
+    assert.ok(multiSubmitPayloads.every((p) => p.model === 'MiniMax-Hailuo-2.3' && p.input_image?.url));
+
+    const pollingProjectB = await getProject(pidB);
+    assert.ok(pollingProjectB.shots.every((s) => s.clipStatus === 'polling' && s.clipTaskId));
+
+    // 模拟服务重启：用同一个 dataDir 重新启动，断点恢复轮询并真实拼接
+    await handle.dispose();
+    handle = await start(context);
+    base = `http://127.0.0.1:${handle.port}`;
+
+    const restoredJobB = await getJob(jobBId);
+    assert.equal(restoredJobB.status, 'polling', '重启后未完成任务必须被持久化恢复');
+
+    const finalJobB = await waitUntil(async () => {
+      const j = await getJob(jobBId);
+      return j && ['completed', 'failed'].includes(j.status) ? j : null;
+    }, { attempts: 100, interval: 250, label: '流程B 重启后完成拼接' });
+    assert.equal(finalJobB.status, 'completed', `多镜任务失败：${finalJobB?.error}`);
+    assert.ok(finalJobB.outputVideo.url.startsWith('/api/media/'));
+    assert.ok(finalJobB.outputThumbnail?.url.startsWith('/api/media/'));
+
+    const projectB1 = await getProject(pidB);
+    assert.ok(projectB1.outputVideo?.url.startsWith('/api/media/'));
+    assert.equal(projectB1.shots.length, 3);
+    assert.ok(projectB1.shots.every((s) => s.clipStatus === 'done' && s.clipMedia?.id));
+    const clipIdsBefore = projectB1.shots.map((s) => s.clipMedia.id);
+    assert.equal(new Set(clipIdsBefore).size, 3, '三镜必须是三段独立素材');
+    const outputBefore = projectB1.outputVideo.id;
+
+    // 真实 ffmpeg 拼接产物必须是可播放的 MP4（ftyp 头）+ 真实 JPEG 缩略图
+    const videoRes = await fetch(`${base}${projectB1.outputVideo.url}`);
+    assert.equal(videoRes.status, 200);
+    const videoBytes = Buffer.from(await videoRes.arrayBuffer());
+    assert.ok(videoBytes.length > 1000, '多镜成片体积异常，可能拼接失败');
+    assert.equal(videoBytes.subarray(4, 8).toString('latin1'), 'ftyp');
+    const thumbRes = await fetch(`${base}${finalJobB.outputThumbnail.url}`);
+    const thumbBytes = Buffer.from(await thumbRes.arrayBuffer());
+    assert.deepEqual([...thumbBytes.subarray(0, 2)], [0xFF, 0xD8]);
+
+    // 单镜重抽第 2 镜：1/3 镜素材必须原样保留，重新拼出新成片
+    fastPolling = true;
+    const regen = await json(`/api/projects/${pidB}/shots/shot_2/regenerate`, { method: 'POST', body: {} });
+    assert.equal(regen.status, 200);
+    const jobRerollId = regen.json.job.id;
+    assert.equal(regen.json.job.mode, 'single_shot_reroll');
+    assert.equal(regen.json.job.targetShotId, 'shot_2');
+    assert.equal(regen.json.project.shots[1].clipStatus, 'polling');
+
+    const rerollJob = await waitUntil(async () => {
+      const j = await getJob(jobRerollId);
+      if (!j) return null;
+      if (j.status === 'failed') return j;
+      return ['polling', 'completed'].includes(j.status) ? j : null;
+    }, { label: '流程B 单镜重抽提交' });
+    fastPolling = false;
+    assert.equal(rerollJob.status, 'polling');
+    assert.equal(rerollJob.stageLabel.includes('单镜重抽'), true);
+
+    const finishedReroll = await waitUntil(async () => {
+      const j = await getJob(jobRerollId);
+      return j && ['completed', 'failed'].includes(j.status) ? j : null;
+    }, { attempts: 120, interval: 250, label: '流程B 单镜重抽完成重拼' });
+    assert.equal(finishedReroll.status, 'completed', `单镜重抽失败：${finishedReroll?.error}`);
+    assert.ok(finishedReroll.stageLabel.includes('重新拼接'));
+
+    const projectB2 = await getProject(pidB);
+    const clipIdsAfter = projectB2.shots.map((s) => s.clipMedia.id);
+    assert.equal(clipIdsAfter[0], clipIdsBefore[0], '第 1 镜素材不应被重抽影响');
+    assert.notEqual(clipIdsAfter[1], clipIdsBefore[1], '第 2 镜必须换成新素材');
+    assert.equal(clipIdsAfter[2], clipIdsBefore[2], '第 3 镜素材不应被重抽影响');
+    assert.equal(projectB2.shots[1].clipStatus, 'done');
+    assert.notEqual(projectB2.outputVideo.id, outputBefore);
+    const rerolledOutputId = projectB2.outputVideo.id;
+
+    // 手动重拼接口
+    const reassembled = await json(`/api/projects/${pidB}/reassemble`, { method: 'POST', body: {} });
+    assert.equal(reassembled.status, 200);
+    assert.ok(reassembled.json.job.id.startsWith('job_'));
+    assert.ok(reassembled.json.project.shots.every((s) => s.clipMedia?.id));
+    const finishedReassemble = await waitUntil(async () => {
+      const j = await getJob(reassembled.json.job.id);
+      return j && ['completed', 'failed'].includes(j.status) ? j : null;
+    }, { attempts: 80, interval: 250, label: '流程B 手动重拼完成' });
+    assert.equal(finishedReassemble.status, 'completed', `手动重拼失败：${finishedReassemble?.error}`);
+    assert.ok(finishedReassemble.outputVideo.url.startsWith('/api/media/'));
+
+    const projectB3 = await getProject(pidB);
+    assert.notEqual(projectB3.outputVideo.id, rerolledOutputId, '手动重拼必须产出新成片');
+    const reassembledRes = await fetch(`${base}${projectB3.outputVideo.url}`);
+    const reassembledBytes = Buffer.from(await reassembledRes.arrayBuffer());
+    assert.equal(reassembledBytes.subarray(4, 8).toString('latin1'), 'ftyp');
+
+    /* ============ 流程 C：新增 MCP 工具校验 ============ */
+    const mcp = async (method, params = {}, id = 1) => {
+      const res = await fetch(`${base}/mcp/commerce`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+      });
+      return res.json();
+    };
+
+    const initRpc = await mcp('initialize');
+    assert.equal(initRpc.result.serverInfo.name, 'commerce-video-studio');
+    assert.equal(initRpc.result.serverInfo.version, '2.0.0');
+
+    const toolsRpc = await mcp('tools/list');
+    assert.equal(toolsRpc.result.tools.length, 9);
+    const toolNames = toolsRpc.result.tools.map((t) => t.name);
+    assert.deepEqual(toolNames, [
+      'commerce_list_scenes',
+      'commerce_list_projects',
+      'commerce_get_project',
+      'commerce_create_project',
+      'commerce_analyze_product',
+      'commerce_update_script',
+      'commerce_check_compliance',
+      'commerce_start_generation',
+      'commerce_regenerate_shot',
+    ]);
+
+    const analyzeRpc = await mcp('tools/call', { name: 'commerce_analyze_product', arguments: { projectId: pidA } });
+    const analyzeData = analyzeRpc.result?.structuredContent;
+    assert.ok(analyzeData, 'commerce_analyze_product 必须返回 structuredContent');
+    assert.equal(analyzeData.project.id, pidA);
+    assert.equal(analyzeData.productDna.productName, '奶杏色针织开衫');
+    assert.equal(analyzeData.creativePitches.length, 4);
+    assert.equal(analyzeData.suggestedSceneId, 'apparel');
+    assert.ok(analyzeData.note.includes('4 张创意企划卡'));
+
+    const regenRpc = await mcp('tools/call', {
+      name: 'commerce_regenerate_shot',
+      arguments: { projectId: pidB, shotId: 'shot_2', tier: 'fast_h3_max' },
+    });
+    const regenData = regenRpc.result?.structuredContent;
+    assert.ok(regenData, 'commerce_regenerate_shot 必须返回 structuredContent');
+    assert.ok(String(regenData.jobId).startsWith('job_'));
+    assert.equal(regenData.projectId, pidB);
+    assert.equal(regenData.shotId, 'shot_2');
+    assert.ok(regenData.stageLabel.includes('第 2 镜'));
+    assert.ok(regenData.note.includes('回头') || regenData.note.includes('重新拼接'));
+
+    // 等提交阶段落地，避免测试收尾时仍有写盘动作
+    const mcpRerollJob = await waitUntil(async () => {
+      const j = await getJob(regenData.jobId);
+      return j && ['polling', 'completed', 'failed'].includes(j.status) ? j : null;
+    }, { attempts: 40, interval: 150, label: '流程C 重抽提交' });
+    assert.equal(mcpRerollJob.mode, 'single_shot_reroll');
+    assert.ok(['polling', 'completed'].includes(mcpRerollJob.status));
+
+    const badArgRpc = await mcp('tools/call', { name: 'commerce_regenerate_shot', arguments: { projectId: pidB } });
+    assert.equal(badArgRpc.result.isError, true);
+    assert.ok(badArgRpc.result.content[0].text.includes('shotId'));
+
+    assert.ok(uploadedCount >= 1);
+  } finally {
+    await sleep(300);
+    await handle.dispose();
+    mockCdn.close();
+    await rm(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 120 }).catch(() => {});
   }
 });

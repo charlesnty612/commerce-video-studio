@@ -39,7 +39,48 @@
     ],
     "imagePromptGuide": "竖屏9:16真人短剧电影感定妆首帧，主角手持{{product}}，保持{{product}}包装、颜色、外观细节与参考图完全一致，面部表情有戏剧张力，自然肤质，柔和主光，背景生活化室内或古风庭院场景，8K商业摄影质感，画面干净无多余文字水印",
     "videoPromptGuide": "短剧风格带货视频，前3秒情绪冲突强烈，随后自然过渡到主角展示手中{{product}}并演示{{point1}}，产品外观全程保持稳定不变形，镜头推近特写再切回人物满意表情，自然生活化光影",
-    "complianceProfile": "general"
+    "complianceProfile": "general",
+    "workflowPromptLabel": "选择短剧冲突套路",
+    "supportsDualLockFrame": false,
+    "recommendedProductionMode": "multi_shot",
+    "workflowOptions": [
+      {
+        "id": "bestie_twist",
+        "label": "闺蜜反差",
+        "desc": "适合美妆、服饰、家居等能演出「前后对比」的货品，靠闺蜜互怼制造反转爽感",
+        "visualStyle": "都市轻奢实景，暖调电影感，闺蜜双人对戏，柔光氛围",
+        "toneHint": "前半段委屈抱怨带情绪，反转后得意上扬，尾句收在姐妹分享口吻",
+        "cameraStyle": "双人中近景正反打，反转瞬间快速推近产品特写再拉回表情",
+        "supportsFirstLast": false
+      },
+      {
+        "id": "office_awkward",
+        "label": "职场尴尬",
+        "desc": "适合办公用品、通勤穿搭、解压小物，用打工人共鸣场景快速抓停留",
+        "visualStyle": "冷调写字楼工位实景，真实通勤感，窗外自然光",
+        "toneHint": "压低声音的尴尬吐槽，揭晓解法时如释重负，语速偏快",
+        "cameraStyle": "手持跟拍进工位，尴尬场面定格后硬切产品特写",
+        "supportsFirstLast": false
+      },
+      {
+        "id": "family_daily",
+        "label": "家庭日常",
+        "desc": "适合家清、厨房小电、母婴日用，用家庭对话降低广告感、拉高信任",
+        "visualStyle": "暖黄家居客厅与厨房，生活化自然光，有真实生活痕迹",
+        "toneHint": "家属间自然对话，带点无奈又好笑的语气，落点讲实用",
+        "cameraStyle": "固定机位生活化中景，穿插产品使用过程特写",
+        "supportsFirstLast": false
+      },
+      {
+        "id": "ancient_travel",
+        "label": "古风穿越",
+        "desc": "适合国风饰品、茶饮、养生好物，用穿越设定做反差记忆点，适合做系列化内容",
+        "visualStyle": "古风庭院柔光，纱幔青砖，朦胧烟气，服化道精致",
+        "toneHint": "古装腔调混搭现代网络梗，反差俏皮，卖点用白话点破",
+        "cameraStyle": "缓慢推近特写配合古风空镜过渡，产品作为古风道具入画",
+        "supportsFirstLast": false
+      }
+    ]
   },
   {
     "id": "template",
@@ -81,7 +122,39 @@
     ],
     "imagePromptGuide": "竖屏9:16电商爆款首帧图，{{product}}居中偏下构图，严格保留参考图中{{product}}的文字、颜色和外形结构，真实自然光影与桌面质感，高点击率封面风格，无乱码文字",
     "videoPromptGuide": "高转化带货短视频，开场微距推进展示{{product}}质感，中段展示使用效果突出{{point1}}，节奏明快干净，主体商品稳定不变形",
-    "complianceProfile": "general"
+    "complianceProfile": "general",
+    "workflowPromptLabel": "选择爆款结构模板",
+    "supportsDualLockFrame": false,
+    "recommendedProductionMode": "single",
+    "workflowOptions": [
+      {
+        "id": "hook_contrast",
+        "label": "反差开场",
+        "desc": "适合清洁、收纳、护肤等有肉眼可见前后差异的货品，靠反差三秒抓人",
+        "visualStyle": "干净棚拍背景，明亮均匀打光，强对比构图，色彩清新",
+        "toneHint": "开头制造反差惊讶，中段理性拆解卖点，结尾轻促单",
+        "cameraStyle": "快切节奏，产品特写与大场景交替，前后对比同机位拍摄",
+        "supportsFirstLast": false
+      },
+      {
+        "id": "price_compare",
+        "label": "价格对比",
+        "desc": "适合高性价比、平替类目，用同价位更优的对比逻辑击穿比价心理",
+        "visualStyle": "电商棚拍台面，产品并列陈列，清爽白光，标签信息清晰",
+        "toneHint": "报价格带要有冲击力，语气笃定，强调「同样的钱买更好的」",
+        "cameraStyle": "横移平移对比镜头，配合参数与价格标签特写",
+        "supportsFirstLast": false
+      },
+      {
+        "id": "listicle_three",
+        "label": "三点清单",
+        "desc": "适合功能点多的家电、百货，用清单结构承载高密度信息，适合理性决策人群",
+        "visualStyle": "极简桌面俯拍，浅色背景，重点信息留白，视觉干净",
+        "toneHint": "条理清晰的清单式讲解，一二三分点，每点一句干货",
+        "cameraStyle": "俯拍平铺大景起手，逐点推近对应特写，节奏与口播卡点",
+        "supportsFirstLast": false
+      }
+    ]
   },
   {
     "id": "apparel",
@@ -123,7 +196,39 @@
     ],
     "imagePromptGuide": "竖屏9:16真实穿搭街拍首帧，亚洲气质女/男模特身穿参考图中的{{product}}，严格锁定服装的款式、领口、纽扣、印花图案、面料纹理与颜色完全一致，自然光影，干净现代街道或柔和室内镜前场景，胶片质感，真实皮肤纹理",
     "videoPromptGuide": "服装穿搭展示视频，模特身穿{{product}}站在自然光线下缓缓转身并轻抚衣角展示面料垂坠感，服装版型、颜色与细节全程保持一致不走样，镜头平稳微推",
-    "complianceProfile": "general"
+    "complianceProfile": "general",
+    "workflowPromptLabel": "选择穿搭拍摄场景",
+    "supportsDualLockFrame": true,
+    "recommendedProductionMode": "single",
+    "workflowOptions": [
+      {
+        "id": "commute_street",
+        "label": "通勤街拍",
+        "desc": "适合西装、风衣、基础款通勤装，主打版型利落显比例、上身有气质",
+        "visualStyle": "清晨城市街道，自然侧逆光，冷灰都市调，胶片质感",
+        "toneHint": "干练清爽的都市口吻，先点身材与场景优势，再讲面料细节",
+        "cameraStyle": "侧身跟拍行走，卡点转身，从全身推到半身再切细节",
+        "supportsFirstLast": true
+      },
+      {
+        "id": "mirror_outfit",
+        "label": "居家对镜",
+        "desc": "适合家居服、针织、显瘦打底，最贴近真实买家视角，转化稳定不挑款",
+        "visualStyle": "卧室镜前柔光，浅色干净背景，手机直出真实质感",
+        "toneHint": "像跟朋友视频聊天一样松弛自然，讲真实上身体验与尺码建议",
+        "cameraStyle": "固定机位对镜中景，转身与抬手展示袖口领口，轻推近景",
+        "supportsFirstLast": true
+      },
+      {
+        "id": "cafe_vibe",
+        "label": "氛围咖啡厅",
+        "desc": "适合约会裙装、设计感单品，用场景氛围撑起溢价，适合中高客单",
+        "visualStyle": "午后咖啡厅窗边，暖调胶片感，浅景深，光影层次丰富",
+        "toneHint": "轻声细语的氛围安利，讲面料坠感与穿搭场景，少喊促单",
+        "cameraStyle": "缓慢推近半身，窗边逆光定格，轻微摇镜带出氛围",
+        "supportsFirstLast": true
+      }
+    ]
   },
   {
     "id": "store_visit",
@@ -165,7 +270,39 @@
     ],
     "imagePromptGuide": "竖屏9:16第一视角真实探店打卡画面，突出{{product}}实体细节与热闹有烟火气的环境氛围，暖色调自然光，高食欲/高氛围感商业写实照片",
     "videoPromptGuide": "第一视角探店手持运镜，从入口环境自然推近到{{product}}核心特写，光线温暖真实，有轻微手持生活感，突出{{point1}}",
-    "complianceProfile": "local_life"
+    "complianceProfile": "local_life",
+    "workflowPromptLabel": "选择探店拍法",
+    "supportsDualLockFrame": false,
+    "recommendedProductionMode": "single",
+    "workflowOptions": [
+      {
+        "id": "door_first_pov",
+        "label": "门头第一视角",
+        "desc": "适合新店开业、巷子小店，用位置钩子和烟火气环境先把同城流量拉进来",
+        "visualStyle": "真实街边门头，午后自然光，市井烟火气，暖调写实",
+        "toneHint": "朋友带路的好奇语气，先卖关子再揭晓，句尾带上团购信息",
+        "cameraStyle": "第一视角手持推门进店，环境扫视一圈后推到招牌亮点",
+        "supportsFirstLast": false
+      },
+      {
+        "id": "table_tasting",
+        "label": "桌边试吃",
+        "desc": "适合餐饮、烘焙、饮品，靠满桌食欲画面直接撬动团购券下单",
+        "visualStyle": "桌面暖光，菜品满桌俯拍，热气与油光细节，高食欲调色",
+        "toneHint": "边吃边讲的真实惊喜感，多用口感词，避免念稿式卖点",
+        "cameraStyle": "俯拍菜品特写起手，夹取入口慢动作，收尾拉大全景留挂车位",
+        "supportsFirstLast": false
+      },
+      {
+        "id": "owner_story",
+        "label": "老板出镜",
+        "desc": "适合有手艺故事的老店、特色馆子，用人物背书把信任感做厚",
+        "visualStyle": "店内灶台或前台实景，暖色灯光，略带年代感的真实质感",
+        "toneHint": "老板朴实真诚的自述口吻，讲做法与坚持，不夸大不承诺",
+        "cameraStyle": "老板半身中景口播，穿插手艺操作与食材特写",
+        "supportsFirstLast": false
+      }
+    ]
   },
   {
     "id": "talking_head",
@@ -207,7 +344,48 @@
     ],
     "imagePromptGuide": "竖屏9:16真实口播博主室内桌面场景，亲和力十足的年轻达人面对镜头手持{{product}}，{{product}}外观和包装细节与参考图完全一致，室内柔光灯打光，背景整洁虚化，真实手机拍摄质感",
     "videoPromptGuide": "口播带货画面，画面中的博主面带真诚微笑对着镜头讲话，双手自然托起并轻转手中的{{product}}展示细节，产品形态保持稳定不变形，室内光线自然柔和",
-    "complianceProfile": "general"
+    "complianceProfile": "general",
+    "workflowPromptLabel": "选择达人说话人设",
+    "supportsDualLockFrame": false,
+    "recommendedProductionMode": "multi_shot",
+    "workflowOptions": [
+      {
+        "id": "bestie_amway",
+        "label": "闺蜜安利型",
+        "desc": "适合美妆护肤、日用消耗品，用亲和力拉近距离，转化轻决策类货品最稳",
+        "visualStyle": "明亮卧室书桌，柔光补光，背景整洁虚化，清新自然",
+        "toneHint": "轻快亲和的闺蜜语气，边聊边把产品举到镜头前，多用「我跟你讲」",
+        "cameraStyle": "正脸口播近景为主，穿插手持产品特写与演示插入镜头",
+        "supportsFirstLast": false
+      },
+      {
+        "id": "mom_review",
+        "label": "宝妈实测型",
+        "desc": "适合母婴、家清、食品，用真实身份与长期使用经历做背书，客单可上探",
+        "visualStyle": "温馨客厅，孩子玩具与用品虚化入镜，暖光生活化",
+        "toneHint": "温和笃定的过来人口吻，先讲顾虑再给实测结论，不催不逼",
+        "cameraStyle": "固定机位半身口播，配使用过程跟拍与对比演示",
+        "supportsFirstLast": false
+      },
+      {
+        "id": "honest_critic",
+        "label": "毒舌劝退型",
+        "desc": "适合红海品类，用先劝退再肯定的反向话术打破广告疲劳，记忆点强",
+        "visualStyle": "极简冷调桌面，深色或纯色背景，硬朗侧光，素颜感真实",
+        "toneHint": "开头直接泼冷水、挑缺点，转折后认真肯定，语速快有节奏",
+        "cameraStyle": "直视镜头近景，重音处快速推近，论点切换硬切产品特写",
+        "supportsFirstLast": false
+      },
+      {
+        "id": "factory_boss",
+        "label": "源头工厂老板型",
+        "desc": "适合产业带白牌、大件家居、批发百货，用成本与工艺透明度打性价比",
+        "visualStyle": "工厂车间或仓库背景，硬光工业感，工装出镜，堆头入画",
+        "toneHint": "豪爽直接的老板口吻，报成本讲工艺，价格给得干脆",
+        "cameraStyle": "手持跟拍走动口播，配合产品堆头俯拍与生产细节特写",
+        "supportsFirstLast": false
+      }
+    ]
   },
   {
     "id": "ugc",
@@ -249,7 +427,48 @@
     ],
     "imagePromptGuide": "竖屏9:16生活化UGC随手拍照片，阳光洒在温馨木质桌面或居家角落，自然真实的手部拿起{{product}}，严格保持{{product}}原貌与品牌细节，低饱和清新滤镜，手机直出自然质感",
     "videoPromptGuide": "真实感UGC开箱种草视频，第一视角双手自然拿起桌上的{{product}}轻转展示，光线柔和明亮有生活气息，画面细腻真实无生硬广告感",
-    "complianceProfile": "general"
+    "complianceProfile": "general",
+    "workflowPromptLabel": "选择种草人设",
+    "supportsDualLockFrame": false,
+    "recommendedProductionMode": "multi_shot",
+    "workflowOptions": [
+      {
+        "id": "bestie_amway",
+        "label": "闺蜜安利型",
+        "desc": "适合平价彩妆、零食、小家电等冲动消费型好物，靠熟人安利降低戒备",
+        "visualStyle": "居家桌面自然光，生活杂物背景，手机直出随手拍质感",
+        "toneHint": "热情熟人安利口吻，带点「我不许你不知道」的兴奋感",
+        "cameraStyle": "第一视角手持自拍开场，切桌面开箱特写与使用过程",
+        "supportsFirstLast": false
+      },
+      {
+        "id": "mom_review",
+        "label": "宝妈实测型",
+        "desc": "适合母婴、家清、厨房用品，用真实带娃场景建立信任，退货率低",
+        "visualStyle": "有孩子生活痕迹的客厅，柔和自然光，温暖干净的写实感",
+        "toneHint": "沉稳耐心的过来人口吻，讲用了多久、省了什么，细节取胜",
+        "cameraStyle": "固定中景生活记录，使用过程跟拍，节奏平缓不炫技",
+        "supportsFirstLast": false
+      },
+      {
+        "id": "honest_critic",
+        "label": "毒舌劝退型",
+        "desc": "适合易踩雷品类，先劝退再种草的反向结构，可信度与完播率双高",
+        "visualStyle": "冷调简洁背景，素颜感家居服，真实无修饰，光线自然",
+        "toneHint": "直白嫌弃开头，列出不适合的人，再转折给真实好评",
+        "cameraStyle": "直视镜头近景硬切，配产品对比与细节放大特写",
+        "supportsFirstLast": false
+      },
+      {
+        "id": "factory_boss",
+        "label": "源头工厂老板型",
+        "desc": "适合工厂直供、白牌好物、大件百货，用源头身份讲性价比最有说服力",
+        "visualStyle": "仓库货架与流水线实景，硬光工业感，堆头与纸箱入画",
+        "toneHint": "爽快豪横的老板口吻，直接报底价与工艺，不绕弯子",
+        "cameraStyle": "手持跟拍走动讲解，配合产品堆头俯拍与生产细节特写",
+        "supportsFirstLast": false
+      }
+    ]
   },
   {
     "id": "snacks_daily",
@@ -291,7 +510,39 @@
     ],
     "imagePromptGuide": "竖屏9:16美食零食/好物百货超高清商业特写首帧，{{product}}包装完整清晰且旁有打开展示的诱人细节，严格锁定参考图{{product}}外观，暖色食欲打光，背景干净温馨",
     "videoPromptGuide": "高食欲/强质感特写短视频，镜头缓缓推近{{product}}，呈现拆开或微距质感动态，光线明亮诱人，商品包装与实物结构全程稳定不变形",
-    "complianceProfile": "food"
+    "complianceProfile": "food",
+    "workflowPromptLabel": "选择视觉爆点拍法",
+    "supportsDualLockFrame": true,
+    "recommendedProductionMode": "single",
+    "workflowOptions": [
+      {
+        "id": "asmr_open",
+        "label": "开袋ASMR",
+        "desc": "适合膨化、坚果、饼干等有脆响的零食，靠声音和撕袋瞬间直接钩住停留",
+        "visualStyle": "超近景微距，暖色食欲光，背景干净，慢动作质感",
+        "toneHint": "压低音量制造期待，咬下瞬间爆发感叹，多用拟声词",
+        "cameraStyle": "微距固定机位，拆袋与咬合慢动作特写，收音优先",
+        "supportsFirstLast": false
+      },
+      {
+        "id": "material_macro",
+        "label": "微距真材实料",
+        "desc": "适合肉制品、糕点、坚果，用掰开分层的用料画面打「扎实」心智",
+        "visualStyle": "高对比微距，侧光突出纹理与颗粒感，饱和暖调",
+        "toneHint": "实在的解说，讲配料表与分量，句句落在「看得见」",
+        "cameraStyle": "微距推近，掰开分层慢镜，横向平移扫过切面",
+        "supportsFirstLast": false
+      },
+      {
+        "id": "stockpile",
+        "label": "囤货堆叠",
+        "desc": "适合大包装、多口味组合、家庭装，用整箱满屏制造占便宜感冲销量",
+        "visualStyle": "整箱多袋堆叠俯拍，色彩饱和度高，干净明快背景",
+        "toneHint": "爽快促单，报数量与到手价，强调够吃多久",
+        "cameraStyle": "俯拍环绕整箱，手部抓取动作切入单包特写",
+        "supportsFirstLast": false
+      }
+    ]
   },
   {
     "id": "beauty",
@@ -333,6 +584,38 @@
     ],
     "imagePromptGuide": "竖屏9:16高端美妆护肤广告首帧，{{product}}置于通透水波纹或高级大理石台面，严格保留瓶身Logo文字、配色和材质质感，柔和通透阳光折射光影，纯净质感大片",
     "videoPromptGuide": "高级美妆护肤微距短视频，柔和光影扫过{{product}}瓶身，旁边点缀晶莹水润质感微动，镜头缓慢推近凸显高级质感，瓶身文字与造型保持清晰不变形",
-    "complianceProfile": "beauty"
+    "complianceProfile": "beauty",
+    "workflowPromptLabel": "选择视觉爆点拍法",
+    "supportsDualLockFrame": true,
+    "recommendedProductionMode": "single",
+    "workflowOptions": [
+      {
+        "id": "bottle_texture",
+        "label": "瓶身质感大片",
+        "desc": "适合精华、面霜、香水，用通透光影撑起高级感，适合中高客单溢价",
+        "visualStyle": "通透水波或大理石台面，柔光折射，纯净高级的商业质感",
+        "toneHint": "轻声细语的高级感讲解，讲质地与使用感受，不承诺功效",
+        "cameraStyle": "缓慢环绕推近，光影扫过瓶身，浅景深虚化背景",
+        "supportsFirstLast": true
+      },
+      {
+        "id": "hand_swatch",
+        "label": "手背试色质地",
+        "desc": "适合粉底、口红、精华，用延展与吸收画面直观说明质地，减少想象差",
+        "visualStyle": "白皙手背与手臂特写，柔和顶光，干净虚化背景",
+        "toneHint": "客观描述质地、延展性与肤感，避开绝对化与医疗功效词",
+        "cameraStyle": "微距固定机位，涂抹推开的慢动作，横向扫过延展痕迹",
+        "supportsFirstLast": true
+      },
+      {
+        "id": "glow_before_after",
+        "label": "透亮氛围对比",
+        "desc": "适合护肤套装、面膜，用使用前后肤感对比强化说服力，适合组合装",
+        "visualStyle": "柔光人像近景，干净背景，真实肤质不过度磨皮",
+        "toneHint": "温和克制，强调肤感与光泽体验，不做功效承诺",
+        "cameraStyle": "前后同机位切换或左右分屏，半身近景定格收尾",
+        "supportsFirstLast": true
+      }
+    ]
   }
 ]

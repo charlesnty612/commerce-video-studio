@@ -968,11 +968,437 @@ html, body {
   background: #dc2626;
 }
 
+/* ------------------------------------------------------------------ */
+/* v2.0 产品 DNA / 创意企划卡 / 场景玩法 / 节奏徽章 / 双锁帧 / 分镜轨道  */
+/* ------------------------------------------------------------------ */
+
+/* 产品 DNA 卡片 */
+.dna-card {
+  background: linear-gradient(160deg, rgba(255, 90, 54, 0.06) 0%, transparent 62%), var(--surface);
+}
+
+.dna-row {
+  display: flex;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-soft);
+  margin-bottom: 8px;
+}
+
+.dna-row:last-child {
+  margin-bottom: 0;
+}
+
+.dna-label {
+  flex: 0 0 auto;
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.dna-value {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  line-height: 1.55;
+}
+
+/* 4 张创意企划卡（2×2） */
+.pitch-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.pitch-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-align: left;
+  font-family: inherit;
+  color: var(--text);
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.pitch-card:hover:not(:disabled) {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+  box-shadow: var(--shadow-sm);
+}
+
+.pitch-card:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.pitch-card.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 1px var(--accent) inset;
+}
+
+.pitch-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pitch-title {
+  font-size: 13px;
+  font-weight: 800;
+  line-height: 1.35;
+}
+
+.pitch-check {
+  flex: 0 0 auto;
+  font-size: 10px;
+  font-weight: 800;
+  color: #fff;
+  background: var(--accent);
+  padding: 1px 7px;
+  border-radius: 999px;
+}
+
+.pitch-angle {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.pitch-summary {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.pitch-hook {
+  font-size: 12px;
+  color: var(--text);
+  background: var(--surface);
+  border-radius: 8px;
+  padding: 6px 8px;
+  line-height: 1.45;
+}
+
+.pitch-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 2px;
+}
+
+/* 场景专属玩法选择器 */
+.wf-option-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.wf-option {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  text-align: left;
+  font-family: inherit;
+  color: var(--text);
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.wf-option:hover {
+  border-color: var(--accent);
+}
+
+.wf-option.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.wf-option-label {
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.wf-option.active .wf-option-label {
+  color: var(--accent);
+}
+
+.wf-option-desc {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+/* 成片结构模式：两枚大药丸 */
+.mode-switch {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mode-pill {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  text-align: left;
+  font-family: inherit;
+  color: var(--text);
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 11px 14px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.mode-pill:hover {
+  border-color: var(--accent);
+}
+
+.mode-pill.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 1px var(--accent) inset;
+}
+
+.mode-pill-title {
+  font-size: 13.5px;
+  font-weight: 800;
+}
+
+.mode-pill.active .mode-pill-title {
+  color: var(--accent);
+}
+
+.mode-pill-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+/* 口播节奏实时徽章 */
+.pacing-badge {
+  font-size: 11px;
+  font-weight: 800;
+  padding: 2px 9px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.pacing-badge.ok {
+  color: #047857;
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.32);
+}
+
+.pacing-badge.tight {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.38);
+}
+
+.pacing-badge.overflow {
+  color: #b91c1c;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.38);
+  white-space: normal;
+  text-align: left;
+  line-height: 1.4;
+}
+
+.shot-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+/* 当前方案条 */
+.strategy-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  background: var(--surface);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-md);
+  padding: 9px 12px;
+  margin-bottom: 12px;
+}
+
+.strategy-pitch {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+/* 双图锁品 */
+.lock-dual {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.lock-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lock-slot-head {
+  font-size: 12px;
+  font-weight: 800;
+  text-align: center;
+}
+
+.phone-frame.compact {
+  width: 100%;
+  border-radius: 16px;
+  border-width: 3px;
+  box-shadow: var(--shadow-sm);
+}
+
+.lock-empty {
+  color: #9ca3af;
+  font-size: 12px;
+  text-align: center;
+  padding: 12px;
+}
+
+.lock-slot .section-sub {
+  text-align: center;
+  margin: 0;
+}
+
+/* 分镜成片轨道 */
+.clip-track {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.clip-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+}
+
+.clip-thumb {
+  flex: 0 0 auto;
+  width: 46px;
+  height: 62px;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #0d1017;
+  display: grid;
+  place-items: center;
+}
+
+.clip-thumb video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.clip-thumb-num {
+  color: #64748b;
+  font-size: 15px;
+  font-weight: 800;
+}
+
+.clip-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.clip-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.clip-sub {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 4px;
+}
+
+.clip-status {
+  font-size: 10px;
+  font-weight: 800;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+
+.clip-status.done {
+  color: #047857;
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.32);
+}
+
+.clip-status.running {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.38);
+}
+
+.clip-status.failed {
+  color: #b91c1c;
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.38);
+}
+
+.clip-error {
+  color: #b91c1c;
+}
+
 @media (max-width: 920px) {
   .scene-grid, .preset-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .entry-grid, .two-col, .tier-grid {
     grid-template-columns: 1fr;
+  }
+  .pitch-grid, .wf-option-grid {
+    grid-template-columns: 1fr;
+  }
+  .lock-dual {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .clip-row {
+    flex-wrap: wrap;
+  }
+  .clip-row .btn {
+    width: 100%;
   }
 }

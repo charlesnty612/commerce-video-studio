@@ -354,6 +354,80 @@ export function createFfmpeg(context = {}) {
     return outputPath;
   }
 
+  async function assembleMultiShotVideo({
+    clipPaths,
+    voicePath = null,
+    bgmPath = null,
+    outputPath,
+    ratio = '9:16',
+    shotDurations = [],
+  } = {}) {
+    if (!Array.isArray(clipPaths) || clipPaths.length < 1) {
+      throw new Error('多镜拼接至少需要 1 段视频素材，请先上传分镜视频');
+    }
+    for (const clip of clipPaths) {
+      if (!clip) throw new Error('多镜拼接的素材路径不能为空');
+    }
+    if (!outputPath) throw new Error('多镜拼接缺少输出路径 outputPath');
+
+    const dims = RATIO_DIMENSIONS[ratio] ?? RATIO_DIMENSIONS['9:16'];
+    const args = ['-y'];
+    for (const clip of clipPaths) {
+      args.push('-i', String(clip));
+    }
+    const voiceIdx = voicePath ? clipPaths.length : -1;
+    if (voicePath) args.push('-i', String(voicePath));
+    const bgmIdx = bgmPath ? clipPaths.length + (voicePath ? 1 : 0) : -1;
+    if (bgmPath) args.push('-stream_loop', '-1', '-i', String(bgmPath));
+
+    const filterParts = [];
+    const vTags = [];
+    for (let i = 0; i < clipPaths.length; i += 1) {
+      const tag = `v${i}`;
+      const sec = Number(shotDurations?.[i] ?? 0);
+      const timeFilters = sec > 0
+        ? `trim=duration=${sec.toFixed(3)},setpts=PTS-STARTPTS`
+        : 'setpts=PTS-STARTPTS';
+      filterParts.push(
+        `[${i}:v]${timeFilters},` +
+        `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=increase,` +
+        // setsar=1 统一像素宽高比，避免不同比例素材拼接时 concat 因 SAR 不一致失败
+        `crop=${dims.width}:${dims.height},setsar=1,fps=30,format=yuv420p[${tag}]`,
+      );
+      vTags.push(`[${tag}]`);
+    }
+    // 全部片段丢弃原片杂音（concat 仅取视频轨），成片声音只来自人声 / BGM。
+    filterParts.push(`${vTags.join('')}concat=n=${clipPaths.length}:v=1:a=0[vconcat]`);
+
+    let audioMap = null;
+    if (voiceIdx !== -1 && bgmIdx !== -1) {
+      filterParts.push(`[${voiceIdx}:a]aresample=44100,volume=1.0[va]`);
+      filterParts.push(`[${bgmIdx}:a]aresample=44100,volume=0.16[ba]`);
+      filterParts.push('[va][ba]amix=inputs=2:duration=first:dropout_transition=2[aout]');
+      audioMap = '[aout]';
+    } else if (voiceIdx !== -1) {
+      filterParts.push(`[${voiceIdx}:a]aresample=44100,volume=1.0[aout]`);
+      audioMap = '[aout]';
+    } else if (bgmIdx !== -1) {
+      filterParts.push(`[${bgmIdx}:a]aresample=44100,volume=0.35[aout]`);
+      audioMap = '[aout]';
+    }
+
+    args.push('-filter_complex', filterParts.join(';'));
+    args.push('-map', '[vconcat]');
+    if (audioMap) {
+      args.push('-map', audioMap, '-c:a', 'aac', '-b:a', '128k', '-shortest');
+    } else {
+      args.push('-an');
+    }
+    args.push(
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22',
+      '-pix_fmt', 'yuv420p', '-movflags', '+faststart', String(outputPath),
+    );
+    await runBinary('ffmpeg', args, 300_000);
+    return outputPath;
+  }
+
   async function extractThumbnail(videoPath, outputPath) {
     await runBinary(
       'ffmpeg',
@@ -380,6 +454,7 @@ export function createFfmpeg(context = {}) {
     shrinkForUnderstanding,
     muxVideoWithAudio,
     concatRealClips,
+    assembleMultiShotVideo,
     extractThumbnail,
     dispose,
   };

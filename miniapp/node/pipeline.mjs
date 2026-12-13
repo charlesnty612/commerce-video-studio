@@ -3,10 +3,24 @@ import { readFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { autoFixComplianceText, checkComplianceText, loadComplianceRules } from './compliance.mjs';
+import {
+  buildCreativePitches,
+  buildDeterministicProductDna,
+  buildSceneWorkflowScript,
+  compileImagePrompt,
+  compileVideoPrompt,
+  evaluateProjectPacing,
+} from './creative-engine.mjs';
 import { isUnderstandTimeout } from './ffmpeg.mjs';
 import { VIDEO_TIERS } from './matrix-client.mjs';
 
 const VIDEO_POLL_MS = 10_000;
+/** 多镜模式一次最多提交的分镜数量，控制额度消耗与排队时长。 */
+const MAX_MULTI_SHOT_CLIPS = 4;
+/** 单镜查询遇到非厂商错误的连续重试上限，超过才判定失败，避免临时抖动毁掉任务。 */
+const MAX_TRANSIENT_QUERY_ATTEMPTS = 5;
+
+const PRODUCTION_MODES = new Set(['single', 'multi_shot']);
 
 function extractJsonObject(text) {
   const raw = String(text ?? '').trim();
@@ -21,14 +35,6 @@ function extractJsonObject(text) {
   } catch {
     return null;
   }
-}
-
-function interpolateTemplate(text, { product, point1, point2, audience }) {
-  return String(text ?? '')
-    .replace(/\{\{product\}\}/g, product || '这款好物')
-    .replace(/\{\{point1\}\}/g, point1 || '核心实用体验')
-    .replace(/\{\{point2\}\}/g, point2 || '高性价比细节')
-    .replace(/\{\{audience\}\}/g, audience || '日常实用人群');
 }
 
 function buildCombinedScriptText(project) {
@@ -55,9 +61,86 @@ function describeMatrixText(value) {
   return value.description ?? value.text ?? value.summary ?? JSON.stringify(value);
 }
 
+/** 只接受引擎认识的两种生产模式，其余返回空串交给上层兜底。 */
+function normalizeProductionMode(value) {
+  const mode = String(value ?? '').trim();
+  return PRODUCTION_MODES.has(mode) ? mode : '';
+}
+
+/**
+ * 把 scenes.json 里的 workflowOptions 条目归一化成项目持久化结构，
+ * 同时保留 `id`，便于 creative-engine 依据玩法 id 命中对应剧情变体。
+ */
+function normalizeWorkflowOption(option, fallbackLabel = '') {
+  if (!option || typeof option !== 'object') return null;
+  const optionId = String(option.id ?? option.optionId ?? '').trim();
+  return {
+    id: optionId,
+    optionId: optionId || null,
+    label: String(option.label ?? option.name ?? '').trim() || fallbackLabel,
+    visualStyle: String(option.visualStyle ?? '').trim(),
+    toneHint: String(option.toneHint ?? '').trim(),
+    cameraStyle: String(option.cameraStyle ?? '').trim(),
+    supportsFirstLast: Boolean(option.supportsFirstLast),
+  };
+}
+
+/** 找不到指定玩法时回落到该场景的第一套玩法。 */
+function pickWorkflowOption(scene, optionId) {
+  const options = Array.isArray(scene?.workflowOptions) ? scene.workflowOptions : [];
+  const wanted = String(optionId ?? '').trim();
+  const hit = wanted
+    ? options.find((item) => String(item?.id ?? item?.optionId ?? '') === wanted)
+    : null;
+  return normalizeWorkflowOption(hit ?? options[0] ?? null, String(scene?.name ?? ''));
+}
+
+/** 统一分镜结构，保证 cameraHint / pacing / clip* 字段始终存在。 */
+function normalizeShot(shot, index) {
+  return {
+    ...shot,
+    id: String(shot?.id || `shot_${index + 1}`),
+    order: index + 1,
+    role: String(shot?.role || `第 ${index + 1} 镜`),
+    seconds: Math.max(1, Number(shot?.seconds) || 3),
+    visualCn: String(shot?.visualCn || ''),
+    cameraHint: String(shot?.cameraHint || ''),
+    voiceover: String(shot?.voiceover || ''),
+    onScreenText: String(shot?.onScreenText || ''),
+    clipMedia: shot?.clipMedia ?? null,
+    clipStatus: shot?.clipStatus ?? 'idle',
+    clipTaskId: shot?.clipTaskId ?? null,
+    clipError: shot?.clipError ?? null,
+  };
+}
+
+/** 重算口播节奏并返回汇总，shots 与 pacing 一起使用，避免只更新一半。 */
+function applyPacing(shots) {
+  const { shotsWithPacing, summary } = evaluateProjectPacing(shots);
+  return { shots: shotsWithPacing, pacing: summary };
+}
+
+/** 对齐厂商支持的时长档位，避免传 4 秒这类不被接受的取值。 */
+function shotSubmitDuration(seconds, tier) {
+  const allowed = Array.isArray(tier?.durations) && tier.durations.length ? tier.durations : [5, 6, 8, 10];
+  const target = Math.max(4, Math.min(15, Number(seconds) || 5));
+  let best = allowed[0];
+  let bestDiff = Number.POSITIVE_INFINITY;
+  for (const value of allowed) {
+    const diff = Math.abs(Number(value) - target);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = Number(value);
+    }
+  }
+  return best;
+}
+
 /**
  * Orchestrates product analysis, reference video remixing, beginner script generation,
  * SKU lock-frame generation, and persistent async video generation + local ffmpeg muxing.
+ *
+ * v2.0: 脚本 / 提示词统一由 creative-engine 生成，支持单镜成片与多镜逐镜渲染拼接。
  */
 export function createPipeline({ context, store, mediaStore, matrix, uploader, ffmpeg }) {
   const sseClients = new Set();
@@ -145,6 +228,11 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       : (preset?.sampleSellingPoints ?? []);
     const targetAudience = String(input.targetAudience ?? '').trim() || preset?.sampleAudience || '';
 
+    const workflowChoice = pickWorkflowOption(scene, input.workflowOptionId ?? preset?.workflowOptionId);
+    const productionMode = normalizeProductionMode(input.productionMode)
+      || normalizeProductionMode(scene.recommendedProductionMode)
+      || 'single';
+
     const draft = {
       id,
       title: String(input.title ?? '').trim() || (productName ? `${productName} · ${scene.name}` : `新建${scene.name}`),
@@ -166,19 +254,15 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       realClips: Array.isArray(input.realClips) ? input.realClips : [],
       referenceBreakdown: null,
       lockFrame: null,
-      hooks: preset?.sampleHooks ? [...preset.sampleHooks] : [],
-      selectedHookIndex: 0,
-      shots: preset?.shotTemplates
-        ? preset.shotTemplates.map((s, idx) => ({
-            id: `shot_${idx + 1}`,
-            order: idx + 1,
-            role: s.role,
-            seconds: s.seconds,
-            visualCn: s.visualCn,
-            voiceover: s.voiceover,
-            onScreenText: s.onScreenText,
-          }))
-        : [],
+      endLockFrame: null,
+      productDna: null,
+      creativePitches: [],
+      selectedPitchId: null,
+      workflowChoice,
+      productionMode,
+      pacing: { totalSeconds: 0, totalChars: 0, overflowCount: 0, status: 'ok' },
+      hooks: [],
+      shots: [],
       publishCopy: {
         title: productName ? `${productName}真的太香了！新手闭眼冲的${scene.name}分享` : '',
         hashtags: ['#好物推荐', `#${scene.name}`, '#真实测评'],
@@ -190,11 +274,23 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       outputThumbnail: null,
     };
 
-    if (!draft.hooks.length || !draft.shots.length) {
-      const built = buildDeterministicScript(draft, scene);
-      draft.hooks = built.hooks;
-      draft.shots = built.shots;
-      draft.publishCopy = built.publishCopy;
+    const script = buildSceneWorkflowScript({
+      project: draft,
+      scene,
+      productDna: null,
+      workflowOption: workflowChoice,
+      productionMode,
+      hookIndex: 0,
+    });
+
+    draft.hooks = script.hooks;
+    draft.shots = script.shots.map(normalizeShot);
+    const paced = applyPacing(draft.shots);
+    draft.shots = paced.shots;
+    draft.pacing = paced.pacing;
+    draft.publishCopy = script.publishCopy;
+    if (productionMode === 'multi_shot') {
+      draft.duration = Math.max(Number(draft.duration) || 0, Math.round(paced.pacing.totalSeconds) || 0);
     }
     draft.compliance = await evaluateCompliance(draft);
 
@@ -203,45 +299,43 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     return saved;
   }
 
-  function buildDeterministicScript(project, scene) {
-    const product = project.productName || '这款精选好物';
-    const p1 = project.sellingPoints?.[0] || '用起来省心又耐用';
-    const p2 = project.sellingPoints?.[1] || '细节做工扎实';
-    const audience = project.targetAudience || '爱生活的朋友';
-    const ctx = { product, point1: p1, point2: p2, audience };
-
-    const hooks = (scene.hookFormulas || []).map((formula) => interpolateTemplate(formula, ctx));
-    const totalDur = Number(project.duration) || scene.defaultDuration || 6;
-    const blueprint = scene.shotBlueprint || [];
-    const totalBlueprintSec = blueprint.reduce((acc, s) => acc + (Number(s.seconds) || 2), 0) || totalDur;
-
-    const shots = blueprint.map((item, idx) => {
-      const scaledSec = Math.max(2, Math.round(((Number(item.seconds) || 2) / totalBlueprintSec) * totalDur));
-      const voiceover = idx === 0
-        ? (hooks[project.selectedHookIndex ?? 0] || `${product}真的太值得入手了！`).replace(/^[^：]+：\s*"?|"?$/g, '')
-        : idx === 1
-          ? `重点看它的${p1}，搭配${p2}，${audience}日常用刚刚好。`
-          : `趁现在活动很划算，点击左下角同款链接可以直接带回家！`;
+  /** 只把 Agent 润色过的口播/花字合并回分镜，秒数与运镜始终以底盘脚本为准。 */
+  function mergeShotCopy(shots, polishedShots) {
+    const byOrder = new Map();
+    polishedShots.forEach((item, idx) => {
+      const order = Math.max(1, Math.round(Number(item?.order) || idx + 1));
+      byOrder.set(order, item);
+    });
+    return shots.map((shot) => {
+      const patch = byOrder.get(Math.max(1, Math.round(Number(shot.order) || 1)));
+      if (!patch) return shot;
+      const voiceover = String(patch.voiceover ?? '').trim();
+      const onScreenText = String(patch.onScreenText ?? '').trim();
       return {
-        id: `shot_${idx + 1}`,
-        order: idx + 1,
-        role: item.role,
-        seconds: scaledSec,
-        visualCn: interpolateTemplate(item.visualGuide, ctx),
-        voiceover,
-        onScreenText: idx === 0 ? `${product} · 黄金3秒` : idx === 1 ? p1.slice(0, 12) : '点击左下角同款',
+        ...shot,
+        voiceover: voiceover || shot.voiceover,
+        onScreenText: onScreenText || shot.onScreenText,
       };
     });
+  }
 
-    return {
-      hooks,
-      shots,
-      publishCopy: {
-        title: `${product}真实体验！${p1}，${audience}别错过`,
-        hashtags: ['#短视频带货', `#${scene.name}`, '#好物分享'],
-        cta: '点击左下角小黄车立即了解',
-      },
-    };
+  /** 润色分镜台词：只允许改口播与花字，禁止改动每镜秒数与运镜描述。 */
+  async function polishShotCopyWithAgent(project, scene, productionMode) {
+    const shots = Array.isArray(project.shots) ? project.shots : [];
+    if (!context.agent?.run || !shots.length) return null;
+    const shotLines = shots
+      .map((s) => `第${s.order}镜（${s.seconds}秒，${s.role}）：画面=${s.visualCn}；口播=${s.voiceover}；花字=${s.onScreenText}`)
+      .join('\n');
+    const prompt = [
+      `你是抖音带货口播编剧，请润色下面这套「${scene.name}」场景分镜（${productionMode === 'multi_shot' ? '多镜逐镜生成' : '单镜成片'}）。`,
+      `商品：${project.productName || '精选好物'}；卖点：${(project.sellingPoints || []).join('、') || '实用高性价比'}；人群：${project.targetAudience || '普通消费者'}`,
+      shotLines,
+      '硬性要求：1) 每镜秒数与运镜一律不许改；2) 口播按 4.2 字/秒控制，不要超字数；3) 严禁极限词、医疗功效与站外导流词；4) 全程大白话。',
+      '严格返回 JSON：{"shots":[{"order":1,"voiceover":"润色后的口播","onScreenText":"屏幕花字"}]}',
+    ].join('\n');
+    const parsed = await runAgentJson(prompt);
+    if (!Array.isArray(parsed?.shots) || !parsed.shots.length) return null;
+    return parsed.shots;
   }
 
   async function analyzeProduct(projectId) {
@@ -273,35 +367,143 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
 
     const scenes = await loadScenes();
     const sceneListHint = scenes.map((s) => `${s.id}(${s.name})`).join('、');
+    const fallbackDna = buildDeterministicProductDna({
+      productName: project.productName,
+      filename: media.filename,
+      visionDescription,
+      sellingPoints: project.sellingPoints,
+      targetAudience: project.targetAudience,
+      sceneId: project.sceneId,
+    });
+
     const agentPrompt = [
-      '你是经验丰富的中国短视频带货策划，请根据以下商品线索提炼面向小白的带货信息，严格输出 JSON 对象，不要附加 markdown 解释：',
+      '你是经验丰富的短视频带货选品与视觉编导，请基于下面的商品线索输出「Product DNA」，严格返回 JSON 对象，不要任何 markdown 解释：',
       `文件名：${media.filename}`,
-      visionDescription ? `图片视觉识别结果：${visionDescription}` : '暂未获取云端识图，请结合已有信息补充合理示例。',
+      visionDescription ? `图片视觉识别结果：${visionDescription}` : '暂未获取云端识图，请结合已有线索合理推断。',
       project.productName ? `用户已填商品名：${project.productName}` : '',
       `可选场景 ID：${sceneListHint}`,
-      '输出 JSON 字段：{"productName":"简短商品名","sellingPoints":["卖点1（8-16字）","卖点2","卖点3"],"targetAudience":"目标人群","suggestedSceneId":"场景ID"}',
+      '输出 JSON 字段：'
+        + '{"productDna":{"productName":"简短商品名","category":"品类（如 服装穿搭/美妆个护/零食生鲜/家居百货）",'
+        + '"visualAnchor":"锁品外观锚点：颜色、材质、结构，以及绝不能改变的领口/Logo/包装文字等细节",'
+        + '"painScene":"目标人群最真实的痛点场景","moneyShot":"最抓人的商品特写瞬间",'
+        + '"sellingPoints":["卖点1（8-16字）","卖点2","卖点3"],"targetAudience":"目标人群",'
+        + '"recommendedSceneId":"场景ID"},'
+        + '"suggestedSceneId":"同 recommendedSceneId（兼容字段，可省略）"}',
     ].filter(Boolean).join('\n');
 
     const parsed = await runAgentJson(agentPrompt);
-    const cleanName = String(parsed?.productName || project.productName || media.filename.replace(/\.[^.]+$/, '')).trim();
-    const sellingPoints = Array.isArray(parsed?.sellingPoints) && parsed.sellingPoints.length
-      ? parsed.sellingPoints.slice(0, 4).map((x) => String(x).trim()).filter(Boolean)
-      : (project.sellingPoints?.length ? project.sellingPoints : ['颜值质感在线', '日常使用超省心', '高性价比闭眼入']);
-    const targetAudience = String(parsed?.targetAudience || project.targetAudience || '注重性价比与实用体验的买家').trim();
-    const suggestedSceneId = scenes.some((s) => s.id === parsed?.suggestedSceneId)
-      ? parsed.suggestedSceneId
-      : project.sceneId;
+    const source = parsed?.productDna && typeof parsed.productDna === 'object' ? parsed.productDna : (parsed ?? {});
+
+    const pickText = (key) => String(source?.[key] ?? '').trim();
+    const rawPoints = Array.isArray(source?.sellingPoints)
+      ? source.sellingPoints.map((x) => String(x).trim()).filter(Boolean).slice(0, 4)
+      : [];
+    const sceneIdCandidate = pickText('recommendedSceneId') || pickText('suggestedSceneId');
+    const recommendedSceneId = scenes.some((s) => s.id === sceneIdCandidate)
+      ? sceneIdCandidate
+      : (scenes.some((s) => s.id === fallbackDna.recommendedSceneId) ? fallbackDna.recommendedSceneId : project.sceneId);
+
+    const productDna = {
+      productName: pickText('productName')
+        || String(project.productName ?? '').trim()
+        || fallbackDna.productName
+        || media.filename.replace(/\.[^.]+$/, ''),
+      category: pickText('category') || fallbackDna.category,
+      visualAnchor: pickText('visualAnchor') || fallbackDna.visualAnchor,
+      painScene: pickText('painScene') || fallbackDna.painScene,
+      moneyShot: pickText('moneyShot') || fallbackDna.moneyShot,
+      sellingPoints: rawPoints.length ? rawPoints : (fallbackDna.sellingPoints || []),
+      targetAudience: pickText('targetAudience') || fallbackDna.targetAudience,
+      recommendedSceneId,
+    };
+
+    const creativePitches = buildCreativePitches(productDna, scenes);
+    const currentScene = scenes.find((s) => s.id === project.sceneId) ?? scenes[0];
 
     const updated = await store.updateProject(projectId, (cur) => ({
       ...cur,
-      productName: cleanName,
-      sellingPoints,
-      targetAudience,
-      title: `${cleanName} · ${(scenes.find((s) => s.id === cur.sceneId) ?? scenes[0]).name}`,
-      aiAnalysisNote: visionDescription ? '已通过内置视觉模型识别商品图' : '已根据商品线索生成卖点建议（可随时手动修改）',
+      productName: productDna.productName,
+      sellingPoints: productDna.sellingPoints,
+      targetAudience: productDna.targetAudience,
+      productDna,
+      creativePitches,
+      title: `${productDna.productName} · ${currentScene.name}`,
+      aiAnalysisNote: visionDescription ? '已通过内置视觉模型识别商品图' : '已根据商品线索推断 Product DNA（可随时手动修改）',
     }));
     emit('project.updated', { project: updated });
-    return { project: updated, suggestedSceneId, visionDescription };
+    return {
+      project: updated,
+      productDna,
+      creativePitches,
+      suggestedSceneId: productDna.recommendedSceneId,
+      visionDescription,
+    };
+  }
+
+  async function applyCreativePitch(projectId, {
+    pitchId,
+    sceneId,
+    workflowOptionId,
+    productionMode,
+  } = {}) {
+    const project = await store.getProject(projectId);
+    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
+
+    const scenes = await loadScenes();
+    const pitches = Array.isArray(project.creativePitches) ? project.creativePitches : [];
+    const pitch = pitchId
+      ? pitches.find((item) => String(item?.id) === String(pitchId))
+      : null;
+    if (pitchId && !pitch) {
+      throw Object.assign(new Error(`企划卡 ${pitchId} 不存在，请先执行商品解读生成创意企划`), { code: 'NOT_FOUND' });
+    }
+
+    const targetSceneId = sceneId || pitch?.sceneId || project.sceneId;
+    const scene = scenes.find((s) => s.id === targetSceneId) ?? scenes[0];
+    const workflowChoice = pickWorkflowOption(
+      scene,
+      workflowOptionId || pitch?.workflowOptionId || project.workflowChoice?.optionId,
+    );
+    const mode = normalizeProductionMode(productionMode)
+      || normalizeProductionMode(pitch?.productionMode)
+      || normalizeProductionMode(project.productionMode)
+      || normalizeProductionMode(scene.recommendedProductionMode)
+      || 'single';
+
+    const draft = {
+      ...project,
+      sceneId: scene.id,
+      workflowChoice,
+      productionMode: mode,
+      selectedPitchId: pitch?.id ?? project.selectedPitchId ?? null,
+    };
+
+    const script = buildSceneWorkflowScript({
+      project: draft,
+      scene,
+      productDna: project.productDna ?? null,
+      workflowOption: workflowChoice,
+      productionMode: mode,
+      hookIndex: draft.selectedHookIndex ?? 0,
+    });
+
+    let shots = script.shots.map(normalizeShot);
+    const polished = await polishShotCopyWithAgent({ ...draft, shots }, scene, mode);
+    if (polished) shots = mergeShotCopy(shots, polished);
+
+    const paced = applyPacing(shots);
+    draft.hooks = script.hooks;
+    draft.shots = paced.shots;
+    draft.pacing = paced.pacing;
+    draft.publishCopy = script.publishCopy;
+    draft.duration = mode === 'multi_shot'
+      ? Math.max(1, Math.round(paced.pacing.totalSeconds))
+      : draft.duration;
+    draft.compliance = await evaluateCompliance(draft);
+
+    const saved = await store.saveProject(draft);
+    emit('project.updated', { project: saved });
+    return saved;
   }
 
   async function analyzeReferenceVideo(projectId, mediaId) {
@@ -359,7 +561,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       `自家商品：${product}`,
       `核心卖点：${(project.sellingPoints || []).join('、') || point1}`,
       breakdownText ? `参考视频拉片分析：\n${breakdownText}` : '参考结构：黄金3秒强吸睛 -> 产品实证展示 -> 痛点反差 -> 行动召唤',
-      '严格返回 JSON：{"summary":"一句话说明参考视频为什么火及如何换品复刻","hooks":["钩子1","钩子2","钩子3"],"shots":[{"role":"镜头角色","seconds":3,"visualCn":"大白话画面描述","voiceover":"中文口播台词","onScreenText":"屏幕大字"}]}',
+      '严格返回 JSON：{"summary":"一句话说明参考视频为什么火及如何换品复刻","hooks":["钩子1","钩子2","钩子3"],"shots":[{"role":"镜头角色","seconds":3,"visualCn":"大白话画面描述","cameraHint":"运镜方式","voiceover":"中文口播台词","onScreenText":"屏幕大字"}]}',
     ].join('\n');
 
     const parsed = await runAgentJson(agentPrompt);
@@ -371,45 +573,52 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
           `实测对比之后才明白，为什么大家最后都选${product}！`,
           `看完这几秒展示，你肯定会直接把${product}加入购物车！`,
         ];
-    const shots = Array.isArray(parsed?.shots) && parsed.shots.length >= 2
+    const previousShots = Array.isArray(project.shots) ? project.shots : [];
+    const rawShots = Array.isArray(parsed?.shots) && parsed.shots.length >= 2
       ? parsed.shots.map((s, idx) => ({
-          id: `shot_${idx + 1}`,
-          order: idx + 1,
           role: String(s.role || `第 ${idx + 1} 镜`),
           seconds: Math.max(2, Number(s.seconds) || 3),
           visualCn: String(s.visualCn || `展示${product}`),
+          cameraHint: String(s.cameraHint || '中近景稳定推进'),
           voiceover: String(s.voiceover || ''),
           onScreenText: String(s.onScreenText || ''),
         }))
       : [
           {
-            id: 'shot_1',
-            order: 1,
             role: '复刻黄金3秒钩子',
             seconds: 3,
             visualCn: `复刻高对比开场，第一眼聚焦${product}核心使用痛点`,
+            cameraHint: '手持怼脸近景快速轻推',
             voiceover: hooks[0],
             onScreenText: `${product} · 爆款同款节奏`,
           },
           {
-            id: 'shot_2',
-            order: 2,
             role: '换品卖点验证',
             seconds: 4,
             visualCn: `近景特写展示${product}，突出${point1}`,
+            cameraHint: '中近景跟随手部动作缓慢推进',
             voiceover: `重点就是它的${point1}，亲测好用不踩雷！`,
             onScreenText: point1.slice(0, 12),
           },
           {
-            id: 'shot_3',
-            order: 3,
             role: '复刻转化收尾',
             seconds: 3,
             visualCn: `完整展示${product}包装与优惠提示`,
+            cameraHint: '中景缓慢后拉收尾',
             voiceover: '同款链接就在左下角，趁有活动抓紧入手！',
             onScreenText: '点击左下角同款',
           },
         ];
+
+    const shots = rawShots.map((shot, idx) => normalizeShot({
+      ...shot,
+      id: previousShots[idx]?.id || `shot_${idx + 1}`,
+      clipMedia: previousShots[idx]?.clipMedia ?? null,
+      clipStatus: previousShots[idx]?.clipStatus ?? 'idle',
+      clipTaskId: previousShots[idx]?.clipTaskId ?? null,
+      clipError: previousShots[idx]?.clipError ?? null,
+    }, idx));
+    const paced = applyPacing(shots);
 
     const draft = {
       ...project,
@@ -417,7 +626,8 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       referenceBreakdown: { summary, rawVision: breakdownText },
       hooks,
       selectedHookIndex: 0,
-      shots,
+      shots: paced.shots,
+      pacing: paced.pacing,
     };
     draft.compliance = await evaluateCompliance(draft);
     const updated = await store.saveProject(draft);
@@ -433,49 +643,87 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     const sceneId = overrides.sceneId || project.sceneId;
     const scene = scenes.find((s) => s.id === sceneId) ?? scenes[0];
 
+    const workflowChoice = pickWorkflowOption(scene, overrides.workflowOptionId || project.workflowChoice?.optionId);
+    const productionMode = normalizeProductionMode(overrides.productionMode)
+      || normalizeProductionMode(project.productionMode)
+      || normalizeProductionMode(scene.recommendedProductionMode)
+      || 'single';
+
     const merged = {
       ...project,
       sceneId: scene.id,
       productName: overrides.productName ?? project.productName,
       sellingPoints: overrides.sellingPoints ?? project.sellingPoints,
       targetAudience: overrides.targetAudience ?? project.targetAudience,
-      duration: Number(overrides.duration ?? project.duration) || scene.defaultDuration,
+      duration: Number(overrides.duration ?? project.duration) || scene.defaultDuration || 6,
       style: overrides.style ?? project.style,
       selectedHookIndex: Number(overrides.hookIndex ?? project.selectedHookIndex ?? 0),
+      workflowChoice,
+      productionMode,
     };
 
-    const deterministic = buildDeterministicScript(merged, scene);
+    // 引擎底盘：保证不同场景 / 玩法出来的是真正差异化的分镜，并自动按 4.2 字/秒控字数。
+    const script = buildSceneWorkflowScript({
+      project: merged,
+      scene,
+      productDna: project.productDna ?? null,
+      workflowOption: workflowChoice,
+      productionMode,
+      hookIndex: merged.selectedHookIndex,
+    });
 
     const agentPrompt = [
       `请为抖音/小红书/视频号带货新手策划一个「${scene.name}」场景短视频方案（${merged.duration}秒，风格：${merged.style}）。`,
       `商品名称：${merged.productName || '精选好物'}`,
       `核心卖点：${(merged.sellingPoints || []).join('、') || '实用高性价比'}`,
       `目标人群：${merged.targetAudience || '普通消费者'}`,
-      '要求：1) 全程用接地气的大白话；2) 严禁使用“最、第一、根治、100%、加微信”等违禁词；3) 给出3版差异化的“黄金3秒开头”；4) 给出3段左右结构化分镜。',
-      '严格返回 JSON：{"hooks":["开头1","开头2","开头3"],"shots":[{"role":"镜头角色","seconds":3,"visualCn":"画面描述","voiceover":"口播台词","onScreenText":"花字"}],"publishCopy":{"title":"发布标题","hashtags":["#标签1","#标签2","#标签3"],"cta":"引导语"}}',
+      `玩法参考：${workflowChoice?.label || scene.name}（${workflowChoice?.toneHint || '自然口语'}，${workflowChoice?.cameraStyle || '常规运镜'}）`,
+      `现有分镜数：${script.shots.length}，每镜秒数依次为 ${script.shots.map((s) => s.seconds).join('/')} 秒，秒数与运镜不允许改动。`,
+      '要求：1) 全程用接地气的大白话；2) 严禁使用“最、第一、根治、100%、加微信”等违禁词；3) 给出3版差异化的“黄金3秒开头”；4) 逐镜润色口播与花字，口播按 4.2 字/秒控制字数。',
+      '严格返回 JSON：{"hooks":["开头1","开头2","开头3"],"shots":[{"order":1,"role":"镜头角色","visualCn":"画面描述","voiceover":"口播台词","onScreenText":"花字"}],"publishCopy":{"title":"发布标题","hashtags":["#标签1","#标签2","#标签3"],"cta":"引导语"}}',
     ].join('\n');
 
     const parsed = await runAgentJson(agentPrompt);
-    const hooks = Array.isArray(parsed?.hooks) && parsed.hooks.length >= 2 ? parsed.hooks.slice(0, 3) : deterministic.hooks;
-    const shots = Array.isArray(parsed?.shots) && parsed.shots.length >= 2
-      ? parsed.shots.map((s, idx) => ({
-          id: `shot_${idx + 1}`,
-          order: idx + 1,
-          role: String(s.role || `第 ${idx + 1} 镜`),
-          seconds: Math.max(2, Number(s.seconds) || 3),
-          visualCn: String(s.visualCn || ''),
-          voiceover: String(s.voiceover || ''),
-          onScreenText: String(s.onScreenText || ''),
-        }))
-      : deterministic.shots;
-    const publishCopy = parsed?.publishCopy?.title ? parsed.publishCopy : deterministic.publishCopy;
+    const hooks = Array.isArray(parsed?.hooks) && parsed.hooks.length >= 2
+      ? parsed.hooks.slice(0, 4).map((h) => String(h).trim()).filter(Boolean)
+      : script.hooks;
+
+    let shots = script.shots.map(normalizeShot);
+    if (Array.isArray(parsed?.shots) && parsed.shots.length === shots.length) {
+      // 秒数 / 运镜 / clip* 一律保留引擎底盘，Agent 只贡献文案。
+      shots = shots.map((shot, idx) => {
+        const item = parsed.shots[idx] ?? {};
+        return normalizeShot({
+          ...shot,
+          role: String(item.role || shot.role),
+          visualCn: String(item.visualCn || shot.visualCn),
+          voiceover: String(item.voiceover || shot.voiceover),
+          onScreenText: String(item.onScreenText || shot.onScreenText),
+        }, idx);
+      });
+    }
+
+    const paced = applyPacing(shots);
+    const publishCopy = parsed?.publishCopy?.title
+      ? {
+          title: String(parsed.publishCopy.title),
+          hashtags: Array.isArray(parsed.publishCopy.hashtags) && parsed.publishCopy.hashtags.length
+            ? parsed.publishCopy.hashtags
+            : script.publishCopy.hashtags,
+          cta: String(parsed.publishCopy.cta || script.publishCopy.cta),
+        }
+      : script.publishCopy;
 
     const next = {
       ...merged,
       hooks,
-      shots,
+      shots: paced.shots,
       publishCopy,
+      pacing: paced.pacing,
     };
+    if (productionMode === 'multi_shot') {
+      next.duration = Math.max(1, Math.round(paced.pacing.totalSeconds));
+    }
     next.compliance = await evaluateCompliance(next);
     const saved = await store.saveProject(next);
     emit('project.updated', { project: saved });
@@ -492,16 +740,29 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       id: projectId,
     };
     if (Array.isArray(patch.shots)) {
-      next.shots = patch.shots.map((s, idx) => ({
-        id: s.id || `shot_${idx + 1}`,
-        order: idx + 1,
-        role: String(s.role || `第 ${idx + 1} 镜`),
-        seconds: Math.max(1, Number(s.seconds) || 3),
-        visualCn: String(s.visualCn || ''),
-        voiceover: String(s.voiceover || ''),
-        onScreenText: String(s.onScreenText || ''),
-      }));
+      const previousById = new Map((project.shots ?? []).map((s) => [s.id, s]));
+      next.shots = patch.shots.map((s, idx) => {
+        const previous = (s.id && previousById.get(s.id)) || project.shots?.[idx] || {};
+        return normalizeShot({
+          id: s.id || previous.id,
+          role: s.role || previous.role,
+          seconds: Number(s.seconds) || Number(previous.seconds) || 3,
+          visualCn: s.visualCn ?? previous.visualCn ?? '',
+          // 运镜与已生成素材必须原样保留，避免编辑台词时丢掉分镜视频。
+          cameraHint: s.cameraHint ?? s.camera ?? previous.cameraHint ?? '',
+          voiceover: s.voiceover ?? previous.voiceover ?? '',
+          onScreenText: s.onScreenText ?? previous.onScreenText ?? '',
+          clipMedia: s.clipMedia ?? previous.clipMedia ?? null,
+          clipStatus: s.clipStatus ?? previous.clipStatus ?? 'idle',
+          clipTaskId: s.clipTaskId ?? previous.clipTaskId ?? null,
+          clipError: s.clipError ?? previous.clipError ?? null,
+        }, idx);
+      });
     }
+
+    const paced = applyPacing(next.shots ?? []);
+    next.shots = paced.shots;
+    next.pacing = paced.pacing;
     next.compliance = await evaluateCompliance(next);
     const saved = await store.saveProject(next);
     emit('project.updated', { project: saved });
@@ -526,6 +787,9 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
         title: autoFixComplianceText(project.publishCopy?.title || '', rules),
       },
     };
+    const paced = applyPacing(next.shots);
+    next.shots = paced.shots;
+    next.pacing = paced.pacing;
     next.compliance = await evaluateCompliance(next);
     const saved = await store.saveProject(next);
     emit('project.updated', { project: saved });
@@ -543,22 +807,29 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     return urls;
   }
 
-  async function generateLockFrame(projectId) {
+  /** 上传一张本地图片并返回可给厂商使用的 URL，失败返回空串。 */
+  async function uploadFrameUrl(mediaId) {
+    if (!mediaId) return '';
+    const meta = await mediaStore.getMeta(mediaId);
+    if (!meta) return '';
+    const uploaded = await uploader.upload(meta.filePath);
+    return uploaded?.url ?? '';
+  }
+
+  async function generateLockFrame(projectId, { slot = 'first' } = {}) {
     const project = await store.getProject(projectId);
     if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
 
     const scenes = await loadScenes();
     const scene = scenes.find((s) => s.id === project.sceneId) ?? scenes[0];
-    const firstShot = project.shots?.[0]?.visualCn || '';
-    const prompt = [
-      interpolateTemplate(scene.imagePromptGuide, {
-        product: project.productName || '核心商品',
-        point1: project.sellingPoints?.[0] || '',
-        point2: project.sellingPoints?.[1] || '',
-        audience: project.targetAudience || '',
-      }),
-      firstShot ? `首帧画面动作：${firstShot}` : '',
-    ].filter(Boolean).join('。');
+    const targetSlot = slot === 'last' ? 'last' : 'first';
+    const prompt = compileImagePrompt({
+      project,
+      scene,
+      productDna: project.productDna ?? null,
+      workflowOption: project.workflowChoice ?? null,
+      slot: targetSlot,
+    });
 
     const refUrls = await uploadProjectImagesToProvider(project);
     let savedImage;
@@ -583,49 +854,18 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       });
     }
 
+    const frame = {
+      id: savedImage.id,
+      url: savedImage.url,
+      prompt,
+      createdAt: new Date().toISOString(),
+    };
     const updated = await store.updateProject(projectId, (cur) => ({
       ...cur,
-      lockFrame: {
-        id: savedImage.id,
-        url: savedImage.url,
-        prompt,
-        createdAt: new Date().toISOString(),
-      },
+      ...(targetSlot === 'last' ? { endLockFrame: frame } : { lockFrame: frame }),
     }));
     emit('project.updated', { project: updated });
     return updated;
-  }
-
-  function compileVideoPrompt(project, scene, tierId, refCount = 0) {
-    const product = project.productName || '商品';
-    const point1 = project.sellingPoints?.[0] || '核心卖点';
-    const shotLines = (project.shots || [])
-      .map((s, i) => `[Shot ${i + 1}] (${s.seconds}s) ${s.visualCn}`)
-      .join(' ');
-    const fullVoiceover = (project.shots || [])
-      .map((s) => s.voiceover)
-      .filter(Boolean)
-      .join('，');
-
-    if (tierId === 'flagship_h3') {
-      const refTag = refCount > 0 ? '@图片1' : 'the product';
-      return [
-        `For the target video, ${refTag} preserves the exact appearance, logo, color and material of ${product}.`,
-        `integrated_multimodal_description: Commercial vertical e-commerce video for ${product} highlighting ${point1}. ${shotLines} (S1) says in Chinese "${fullVoiceover}"`,
-        `overall_soundscape: Crisp natural ambient handling sounds and subtle product interaction foley.`,
-        `non_diegetic_music: ${scene.bgmMood || 'Upbeat clean commercial background music'}`,
-      ].join('\n');
-    }
-
-    return [
-      interpolateTemplate(scene.videoPromptGuide, {
-        product,
-        point1,
-        point2: project.sellingPoints?.[1] || '',
-        audience: project.targetAudience || '',
-      }),
-      shotLines,
-    ].filter(Boolean).join(' ');
   }
 
   async function startVideoGeneration(projectId, options = {}) {
@@ -636,6 +876,11 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     const tier = VIDEO_TIERS.find((t) => t.id === tierId) ?? VIDEO_TIERS[0];
     const scenes = await loadScenes();
     const scene = scenes.find((s) => s.id === project.sceneId) ?? scenes[0];
+    const productionMode = normalizeProductionMode(options.productionMode)
+      || normalizeProductionMode(project.productionMode)
+      || normalizeProductionMode(scene.recommendedProductionMode)
+      || 'single';
+    const jobMode = tier.id === 'real_cut' ? 'real_cut' : productionMode;
 
     const jobId = `job_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`;
     const job = await store.saveJob({
@@ -643,12 +888,17 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       projectId,
       tier: tier.id,
       model: tier.model,
+      mode: jobMode,
+      productionMode,
       status: 'running',
       progress: 10,
       stageLabel: tier.id === 'real_cut' ? '正在准备实拍素材与配音...' : '正在准备素材并提交视频生成任务...',
       providerTaskId: null,
       error: null,
       fallbackSuggested: false,
+      shotTasks: [],
+      voiceMediaId: null,
+      bgmMediaId: null,
       outputVideo: null,
       outputThumbnail: null,
     });
@@ -656,12 +906,13 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     await store.updateProject(projectId, (cur) => ({
       ...cur,
       tier: tier.id,
+      productionMode,
       latestJobId: jobId,
     }));
     emit('job.updated', { job });
 
     // Execute submission asynchronously so HTTP/MCP calls return immediately.
-    void executeJobSubmission(jobId, project, scene, tier).catch(async (err) => {
+    void executeJobSubmission(jobId, { ...project, productionMode }, scene, tier, productionMode).catch(async (err) => {
       const rawMsg = String(err?.message ?? err);
       const isCreditIssue = /402|balance|quota|额度|余额|credit/i.test(rawMsg);
       const friendlyMsg = isCreditIssue && tier.id !== 'token_plan'
@@ -675,6 +926,17 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
         fallbackSuggested: isCreditIssue && tier.id !== 'token_plan',
       });
       emit('job.updated', { job: failedJob });
+      if (productionMode === 'multi_shot' && tier.id !== 'real_cut') {
+        const updated = await store.updateProject(projectId, (cur) => ({
+          ...cur,
+          shots: (cur.shots || []).map((s) => (
+            s.clipStatus === 'polling'
+              ? { ...s, clipStatus: 'failed', clipError: friendlyMsg }
+              : s
+          )),
+        }));
+        if (updated) emit('project.updated', { project: updated });
+      }
     });
 
     return job;
@@ -788,7 +1050,95 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     return completedJob;
   }
 
-  async function executeJobSubmission(jobId, project, scene, tier) {
+  /** 多镜拼接成片后的收尾：抽缩略图、写 job / project、广播 SSE。 */
+  async function finalizeAssembledJob(job, project, finalVideo, { stageLabel = '多镜成片已拼接完成，可预览与导出' } = {}) {
+    const ffStatus = await ffmpeg.checkAvailable();
+    let thumbMeta = null;
+    if (ffStatus.available) {
+      const finalFile = await mediaStore.getMeta(finalVideo.id);
+      const tempThumb = join(mediaStore.mediaDirPath(), `thumb_${randomUUID().slice(0, 8)}.jpg`);
+      try {
+        await ffmpeg.extractThumbnail(finalFile.filePath, tempThumb);
+        thumbMeta = await mediaStore.saveFromLocalPath(tempThumb, {
+          filename: `${project.productName || 'cover'}.jpg`,
+          kind: 'image',
+          projectId: project.id,
+        });
+      } catch {
+        thumbMeta = null;
+      } finally {
+        await unlink(tempThumb).catch(() => {});
+      }
+    }
+
+    const completedJob = await store.updateJob(job.id, {
+      status: 'completed',
+      progress: 100,
+      stageLabel,
+      error: null,
+      outputVideo: { id: finalVideo.id, url: finalVideo.url },
+      outputThumbnail: thumbMeta ? { id: thumbMeta.id, url: thumbMeta.url } : null,
+    });
+
+    const updatedProject = await store.updateProject(project.id, (cur) => ({
+      ...cur,
+      outputVideo: { id: finalVideo.id, url: finalVideo.url, updatedAt: new Date().toISOString() },
+      outputThumbnail: thumbMeta ? { id: thumbMeta.id, url: thumbMeta.url } : cur.outputThumbnail,
+      shots: (cur.shots || []).map((s) => (
+        s.clipMedia?.id && s.clipStatus !== 'done' ? { ...s, clipStatus: 'done', clipError: null } : s
+      )),
+    }));
+
+    emit('job.updated', { job: completedJob });
+    emit('project.updated', { project: updatedProject });
+    return completedJob;
+  }
+
+  /** 按分镜顺序取出本地素材，调用 ffmpeg 拼成一条成片并入库。 */
+  async function assembleShotsToVideo(job, project) {
+    const ffStatus = await ffmpeg.checkAvailable();
+    if (!ffStatus.available) {
+      throw new Error('本机未检测到 ffmpeg，无法拼接多镜成片，请安装 ffmpeg 或改用单镜模式');
+    }
+    const ordered = [...(project.shots || [])]
+      .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
+    const clipPaths = [];
+    const shotDurations = [];
+    for (const shot of ordered) {
+      if (!shot.clipMedia?.id) continue;
+      const meta = await mediaStore.getMeta(shot.clipMedia.id);
+      if (!meta) continue;
+      clipPaths.push(meta.filePath);
+      shotDurations.push(Math.max(1, Number(shot.seconds) || 3));
+    }
+    if (!clipPaths.length) throw new Error('没有可用的分镜视频素材，无法拼接成片');
+
+    const voiceMeta = job.voiceMediaId ? await mediaStore.getMeta(job.voiceMediaId) : null;
+    const bgmMeta = job.bgmMediaId ? await mediaStore.getMeta(job.bgmMediaId) : null;
+    const tempOut = join(mediaStore.mediaDirPath(), `multi_${randomUUID().slice(0, 8)}.mp4`);
+    let finalVideo;
+    try {
+      await updateJobProgress(job.id, 90, `正在把 ${clipPaths.length} 段分镜拼接成片...`);
+      await ffmpeg.assembleMultiShotVideo({
+        clipPaths,
+        voicePath: voiceMeta?.filePath ?? null,
+        bgmPath: bgmMeta?.filePath ?? null,
+        outputPath: tempOut,
+        ratio: project.ratio || '9:16',
+        shotDurations,
+      });
+      finalVideo = await mediaStore.saveFromLocalPath(tempOut, {
+        filename: `${project.productName || '带货成片'}.mp4`,
+        kind: 'video',
+        projectId: project.id,
+      });
+    } finally {
+      await unlink(tempOut).catch(() => {});
+    }
+    return finalVideo;
+  }
+
+  async function executeJobSubmission(jobId, project, scene, tier, productionMode) {
     if (tier.id === 'real_cut') {
       const clips = project.realClips || [];
       if (!clips.length) {
@@ -833,15 +1183,30 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       return;
     }
 
+    if (productionMode === 'multi_shot') {
+      await executeMultiShotSubmission(jobId, project, scene, tier);
+      return;
+    }
+
+    await executeSingleShotSubmission(jobId, project, scene, tier);
+  }
+
+  async function executeSingleShotSubmission(jobId, project, scene, tier) {
     await updateJobProgress(jobId, 20, '正在上传商品锁定参考图...');
     const productUrls = await uploadProjectImagesToProvider(project);
     let firstFrameUrl = productUrls[0] || '';
     if (project.lockFrame?.id) {
-      const lockMeta = await mediaStore.getMeta(project.lockFrame.id);
-      if (lockMeta) {
-        const up = await uploader.upload(lockMeta.filePath);
-        if (up?.url) firstFrameUrl = up.url;
-      }
+      const lockUrl = await uploadFrameUrl(project.lockFrame.id);
+      if (lockUrl) firstFrameUrl = lockUrl;
+    }
+
+    // 仅极速高清版 / 有声旗舰版支持首尾帧；需要首帧存在才能真正走 FL2VA。
+    let lastFrameUrl = '';
+    let useFirstLast = false;
+    const supportsLastFrame = tier.id === 'fast_h3_max' || tier.id === 'flagship_h3';
+    if (supportsLastFrame && project.endLockFrame?.id) {
+      lastFrameUrl = await uploadFrameUrl(project.endLockFrame.id);
+      useFirstLast = Boolean(lastFrameUrl && firstFrameUrl);
     }
 
     let audioAssets = { voiceMedia: null, bgmMedia: null };
@@ -850,8 +1215,21 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     }
 
     await updateJobProgress(jobId, 60, `正在向 ${tier.label} 提交视频生成任务...`);
-    const prompt = compileVideoPrompt(project, scene, tier.id, productUrls.length);
-    const refImgs = firstFrameUrl ? [firstFrameUrl, ...productUrls.filter((u) => u !== firstFrameUrl)] : productUrls;
+    const prompt = compileVideoPrompt({
+      project,
+      scene,
+      productDna: project.productDna ?? null,
+      workflowOption: project.workflowChoice ?? null,
+      tierId: tier.id,
+      refCount: productUrls.length,
+      useFirstLast,
+    });
+    const refImgs = firstFrameUrl
+      ? [firstFrameUrl, ...productUrls.filter((u) => u !== firstFrameUrl)]
+      : productUrls;
+    const submitMode = useFirstLast
+      ? 'firstLast'
+      : (tier.id === 'flagship_h3' && refImgs.length ? 'collection' : 'keyframe');
 
     const submitted = await matrix.submitVideo({
       model: tier.model,
@@ -859,18 +1237,467 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       duration: Math.min(15, Math.max(4, Number(project.duration) || tier.defaultDuration)),
       resolution: tier.defaultResolution,
       ratio: project.ratio || '9:16',
-      mode: tier.id === 'flagship_h3' && refImgs.length ? 'collection' : 'keyframe',
+      mode: submitMode,
       firstFrameUrl,
+      lastFrameUrl: useFirstLast ? lastFrameUrl : '',
       referenceImageUrls: refImgs,
     });
 
     await updateJobProgress(jobId, 68, '云端视频渲染排队中，可关闭弹窗稍后回来查看...', {
       status: 'polling',
+      mode: 'single',
       providerTaskId: submitted.taskId,
       providerModel: submitted.model,
+      useFirstLast,
       voiceMediaId: audioAssets.voiceMedia?.id ?? null,
       bgmMediaId: audioAssets.bgmMedia?.id ?? null,
     });
+  }
+
+  async function executeMultiShotSubmission(jobId, project, scene, tier) {
+    await updateJobProgress(jobId, 15, '正在准备多镜分镜素材...');
+    const shots = [...(project.shots || [])]
+      .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
+    if (!shots.length) throw new Error('当前项目还没有分镜，请先生成脚本再出片');
+
+    const targets = shots.slice(0, MAX_MULTI_SHOT_CLIPS);
+    const productUrls = await uploadProjectImagesToProvider(project);
+    let shotRefUrl = await uploadFrameUrl(project.lockFrame?.id);
+    if (!shotRefUrl) shotRefUrl = productUrls[0] || '';
+
+    // 多镜拼接时 concat 只保留视频轨，每镜原声会被丢弃，
+    // 因此即使旗舰版自带音轨，也要补一条统一配音，避免成片静音。
+    const audioAssets = await synthesizeProjectAudio(project, scene, jobId);
+
+    const shotTasks = [];
+    for (let i = 0; i < targets.length; i += 1) {
+      const shot = targets[i];
+      await updateJobProgress(
+        jobId,
+        20 + Math.round((i / targets.length) * 38),
+        `正在提交第 ${shot.order} 镜渲染任务（${i + 1}/${targets.length}）...`,
+      );
+      const prompt = compileVideoPrompt({
+        project,
+        scene,
+        productDna: project.productDna ?? null,
+        workflowOption: project.workflowChoice ?? null,
+        tierId: tier.id,
+        shot,
+        refCount: shotRefUrl ? 1 : 0,
+        useFirstLast: false,
+      });
+      const submitted = await matrix.submitVideo({
+        model: tier.model,
+        prompt,
+        duration: shotSubmitDuration(shot.seconds, tier),
+        resolution: tier.defaultResolution,
+        ratio: project.ratio || '9:16',
+        mode: 'keyframe',
+        firstFrameUrl: shotRefUrl,
+        referenceImageUrls: shotRefUrl ? [shotRefUrl] : [],
+      });
+      shotTasks.push({
+        shotId: shot.id,
+        order: shot.order,
+        seconds: shotSubmitDuration(shot.seconds, tier),
+        taskId: submitted.taskId,
+        model: submitted.model,
+        status: 'polling',
+        mediaId: null,
+        mediaUrl: null,
+        error: null,
+        attempts: 0,
+      });
+    }
+
+    const taskByShotId = new Map(shotTasks.map((task) => [task.shotId, task]));
+    const updatedProject = await store.updateProject(project.id, (cur) => ({
+      ...cur,
+      productionMode: 'multi_shot',
+      shots: (cur.shots || []).map((s) => {
+        const task = taskByShotId.get(s.id);
+        if (!task) return s;
+        return { ...s, clipStatus: 'polling', clipTaskId: task.taskId, clipError: null };
+      }),
+    }));
+    if (updatedProject) emit('project.updated', { project: updatedProject });
+
+    await updateJobProgress(jobId, 62, `多镜渲染已排队（共 ${shotTasks.length} 镜，逐镜回填）...`, {
+      status: 'polling',
+      mode: 'multi_shot',
+      productionMode: 'multi_shot',
+      shotTasks,
+      providerTaskId: null,
+      providerModel: tier.model,
+      voiceMediaId: audioAssets.voiceMedia?.id ?? null,
+      bgmMediaId: audioAssets.bgmMedia?.id ?? null,
+    });
+  }
+
+  /** 多镜任务：逐镜轮询 → 回填 clipMedia → 全部完成自动拼接成片。 */
+  async function pollMultiShotJob(job) {
+    const project = await store.getProject(job.projectId);
+    if (!project) return;
+
+    const tasks = (job.shotTasks || []).map((task) => ({ ...task }));
+    let failedMessage = '';
+
+    for (const task of tasks) {
+      if (task.status !== 'polling') continue;
+      try {
+        const res = await matrix.queryVideo({
+          taskId: task.taskId,
+          model: task.model || job.providerModel || job.model,
+          projectId: job.projectId,
+        });
+        if (res.state === 'done' && res.media) {
+          task.status = 'done';
+          task.mediaId = res.media.id;
+          task.mediaUrl = res.media.url ?? null;
+          task.error = null;
+        }
+      } catch (err) {
+        const message = String(err?.message ?? err);
+        const isProviderError = err?.code === 'CONNECTOR_PROVIDER_ERROR';
+        task.attempts = Number(task.attempts || 0) + 1;
+        if (isProviderError || task.attempts >= MAX_TRANSIENT_QUERY_ATTEMPTS) {
+          task.status = 'failed';
+          task.error = message;
+          failedMessage = failedMessage || `第 ${task.order} 镜生成失败：${message}`;
+        } else {
+          context.logger?.warn?.('multi_shot_query_retry', { jobId: job.id, order: task.order, message });
+        }
+      }
+    }
+
+    const taskByShotId = new Map(tasks.map((task) => [task.shotId, task]));
+    const updatedProject = await store.updateProject(project.id, (cur) => ({
+      ...cur,
+      shots: (cur.shots || []).map((s) => {
+        const task = taskByShotId.get(s.id);
+        if (!task) return s;
+        if (task.status === 'done' && task.mediaId) {
+          return {
+            ...s,
+            clipMedia: { id: task.mediaId, url: task.mediaUrl || `/api/media/${task.mediaId}` },
+            clipStatus: 'done',
+            clipTaskId: null,
+            clipError: null,
+          };
+        }
+        if (task.status === 'failed') {
+          return { ...s, clipStatus: 'failed', clipError: task.error || '生成失败' };
+        }
+        return { ...s, clipStatus: 'polling', clipTaskId: task.taskId, clipError: null };
+      }),
+    }));
+
+    if (failedMessage) {
+      const failedJob = await store.updateJob(job.id, {
+        status: 'failed',
+        progress: 100,
+        stageLabel: '多镜生成失败',
+        error: failedMessage,
+        shotTasks: tasks,
+      });
+      emit('job.updated', { job: failedJob });
+      if (updatedProject) emit('project.updated', { project: updatedProject });
+      return;
+    }
+
+    const doneCount = tasks.filter((t) => t.status === 'done').length;
+    const allDone = tasks.length > 0 && doneCount === tasks.length;
+    const progress = allDone ? 84 : Math.min(82, 62 + Math.round((doneCount / Math.max(1, tasks.length)) * 20));
+    const savedJob = await updateJobProgress(
+      job.id,
+      progress,
+      allDone ? '全部分镜已生成，正在拼接成片...' : `多镜渲染中（${doneCount}/${tasks.length} 镜已完成）...`,
+      { shotTasks: tasks },
+    );
+    if (updatedProject) emit('project.updated', { project: updatedProject });
+
+    if (!allDone || !updatedProject) return;
+
+    const finalVideo = await assembleShotsToVideo(savedJob, updatedProject);
+    await finalizeAssembledJob(savedJob, updatedProject, finalVideo);
+  }
+
+  /** 单镜重抽任务：只轮询目标分镜，全部素材齐了自动重新拼接成片。 */
+  async function pollRerollJob(job) {
+    const project = await store.getProject(job.projectId);
+    if (!project) return;
+
+    let res;
+    try {
+      res = await matrix.queryVideo({
+        taskId: job.providerTaskId,
+        model: job.providerModel || job.model,
+        projectId: job.projectId,
+      });
+    } catch (err) {
+      const message = String(err?.message ?? err);
+      if (err?.code === 'CONNECTOR_PROVIDER_ERROR') {
+        const failedJob = await store.updateJob(job.id, {
+          status: 'failed',
+          progress: 100,
+          stageLabel: '单镜重抽失败',
+          error: message,
+        });
+        emit('job.updated', { job: failedJob });
+        const updated = await store.updateProject(job.projectId, (cur) => ({
+          ...cur,
+          shots: (cur.shots || []).map((s) => (
+            s.id === job.targetShotId ? { ...s, clipStatus: 'failed', clipError: message } : s
+          )),
+        }));
+        if (updated) emit('project.updated', { project: updated });
+        return;
+      }
+      await updateJobProgress(job.id, Math.min(82, (Number(job.progress) || 68) + 2), `单镜重抽渲染中（${message}）...`);
+      return;
+    }
+
+    if (res.state !== 'done' || !res.media) {
+      await updateJobProgress(
+        job.id,
+        Math.min(82, (Number(job.progress) || 68) + 2),
+        `单镜重抽渲染中（${res.providerStatus || 'processing'}）...`,
+      );
+      return;
+    }
+
+    const updatedProject = await store.updateProject(project.id, (cur) => ({
+      ...cur,
+      shots: (cur.shots || []).map((s) => (
+        s.id === job.targetShotId
+          ? {
+              ...s,
+              clipMedia: { id: res.media.id, url: res.media.url },
+              clipStatus: 'done',
+              clipTaskId: null,
+              clipError: null,
+            }
+          : s
+      )),
+    }));
+    if (updatedProject) emit('project.updated', { project: updatedProject });
+
+    const allHaveClips = Boolean(updatedProject?.shots?.length)
+      && updatedProject.shots.every((s) => Boolean(s.clipMedia?.id));
+
+    if (!allHaveClips) {
+      const completedJob = await store.updateJob(job.id, {
+        status: 'completed',
+        progress: 100,
+        stageLabel: '单镜重抽完成，其余分镜待生成',
+        error: null,
+      });
+      emit('job.updated', { job: completedJob });
+      return;
+    }
+
+    const finalVideo = await assembleShotsToVideo(job, updatedProject);
+    await finalizeAssembledJob(job, updatedProject, finalVideo, {
+      stageLabel: '单镜重抽完成，成片已重新拼接',
+    });
+  }
+
+  async function regenerateSingleShot(projectId, shotId, { tier: tierInput } = {}) {
+    const project = await store.getProject(projectId);
+    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
+
+    const shots = Array.isArray(project.shots) ? project.shots : [];
+    const shot = shots.find((s) => s.id === shotId);
+    if (!shot) throw Object.assign(new Error(`分镜 ${shotId} 不存在`), { code: 'NOT_FOUND' });
+
+    const tierId = tierInput || project.tier || 'token_plan';
+    const tier = VIDEO_TIERS.find((t) => t.id === tierId) ?? VIDEO_TIERS[0];
+    if (tier.id === 'real_cut') {
+      throw Object.assign(
+        new Error('「实拍快剪版」不支持单镜重抽，请切换为 AI 生成档位后再重抽'),
+        { code: 'INVALID_ARGUMENTS' },
+      );
+    }
+
+    const scenes = await loadScenes();
+    const scene = scenes.find((s) => s.id === project.sceneId) ?? scenes[0];
+    const latestJob = project.latestJobId ? await store.getJob(project.latestJobId) : null;
+
+    const jobId = `job_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`;
+    const job = await store.saveJob({
+      id: jobId,
+      projectId,
+      tier: tier.id,
+      model: tier.model,
+      mode: 'single_shot_reroll',
+      productionMode: 'multi_shot',
+      targetShotId: shot.id,
+      status: 'running',
+      progress: 10,
+      stageLabel: `正在提交第 ${shot.order} 镜重抽任务...`,
+      providerTaskId: null,
+      providerModel: null,
+      error: null,
+      fallbackSuggested: false,
+      shotTasks: [],
+      voiceMediaId: latestJob?.voiceMediaId ?? null,
+      bgmMediaId: latestJob?.bgmMediaId ?? null,
+      outputVideo: null,
+      outputThumbnail: null,
+    });
+    await store.updateProject(projectId, (cur) => ({ ...cur, tier: tier.id, latestJobId: jobId }));
+    emit('job.updated', { job });
+
+    const markedProject = await store.updateProject(projectId, (cur) => ({
+      ...cur,
+      shots: (cur.shots || []).map((s) => (
+        s.id === shot.id ? { ...s, clipStatus: 'polling', clipTaskId: null, clipError: null } : s
+      )),
+    }));
+    if (markedProject) emit('project.updated', { project: markedProject });
+
+    void (async () => {
+      const productUrls = await uploadProjectImagesToProvider(project);
+      let refUrl = await uploadFrameUrl(project.lockFrame?.id);
+      if (!refUrl) refUrl = productUrls[0] || '';
+
+      let voiceMediaId = job.voiceMediaId ?? null;
+      let bgmMediaId = job.bgmMediaId ?? null;
+      if (!voiceMediaId) {
+        const synth = await synthesizeProjectAudio(project, scene, jobId);
+        voiceMediaId = synth.voiceMedia?.id ?? null;
+        bgmMediaId = bgmMediaId ?? synth.bgmMedia?.id ?? null;
+      }
+
+      const prompt = compileVideoPrompt({
+        project,
+        scene,
+        productDna: project.productDna ?? null,
+        workflowOption: project.workflowChoice ?? null,
+        tierId: tier.id,
+        shot,
+        refCount: refUrl ? 1 : 0,
+        useFirstLast: false,
+      });
+      const submitted = await matrix.submitVideo({
+        model: tier.model,
+        prompt,
+        duration: shotSubmitDuration(shot.seconds, tier),
+        resolution: tier.defaultResolution,
+        ratio: project.ratio || '9:16',
+        mode: 'keyframe',
+        firstFrameUrl: refUrl,
+        referenceImageUrls: refUrl ? [refUrl] : [],
+      });
+
+      await updateJobProgress(jobId, 68, '单镜重抽渲染排队中...', {
+        status: 'polling',
+        providerTaskId: submitted.taskId,
+        providerModel: submitted.model,
+        voiceMediaId,
+        bgmMediaId,
+      });
+      const afterSubmit = await store.updateProject(projectId, (cur) => ({
+        ...cur,
+        shots: (cur.shots || []).map((s) => (
+          s.id === shot.id ? { ...s, clipStatus: 'polling', clipTaskId: submitted.taskId, clipError: null } : s
+        )),
+      }));
+      if (afterSubmit) emit('project.updated', { project: afterSubmit });
+    })().catch(async (err) => {
+      const message = String(err?.message ?? err);
+      const failedJob = await store.updateJob(jobId, {
+        status: 'failed',
+        progress: 100,
+        stageLabel: '单镜重抽提交失败',
+        error: message,
+      });
+      emit('job.updated', { job: failedJob });
+      const updated = await store.updateProject(projectId, (cur) => ({
+        ...cur,
+        shots: (cur.shots || []).map((s) => (
+          s.id === shot.id ? { ...s, clipStatus: 'failed', clipError: message } : s
+        )),
+      }));
+      if (updated) emit('project.updated', { project: updated });
+    });
+
+    return { job, project: markedProject ?? project };
+  }
+
+  async function reassembleMultiShot(projectId) {
+    const project = await store.getProject(projectId);
+    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
+
+    const shots = Array.isArray(project.shots) ? project.shots : [];
+    if (!shots.length) {
+      throw Object.assign(new Error('当前项目还没有分镜，请先生成脚本'), { code: 'INVALID_ARGUMENTS' });
+    }
+    const missing = shots.filter((s) => !s.clipMedia?.id);
+    if (missing.length) {
+      throw Object.assign(
+        new Error(`还有 ${missing.length} 镜没有生成视频（第 ${missing.map((s) => s.order).join('、')} 镜），请先生成或重抽再拼接`),
+        { code: 'INVALID_ARGUMENTS' },
+      );
+    }
+
+    const scenes = await loadScenes();
+    const scene = scenes.find((s) => s.id === project.sceneId) ?? scenes[0];
+    const latestJob = project.latestJobId ? await store.getJob(project.latestJobId) : null;
+    const tierId = project.tier || 'token_plan';
+    const tier = VIDEO_TIERS.find((t) => t.id === tierId) ?? VIDEO_TIERS[0];
+
+    const jobId = `job_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`;
+    const job = await store.saveJob({
+      id: jobId,
+      projectId,
+      tier: tier.id,
+      model: 'local-ffmpeg',
+      mode: 'reassemble',
+      productionMode: 'multi_shot',
+      status: 'running',
+      progress: 20,
+      stageLabel: '正在重新合成配音与背景音乐...',
+      providerTaskId: null,
+      error: null,
+      fallbackSuggested: false,
+      shotTasks: [],
+      voiceMediaId: latestJob?.voiceMediaId ?? null,
+      bgmMediaId: latestJob?.bgmMediaId ?? null,
+      outputVideo: null,
+      outputThumbnail: null,
+    });
+    await store.updateProject(projectId, (cur) => ({ ...cur, latestJobId: jobId }));
+    emit('job.updated', { job });
+
+    void (async () => {
+      let voiceMediaId = job.voiceMediaId ?? null;
+      let bgmMediaId = job.bgmMediaId ?? null;
+      if (!voiceMediaId) {
+        const synth = await synthesizeProjectAudio(project, scene, jobId);
+        voiceMediaId = synth.voiceMedia?.id ?? null;
+        bgmMediaId = bgmMediaId ?? synth.bgmMedia?.id ?? null;
+      }
+      const jobWithAudio = await store.updateJob(jobId, { voiceMediaId, bgmMediaId, progress: 60, stageLabel: '正在拼接最新分镜成片...' });
+      emit('job.updated', { job: jobWithAudio });
+
+      const finalVideo = await assembleShotsToVideo(jobWithAudio, project);
+      await finalizeAssembledJob(jobWithAudio, project, finalVideo, {
+        stageLabel: '成片已重新拼接，可预览与导出',
+      });
+    })().catch(async (err) => {
+      const failedJob = await store.updateJob(jobId, {
+        status: 'failed',
+        progress: 100,
+        stageLabel: '重新拼接失败',
+        error: String(err?.message ?? err),
+      });
+      emit('job.updated', { job: failedJob });
+    });
+
+    const currentProject = await store.getProject(projectId);
+    return { job, project: currentProject ?? project };
   }
 
   async function pollPendingJobsOnce() {
@@ -878,9 +1705,20 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     pollingBusy = true;
     try {
       const jobs = await store.listJobs();
-      const pending = jobs.filter((j) => j.status === 'polling' && j.providerTaskId);
+      const pending = jobs.filter((j) => j.status === 'polling');
       for (const job of pending) {
         try {
+          if (job.mode === 'multi_shot') {
+            await pollMultiShotJob(job);
+            continue;
+          }
+          if (job.mode === 'single_shot_reroll') {
+            await pollRerollJob(job);
+            continue;
+          }
+          if (!job.providerTaskId) continue;
+
+          // 原有单镜任务轮询逻辑，保持完全兼容。
           const res = await matrix.queryVideo({
             taskId: job.providerTaskId,
             model: job.providerModel || job.model,
@@ -945,12 +1783,15 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     emit,
     createProject,
     analyzeProduct,
+    applyCreativePitch,
     analyzeReferenceVideo,
     generateScript,
     updateScript,
     fixProjectCompliance,
     generateLockFrame,
     startVideoGeneration,
+    regenerateSingleShot,
+    reassembleMultiShot,
     pollPendingJobsOnce,
     restore,
     dispose,

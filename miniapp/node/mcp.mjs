@@ -84,6 +84,18 @@ export const MCP_TOOLS = [
     },
   },
   {
+    name: 'commerce_analyze_product',
+    description: '对项目里已上传的商品图做视觉解读，产出 Product DNA（品类、锁品外观锚点、痛点场景、抓人特写、卖点、人群、推荐场景），并生成 4 张可直接开拍的差异化创意企划卡。会调用内置商品识图模型，仅在用户明确要求解读商品时调用。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: '项目 ID（需已上传至少 1 张商品图）' },
+      },
+      required: ['projectId'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'commerce_update_script',
     description: '直接修改带货项目的黄金3秒开头、分镜画面描述/口播台词/屏幕花字或发布标题，修改后自动重算违禁词合规结果并实时同步到工作台页面。',
     inputSchema: {
@@ -137,6 +149,24 @@ export const MCP_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'commerce_regenerate_shot',
+    description: '多镜模式下只重抽指定分镜：保留其它分镜已生成的素材，重新提交该镜并异步返回 jobId；该镜完成后会自动重新拼接成片。警告：此操作会真实调用 MiniMax 视频模型并消耗用户额度，必须获得用户明确确认后才能调用。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: '项目 ID' },
+        shotId: { type: 'string', description: '要重抽的分镜 ID，如 shot_2' },
+        tier: {
+          type: 'string',
+          enum: ['token_plan', 'fast_h3_max', 'flagship_h3'],
+          description: '可选：重抽使用的出片档位，默认沿用项目当前档位（不支持 real_cut）',
+        },
+      },
+      required: ['projectId', 'shotId'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 function jsonRpcResult(res, id, result) {
@@ -179,7 +209,7 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
     return jsonRpcResult(res, id, {
       protocolVersion: PROTOCOL_VERSION,
       capabilities: { tools: {} },
-      serverInfo: { name: 'commerce-video-studio', version: '1.0.0' },
+      serverInfo: { name: 'commerce-video-studio', version: '2.0.0' },
     });
   }
 
@@ -243,6 +273,18 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
         return jsonRpcResult(res, id, toolSuccess({ project }));
       }
 
+      if (toolName === 'commerce_analyze_product') {
+        const result = await pipeline.analyzeProduct(args.projectId);
+        return jsonRpcResult(res, id, toolSuccess({
+          project: result.project,
+          productDna: result.productDna,
+          creativePitches: result.creativePitches,
+          suggestedSceneId: result.suggestedSceneId,
+          visionDescription: result.visionDescription,
+          note: '已生成 4 张创意企划卡，可用 commerce_update_script 微调，或在工作台里一键套用企划卡。',
+        }));
+      }
+
       if (toolName === 'commerce_update_script') {
         const patch = {};
         if (args.hooks !== undefined) patch.hooks = args.hooks;
@@ -281,6 +323,18 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
           status: job.status,
           stageLabel: job.stageLabel,
           note: '视频生成已在后台排队，请使用 commerce_get_project 查询最新进度与成片路径。',
+        }));
+      }
+
+      if (toolName === 'commerce_regenerate_shot') {
+        const result = await pipeline.regenerateSingleShot(args.projectId, args.shotId, { tier: args.tier });
+        return jsonRpcResult(res, id, toolSuccess({
+          jobId: result.job.id,
+          status: result.job.status,
+          stageLabel: result.job.stageLabel,
+          projectId: args.projectId,
+          shotId: args.shotId,
+          note: '该分镜已重新提交渲染（会消耗视频额度），其余分镜素材保持不动；完成后会自动重新拼接成片，请用 commerce_get_project 查看进度。',
         }));
       }
     } catch (err) {

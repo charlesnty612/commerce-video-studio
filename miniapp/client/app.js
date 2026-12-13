@@ -14,7 +14,14 @@ const state = {
   currentProject: null,
   showSafeZone: true,
   busyAction: '',
+  projectPrefs: {}, // 本地已确认、但后端可能尚未落库的字段（productionMode / workflowChoice / selectedPitchId 等）
+  shotHints: {}, // 按项目保存的分镜运镜指引，避免后端裁剪字段后编辑内容丢失
 };
+
+/** 这些字段以本地最新操作为准，其余字段只在后端缺失时补位。 */
+const LOCAL_FIRST_KEYS = ['selectedPitchId', 'productionMode', 'workflowChoice'];
+
+const SPEAKING_CHARS_PER_SEC = 4.5;
 
 const SCENE_SVGS = {
   drama: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10 9.5l5 2.5-5 2.5v-5z" fill="currentColor"/></svg>',
@@ -26,6 +33,10 @@ const SCENE_SVGS = {
   snack: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="4" width="12" height="16" rx="2"/><path d="M9 9h6M9 13h6"/></svg>',
   beauty: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="8" y="8" width="8" height="12" rx="2"/><path d="M10 4h4v4h-4z"/></svg>',
 };
+
+/* ------------------------------------------------------------------ */
+/* 基础工具                                                            */
+/* ------------------------------------------------------------------ */
 
 function esc(str) {
   return String(str ?? '')
@@ -132,14 +143,187 @@ function setActiveTab(tab) {
   render();
 }
 
-async function startNewProject(payload) {
+/* ------------------------------------------------------------------ */
+/* v2.0 创意工作流：场景默认值 / 本地状态补位 / 节奏估算 / 分镜状态      */
+/* ------------------------------------------------------------------ */
+
+function sceneDefaults(scene) {
+  const list = Array.isArray(scene?.workflowOptions) ? scene.workflowOptions : [];
+  const option = list[0] ?? null;
+  return {
+    workflowOptionId: option?.id || '',
+    workflowOptionLabel: option?.label || '',
+    productionMode: scene?.recommendedProductionMode === 'multi_shot' ? 'multi_shot' : 'single',
+  };
+}
+
+function workflowOptionsOf(scene) {
+  return Array.isArray(scene?.workflowOptions) ? scene.workflowOptions : [];
+}
+
+function rememberPref(projectId, patch) {
+  if (!projectId || !patch) return;
+  state.projectPrefs[projectId] = { ...(state.projectPrefs[projectId] || {}), ...patch };
+}
+
+function rememberShotHints(projectId, shots) {
+  if (!projectId) return;
+  const bucket = state.shotHints[projectId] || (state.shotHints[projectId] = {});
+  (shots || []).forEach((shot) => {
+    if (shot?.id) bucket[shot.id] = String(shot.cameraHint ?? '');
+  });
+}
+
+function prunePrefs(projectId, saved) {
+  const prefs = state.projectPrefs[projectId];
+  if (!prefs || !saved) return;
+  Object.keys(prefs).forEach((key) => {
+    const serverValue = saved[key];
+    if (serverValue === null || serverValue === undefined) return;
+    try {
+      if (JSON.stringify(serverValue) === JSON.stringify(prefs[key])) delete prefs[key];
+    } catch {
+      /* 序列化失败时保留本地值，避免误删用户刚做的选择 */
+    }
+  });
+}
+
+function effectiveProject(project) {
+  if (!project) return null;
+  const prefs = state.projectPrefs[project.id] || {};
+  const merged = { ...project };
+  Object.keys(prefs).forEach((key) => {
+    const value = prefs[key];
+    if (value === null || value === undefined) return;
+    const current = merged[key];
+    if (LOCAL_FIRST_KEYS.includes(key) || current === null || current === undefined) {
+      merged[key] = value;
+    }
+  });
+  const hints = state.shotHints[project.id] || {};
+  merged.shots = (project.shots || []).map((shot) => {
+    if (shot?.cameraHint) return shot;
+    const hint = hints[shot?.id];
+    return hint === undefined ? shot : { ...shot, cameraHint: hint };
+  });
+  return merged;
+}
+
+function currentProductionMode(proj, scene) {
+  const mode = proj?.productionMode;
+  if (mode === 'multi_shot' || mode === 'single') return mode;
+  return sceneDefaults(scene).productionMode;
+}
+
+function currentWorkflowOptionId(proj, scene) {
+  const wf = proj?.workflowChoice;
+  const raw = typeof wf === 'string' ? wf : (wf?.optionId ?? wf?.id ?? proj?.workflowOptionId ?? '');
+  return raw || sceneDefaults(scene).workflowOptionId;
+}
+
+function labelOfMode(mode) {
+  return mode === 'multi_shot' ? '🎬 完整多镜' : '⚡ 极速单镜';
+}
+
+function speakableChars(text) {
+  return Array.from(String(text ?? '').replace(/[\s\p{P}\p{S}]/gu, '')).length;
+}
+
+function estimatePacing(voiceover, seconds) {
+  const charCount = speakableChars(voiceover);
+  const sec = Math.max(1, Number(seconds) || 3);
+  const recommendedMin = Math.max(4, Math.round(sec * 3.0));
+  const recommendedMax = Math.max(8, Math.round(sec * SPEAKING_CHARS_PER_SEC));
+  const estimatedSeconds = Number((charCount / SPEAKING_CHARS_PER_SEC).toFixed(1));
+
+  let status = 'ok';
+  if (charCount > recommendedMax) status = 'overflow';
+  else if (charCount > recommendedMax * 0.88) status = 'tight';
+
+  let tip = `节奏刚好（约 ${estimatedSeconds}s）`;
+  if (status === 'overflow') {
+    tip = `约需 ${estimatedSeconds}s，超出 ${sec}s 镜头约 ${charCount - recommendedMax} 字，建议精简`;
+  } else if (status === 'tight') {
+    tip = '节奏略满，注意语速';
+  }
+
+  return { charCount, recommendedMin, recommendedMax, estimatedSeconds, status, tip };
+}
+
+function pacingOf(shot) {
+  const saved = shot?.pacing;
+  if (saved && typeof saved === 'object' && saved.status) return saved;
+  return estimatePacing(shot?.voiceover, shot?.seconds);
+}
+
+function pacingBadgeHtml(pacing) {
+  const status = pacing?.status === 'overflow' ? 'overflow' : pacing?.status === 'tight' ? 'tight' : 'ok';
+  if (status === 'overflow') {
+    return `<span class="pacing-badge overflow" data-pacing>⚠️ ${esc(pacing?.tip || '口播偏长，建议精简')}</span>`;
+  }
+  if (status === 'tight') {
+    return `<span class="pacing-badge tight" data-pacing>⚡ 略紧凑</span>`;
+  }
+  return `<span class="pacing-badge ok" data-pacing>✅ 节奏刚好</span>`;
+}
+
+function clipStatusOf(shot) {
+  const raw = String(shot?.clipStatus || '').toLowerCase();
+  if (raw === 'done' || raw === 'running' || raw === 'failed' || raw === 'idle') return raw;
+  if (raw === 'queued' || raw === 'polling' || raw === 'pending' || raw === 'generating') return 'running';
+  if (shot?.clipMedia?.url) return 'done';
+  return 'idle';
+}
+
+function clipLabelOf(status) {
+  if (status === 'running') return '生成中';
+  if (status === 'done') return '已完成';
+  if (status === 'failed') return '失败';
+  return '空闲';
+}
+
+/* ------------------------------------------------------------------ */
+/* 项目流转                                                            */
+/* ------------------------------------------------------------------ */
+
+function presetSceneId(presetId) {
+  const found = [...state.customTemplates, ...state.presets].find((p) => p.id === presetId);
+  return found?.sceneId || '';
+}
+
+async function startNewProject(payload = {}) {
+  const sceneId = payload.sceneId || presetSceneId(payload.presetId) || 'template';
+  const scene = sceneOf(sceneId);
+  const defaults = sceneDefaults(scene);
+  const body = {
+    ...payload,
+    sceneId: scene.id,
+    tier: payload.tier || scene.defaultTier || 'token_plan',
+    // 后端创建时读取 workflowOptionId，这里同时带上完整 workflowChoice 以便本地立即高亮
+    workflowOptionId: defaults.workflowOptionId,
+    workflowChoice: {
+      optionId: defaults.workflowOptionId,
+      label: defaults.workflowOptionLabel,
+    },
+    productionMode: defaults.productionMode,
+  };
+  // 从模板进入时优先沿用模板自带的时长与画幅
+  if (!payload.presetId) {
+    body.duration = Number(payload.duration) || Number(scene.defaultDuration) || 6;
+    body.ratio = payload.ratio || scene.defaultRatio || '9:16';
+  }
+
   try {
     const data = await apiFetch('/api/projects', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(body),
     });
     upsertProject(data.project);
+    rememberPref(data.project.id, {
+      workflowChoice: data.project.workflowChoice || body.workflowChoice,
+      productionMode: data.project.productionMode || body.productionMode,
+    });
     state.currentProject = data.project;
     state.tab = 'workspace';
     state.step = payload.presetId ? 2 : 1;
@@ -172,15 +356,20 @@ async function openProject(projectId) {
 
 async function persistCurrentProject(patch) {
   const proj = state.currentProject;
-  if (!proj) return;
+  if (!proj) return null;
   const data = await apiFetch(`/api/projects/${proj.id}`, {
     method: 'PUT',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(patch),
   });
   upsertProject(data.project);
+  prunePrefs(proj.id, data.project);
   return data.project;
 }
+
+/* ------------------------------------------------------------------ */
+/* 首页                                                                */
+/* ------------------------------------------------------------------ */
 
 function renderHome(root) {
   const sceneCards = state.scenes.map((s) => `
@@ -232,7 +421,7 @@ function renderHome(root) {
             <div class="entry-icon">🛍️</div>
             <div>
               <h2 class="entry-title">带货视频</h2>
-              <p class="entry-sub">上传 1-3 张商品图，AI 写卖点、锁品直出</p>
+              <p class="entry-sub">上传 1-3 张商品图，AI 读图出产品 DNA 与创意方向</p>
             </div>
           </div>
           <div class="entry-arrow">→</div>
@@ -251,7 +440,7 @@ function renderHome(root) {
 
       <div class="section-head">
         <h3 class="section-title">按带货场景快速开始</h3>
-        <span class="section-sub">每个场景内置专属脚本结构与防违禁词模板</span>
+        <span class="section-sub">每个场景内置专属脚本结构、玩法与防违禁词模板</span>
       </div>
       <section class="scene-grid">${sceneCards}</section>
 
@@ -275,6 +464,10 @@ function renderHome(root) {
     el.addEventListener('click', () => startNewProject({ presetId: el.dataset.preset, mode: 'product' }));
   });
 }
+
+/* ------------------------------------------------------------------ */
+/* 灵感模板                                                            */
+/* ------------------------------------------------------------------ */
 
 function renderTemplates(root) {
   const categories = ['全部', ...state.scenes.map((s) => s.name), '我的模板'];
@@ -345,6 +538,10 @@ function renderTemplates(root) {
   });
 }
 
+/* ------------------------------------------------------------------ */
+/* 我的作品                                                            */
+/* ------------------------------------------------------------------ */
+
 function renderWorks(root) {
   root.innerHTML = `
     <div class="page-wrap">
@@ -375,7 +572,7 @@ function renderWorks(root) {
                 </div>
                 <div class="preset-body">
                   <h4 class="preset-title">${esc(p.title || p.productName || '未命名带货项目')}</h4>
-                  <div class="section-sub">${esc(p.productName || '尚未填写商品')} · ${esc(p.duration || 6)}s</div>
+                  <div class="section-sub">${esc(p.productName || '尚未填写商品')} · ${esc(p.duration || 6)}s · ${esc(labelOfMode(currentProductionMode(p, scene)))}</div>
                   <div class="preset-actions">
                     <button class="btn btn-primary btn-sm btn-full" data-open-proj="${esc(p.id)}">${p.outputVideo ? '查看成片' : '继续制作'}</button>
                     <button class="btn btn-sm" data-del-proj="${esc(p.id)}">删</button>
@@ -412,10 +609,15 @@ function renderWorks(root) {
   });
 }
 
+/* ------------------------------------------------------------------ */
+/* 工作台外壳                                                          */
+/* ------------------------------------------------------------------ */
+
 function renderWorkspace(root) {
-  const proj = state.currentProject;
+  const proj = effectiveProject(state.currentProject);
   if (!proj) return setActiveTab('home');
   const scene = sceneOf(proj.sceneId);
+  const mode = currentProductionMode(proj, scene);
 
   root.innerHTML = `
     <div class="page-wrap">
@@ -423,7 +625,10 @@ function renderWorkspace(root) {
         <div style="display:flex;align-items:center;gap:12px;">
           <button class="btn btn-sm" id="backHomeBtn">← 返回首页</button>
           <div>
-            <div style="font-weight:800;font-size:15px;">${esc(scene.name)} · ${esc(proj.mode === 'remix' ? '爆款复刻' : '带货视频')}</div>
+            <div style="font-weight:800;font-size:15px;display:flex;align-items:center;gap:8px;">
+              <span>${esc(scene.name)} · ${esc(proj.mode === 'remix' ? '爆款复刻' : '带货视频')}</span>
+              <span class="mini-chip">${esc(labelOfMode(mode))}</span>
+            </div>
             <div class="section-sub">${esc(proj.productName || '第一步：放商品图与卖点')}</div>
           </div>
         </div>
@@ -459,9 +664,140 @@ function renderWorkspace(root) {
   else renderStep3(stepBody, proj);
 }
 
+/* ------------------------------------------------------------------ */
+/* Step 1：放商品 & 选创意方向                                          */
+/* ------------------------------------------------------------------ */
+
+function dnaCardHtml(proj) {
+  const dna = proj?.productDna;
+  if (!dna || typeof dna !== 'object') {
+    return `
+      <div class="card">
+        <div class="card-title">
+          <span>🧬 产品 DNA（锁品锚点）</span>
+          <span class="mini-chip">待解读</span>
+        </div>
+        <p class="section-sub" style="margin:0;">
+          还没解读商品图。点上方的「✨ AI 解读商品图 &amp; 推荐创意方向」，AI 会锁定外观锚点、痛点场景与吸睛特写，出片更不容易变形跑偏。
+        </p>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="card dna-card">
+      <div class="card-title">
+        <span>🧬 产品 DNA（AI 已锁定的拍摄锚点）</span>
+        ${dna.category ? `<span class="mini-chip">${esc(dna.category)}</span>` : ''}
+      </div>
+      <div class="dna-row">
+        <div class="dna-label">🔒 外观锁品锚点</div>
+        <div class="dna-value">${esc(dna.visualAnchor || '—')}</div>
+      </div>
+      <div class="dna-row">
+        <div class="dna-label">😖 痛点场景</div>
+        <div class="dna-value">${esc(dna.painScene || '—')}</div>
+      </div>
+      <div class="dna-row">
+        <div class="dna-label">🎯 吸睛特写镜头</div>
+        <div class="dna-value">${esc(dna.moneyShot || '—')}</div>
+      </div>
+    </div>
+  `;
+}
+
+function pitchGridHtml(proj) {
+  const pitches = Array.isArray(proj?.creativePitches) ? proj.creativePitches : [];
+  if (!pitches.length) {
+    return `
+      <div class="card">
+        <div class="card-title">
+          <span>💡 为你量身定制的 4 个创意方向</span>
+          <span class="mini-chip">待生成</span>
+        </div>
+        <p class="section-sub" style="margin:0;">
+          解读商品图后，这里会出现 4 张可直接开拍的企划卡（不同切入角度 + 不同玩法 + 单镜/多镜建议），点一张就切换整套方案。
+        </p>
+      </div>
+    `;
+  }
+
+  const selectedId = proj.selectedPitchId || '';
+  const cards = pitches.map((pitch, idx) => {
+    const id = pitch?.id || `pitch_${idx + 1}`;
+    const active = selectedId === id;
+    const mode = pitch?.productionMode === 'multi_shot' ? 'multi_shot' : 'single';
+    return `
+      <button class="pitch-card ${active ? 'active' : ''}" data-pitch="${esc(id)}" ${state.busyAction === 'pitch' ? 'disabled' : ''}>
+        <span class="pitch-top">
+          <span class="pitch-title">${esc(pitch?.title || `创意方向 ${idx + 1}`)}</span>
+          ${active ? '<span class="pitch-check">✓ 已选</span>' : ''}
+        </span>
+        <span class="pitch-angle">${esc(pitch?.angle || '')}</span>
+        <span class="pitch-summary">${esc(pitch?.summary || '')}</span>
+        <span class="pitch-hook">🗣 ${esc(pitch?.hookPreview || '')}</span>
+        <span class="pitch-meta">
+          <span class="mini-chip">${mode === 'multi_shot' ? '🎬 多镜' : '⚡ 单镜'}</span>
+          ${pitch?.workflowOptionLabel ? `<span class="mini-chip">${esc(pitch.workflowOptionLabel)}</span>` : ''}
+        </span>
+      </button>
+    `;
+  }).join('');
+
+  return `
+    <div class="card">
+      <div class="card-title">
+        <span>💡 为你量身定制的 4 个创意方向</span>
+        <span class="mini-chip">${selectedId ? '已选 1 个' : '点一张开拍'}</span>
+      </div>
+      <div class="pitch-grid">${cards}</div>
+    </div>
+  `;
+}
+
+function workflowSelectorHtml(scene, activeId) {
+  const options = workflowOptionsOf(scene);
+  if (!options.length) return '';
+  return `
+    <div class="field">
+      <label>${esc(scene?.workflowPromptLabel || '选择本场景的专属玩法')}</label>
+      <div class="wf-option-grid">
+        ${options.map((o) => `
+          <button class="wf-option ${activeId === o.id ? 'active' : ''}" data-wf="${esc(o.id)}">
+            <span class="wf-option-label">${esc(o.label)}</span>
+            <span class="wf-option-desc">${esc(o.desc || '')}</span>
+            ${o.supportsFirstLast ? '<span class="mini-chip">支持首尾帧</span>' : ''}
+          </button>
+        `).join('')}
+      </div>
+    </div>
+  `;
+}
+
+function productionModeHtml(mode) {
+  return `
+    <div class="field" style="margin-bottom:0;">
+      <label>成片结构模式</label>
+      <div class="mode-switch">
+        <button class="mode-pill ${mode === 'single' ? 'active' : ''}" data-mode="single">
+          <span class="mode-pill-title">⚡ 极速单镜 (6-10s)</span>
+          <span class="mode-pill-sub">一条提示词直出，最快出片，适合批量测黄金 3 秒</span>
+        </button>
+        <button class="mode-pill ${mode === 'multi_shot' ? 'active' : ''}" data-mode="multi_shot">
+          <span class="mode-pill-title">🎬 完整多镜 (15-20s · 可单镜重抽)</span>
+          <span class="mode-pill-sub">逐镜生成再拼接混音，哪一镜不满意只重抽那一镜</span>
+        </button>
+      </div>
+    </div>
+  `;
+}
+
 function renderStep1(container, proj) {
+  const scene = sceneOf(proj.sceneId);
   const isRealCut = proj.tier === 'real_cut';
   const showRefBox = proj.mode === 'remix' || Boolean(proj.referenceVideo);
+  const mode = currentProductionMode(proj, scene);
+  const wfId = currentWorkflowOptionId(proj, scene);
 
   container.innerHTML = `
     <div class="two-col">
@@ -470,7 +806,7 @@ function renderStep1(container, proj) {
           <div class="card-title">
             <span>① 上传商品图片（1–4 张）</span>
             <button class="btn btn-soft btn-sm" id="aiExtractBtn" ${state.busyAction === 'analyze' ? 'disabled' : ''}>
-              ${state.busyAction === 'analyze' ? '识别中...' : '✨ AI 帮我写卖点'}
+              ${state.busyAction === 'analyze' ? '解读中...' : '✨ AI 解读商品图 & 推荐创意方向'}
             </button>
           </div>
           <div class="dropzone" id="productDrop">
@@ -489,6 +825,10 @@ function renderStep1(container, proj) {
             </div>
           ` : ''}
         </div>
+
+        ${dnaCardHtml(proj)}
+
+        ${pitchGridHtml(proj)}
 
         ${showRefBox ? `
           <div class="card">
@@ -561,7 +901,7 @@ function renderStep1(container, proj) {
             </div>
           </div>
 
-          <div class="field">
+          <div class="field" style="margin-bottom:0;">
             <label>选择出片方式</label>
             <div class="tier-grid">
               ${state.tiers.map((t) => `
@@ -575,8 +915,17 @@ function renderStep1(container, proj) {
               `).join('')}
             </div>
           </div>
+        </div>
 
-          <button class="btn btn-primary btn-full" id="toStep2Btn" ${state.busyAction === 'script' ? 'disabled' : ''}>
+        <div class="card">
+          <div class="card-title">
+            <span>③ 场景专属玩法 &amp; 成片结构</span>
+            <span class="mini-chip">${esc(scene.name)}</span>
+          </div>
+          ${workflowSelectorHtml(scene, wfId)}
+          ${productionModeHtml(mode)}
+
+          <button class="btn btn-primary btn-full" style="margin-top:16px;" id="toStep2Btn" ${state.busyAction === 'script' ? 'disabled' : ''}>
             ${state.busyAction === 'script' ? '正在生成大白话方案...' : '下一步：生成黄金3秒方案 →'}
           </button>
         </div>
@@ -670,14 +1019,111 @@ function renderStep1(container, proj) {
     });
   });
 
+  // 创意方向卡：切换整套方案（场景 + 玩法 + 脚本）
+  container.querySelectorAll('[data-pitch]').forEach((card) => {
+    card.addEventListener('click', async () => {
+      const pitchId = card.dataset.pitch;
+      const pitch = (proj.creativePitches || []).find((p) => (p?.id || '') === pitchId);
+      if (!pitch || state.busyAction === 'pitch') return;
+      state.busyAction = 'pitch';
+      rememberPref(proj.id, { selectedPitchId: pitchId });
+      if (pitch.productionMode === 'multi_shot' || pitch.productionMode === 'single') {
+        rememberPref(proj.id, { productionMode: pitch.productionMode });
+      }
+      render();
+      try {
+        const data = await apiFetch(`/api/projects/${proj.id}/apply-pitch`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ pitchId }),
+        });
+        if (data?.project) {
+          upsertProject(data.project);
+          prunePrefs(proj.id, data.project);
+        }
+        toast('已切换创意方案');
+      } catch (err) {
+        toast(`已高亮该创意方向，但同步失败：${err.message}`, 'error');
+      } finally {
+        state.busyAction = '';
+        render();
+      }
+    });
+  });
+
+  // 场景专属玩法标签
+  container.querySelectorAll('[data-wf]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const workflowOptionId = btn.dataset.wf;
+      if (workflowOptionId === wfId || state.busyAction === 'workflow') return;
+      const option = workflowOptionsOf(scene).find((o) => o.id === workflowOptionId);
+      state.busyAction = 'workflow';
+      rememberPref(proj.id, { workflowChoice: { optionId: workflowOptionId, label: option?.label || '' } });
+      render();
+      try {
+        const data = await apiFetch(`/api/projects/${proj.id}/apply-pitch`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sceneId: proj.sceneId, workflowOptionId }),
+        });
+        if (data?.project) {
+          upsertProject(data.project);
+          prunePrefs(proj.id, data.project);
+        }
+        toast(`已切换到「${option?.label || workflowOptionId}」玩法`);
+      } catch (err) {
+        toast(`已本地切换玩法，但同步失败：${err.message}`, 'error');
+      } finally {
+        state.busyAction = '';
+        render();
+      }
+    });
+  });
+
+  // 成片结构模式：极速单镜 / 完整多镜
+  container.querySelectorAll('[data-mode]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const nextMode = btn.dataset.mode;
+      if (nextMode === mode || state.busyAction === 'mode') return;
+      state.busyAction = 'mode';
+      rememberPref(proj.id, { productionMode: nextMode });
+      render();
+      try {
+        const saved = await persistCurrentProject({ productionMode: nextMode });
+        if (!saved) throw new Error('未返回项目数据');
+        toast(nextMode === 'multi_shot' ? '已切换为完整多镜（可单镜重抽）' : '已切换为极速单镜');
+      } catch (err) {
+        toast(`已本地切换为「${nextMode === 'multi_shot' ? '完整多镜' : '极速单镜'}」，同步失败：${err.message}`, 'error');
+      } finally {
+        state.busyAction = '';
+        render();
+      }
+    });
+  });
+
   document.getElementById('aiExtractBtn')?.addEventListener('click', async () => {
     try {
       await persistCurrentProject(collectInputs());
       state.busyAction = 'analyze';
       render();
-      const data = await apiFetch(`/api/projects/${proj.id}/analyze-product`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
-      upsertProject(data.project);
-      toast(data.project.aiAnalysisNote || '卖点提炼完成');
+      const data = await apiFetch(`/api/projects/${proj.id}/analyze-product`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      if (data?.project) upsertProject(data.project);
+      const nextDna = data?.project?.productDna || data?.productDna;
+      const nextPitches = data?.project?.creativePitches || data?.creativePitches;
+      if (nextDna) rememberPref(proj.id, { productDna: nextDna });
+      if (Array.isArray(nextPitches) && nextPitches.length) rememberPref(proj.id, { creativePitches: nextPitches });
+      const suggested = data?.suggestedSceneId;
+      if (nextDna && nextPitches) {
+        toast('已解读商品图，并生成 4 个创意方向');
+      } else if (suggested && suggested !== proj.sceneId) {
+        toast(`卖点已提炼，AI 建议试试「${sceneOf(suggested).name}」场景`);
+      } else {
+        toast(data?.project?.aiAnalysisNote || '卖点提炼完成');
+      }
     } catch (err) {
       toast(err.message, 'error');
     } finally {
@@ -728,13 +1174,106 @@ function renderStep1(container, proj) {
   });
 }
 
+/* ------------------------------------------------------------------ */
+/* Step 2：确认方案 & 锁品预览                                          */
+/* ------------------------------------------------------------------ */
+
+function strategyBarHtml(proj, scene, mode, wfId) {
+  const option = workflowOptionsOf(scene).find((o) => o.id === wfId);
+  const pitch = (proj.creativePitches || []).find((p) => (p?.id || '') === (proj.selectedPitchId || ''));
+  return `
+    <div class="strategy-bar">
+      <span class="mini-chip">${esc(labelOfMode(mode))}</span>
+      ${option ? `<span class="mini-chip">${esc(option.label)}</span>` : ''}
+      <span class="strategy-pitch">${esc(pitch?.title || '当前使用默认脚本结构')}</span>
+    </div>
+  `;
+}
+
+function lockFrameCardHtml(proj, scene) {
+  const dual = scene?.supportsDualLockFrame === true;
+  const firstImg = proj.lockFrame?.url || proj.productMedia?.[0]?.url || '';
+  const lastImg = proj.endLockFrame?.url || '';
+
+  if (!dual) {
+    return `
+      <div class="card">
+        <div class="card-title">
+          <span>🎯 商品锁品定妆首帧（防变形）</span>
+          <button class="btn btn-soft btn-sm" data-lock-slot="first" ${state.busyAction === 'lock:first' ? 'disabled' : ''}>
+            ${state.busyAction === 'lock:first' ? '出图中...' : '✨ 生成锁品首帧'}
+          </button>
+        </div>
+        <div class="phone-frame" style="width:220px;">
+          ${firstImg
+            ? `<img src="${esc(firstImg)}" alt="锁品首帧" />`
+            : '<div style="color:#9ca3af;font-size:12px;padding:16px;text-align:center;">点击上方「生成锁品首帧」，先用 4K 生图确认商品外观不走样再出视频</div>'}
+        </div>
+        <p class="section-sub" style="text-align:center;margin-top:10px;">
+          ${proj.lockFrame ? '✅ 已锁定首帧画面，出视频时商品将沿用此造型' : '未生成锁品图时，将直接使用你上传的商品原图作参考'}
+        </p>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="card">
+      <div class="card-title">
+        <span>🎯 商品锁品定妆首帧（防变形）</span>
+        <span class="mini-chip">双图锁品</span>
+      </div>
+      <div class="lock-dual">
+        <div class="lock-slot">
+          <div class="lock-slot-head">① 首帧定妆图</div>
+          <div class="phone-frame compact">
+            ${firstImg
+              ? `<img src="${esc(firstImg)}" alt="首帧定妆图" />`
+              : '<div class="lock-empty">待生成</div>'}
+          </div>
+          <button class="btn btn-soft btn-sm btn-full" data-lock-slot="first" ${state.busyAction === 'lock:first' ? 'disabled' : ''}>
+            ${state.busyAction === 'lock:first' ? '出图中...' : '✨ 生成首帧'}
+          </button>
+          <p class="section-sub">开场第一帧沿用此造型，锁住外观细节</p>
+        </div>
+        <div class="lock-slot">
+          <div class="lock-slot-head">② 尾帧 / 转身对比图</div>
+          <div class="phone-frame compact">
+            ${lastImg
+              ? `<img src="${esc(lastImg)}" alt="尾帧对比图" />`
+              : '<div class="lock-empty">待生成</div>'}
+          </div>
+          <button class="btn btn-soft btn-sm btn-full" data-lock-slot="last" ${state.busyAction === 'lock:last' ? 'disabled' : ''}>
+            ${state.busyAction === 'lock:last' ? '出图中...' : '✨ 生成尾帧(首尾帧联动)'}
+          </button>
+          <p class="section-sub">转身/换角度对比同一件商品，防止中途变形</p>
+        </div>
+      </div>
+      <p class="section-sub" style="text-align:center;margin:10px 0 0;">
+        ${proj.lockFrame && proj.endLockFrame
+          ? '✅ 首尾双帧已锁定，多镜拼接时商品外观会更稳'
+          : '建议首帧与尾帧都生成后再出多镜成片，锁品更稳'}
+      </p>
+    </div>
+  `;
+}
+
 function renderStep2(container, proj) {
+  const scene = sceneOf(proj.sceneId);
   const comp = proj.compliance ?? { passed: true, score: 100, hits: [] };
-  const lockImg = proj.lockFrame?.url || proj.productMedia?.[0]?.url || '';
+  const shots = proj.shots || [];
+  const mode = currentProductionMode(proj, scene);
+  const wfId = currentWorkflowOptionId(proj, scene);
+
+  const pacingList = shots.map((s) => pacingOf(s));
+  const totalSeconds = shots.reduce((acc, s) => acc + Math.max(1, Number(s.seconds) || 3), 0);
+  const totalChars = pacingList.reduce((acc, p) => acc + (Number(p?.charCount) || 0), 0);
+  const overflowCount = pacingList.filter((p) => p?.status === 'overflow').length;
 
   container.innerHTML = `
     <div class="two-col">
       <div>
+        ${strategyBarHtml(proj, scene, mode, wfId)}
+
         <div class="compliance-box ${comp.passed ? 'ok' : 'warn'}">
           <div>
             <strong>${comp.passed ? '✅ 违禁词预检通过（100 分安全）' : `⚠️ 发现 ${comp.hits.length} 处限流/违规风险词`}</strong>
@@ -761,12 +1300,20 @@ function renderStep2(container, proj) {
         </div>
 
         <div class="card">
-          <div class="card-title"><span>📝 分镜与口播台词（大白话可直接改）</span></div>
-          ${(proj.shots || []).map((s, idx) => `
+          <div class="card-title">
+            <span>📝 分镜与口播台词（大白话可直接改）</span>
+            <span class="mini-chip">合计 ${totalSeconds}s · ${totalChars} 字${overflowCount ? ` · ${overflowCount} 镜偏长` : ''}</span>
+          </div>
+          ${shots.map((s, idx) => {
+            const pacing = pacingList[idx];
+            return `
             <div class="shot-card" data-shot-idx="${idx}">
               <div class="shot-head">
                 <span>第 ${idx + 1} 镜 · ${esc(s.role)}</span>
-                <span class="mini-chip">${esc(s.seconds)} 秒</span>
+                <span class="shot-head-right">
+                  ${pacingBadgeHtml(pacing)}
+                  <span class="mini-chip">${esc(s.seconds)} 秒</span>
+                </span>
               </div>
               <div class="field">
                 <label>画面拍什么</label>
@@ -776,39 +1323,34 @@ function renderStep2(container, proj) {
                 <label>口播说什么</label>
                 <textarea class="textarea shot-voice">${esc(s.voiceover)}</textarea>
               </div>
+              <div class="field">
+                <label>镜头怎么拍（运镜指引）</label>
+                <input class="input shot-camera" placeholder="例如：手持怼脸近景，快速轻推，轻微晃动" value="${esc(s.cameraHint || '')}" />
+              </div>
               <div class="field" style="margin-bottom:0;">
                 <label>屏幕花字</label>
                 <input class="input shot-text" value="${esc(s.onScreenText)}" />
               </div>
             </div>
-          `).join('')}
+          `;
+          }).join('')}
           <button class="btn btn-sm" id="saveShotsBtn">保存当前文字修改</button>
         </div>
       </div>
 
       <div>
-        <div class="card">
-          <div class="card-title">
-            <span>🎯 商品锁品定妆首帧（防变形）</span>
-            <button class="btn btn-soft btn-sm" id="genLockBtn" ${state.busyAction === 'lock' ? 'disabled' : ''}>
-              ${state.busyAction === 'lock' ? '出图中...' : '✨ 生成锁品首帧'}
-            </button>
-          </div>
-          <div class="phone-frame" style="width:220px;">
-            ${lockImg
-              ? `<img src="${esc(lockImg)}" alt="锁品首帧" />`
-              : '<div style="color:#9ca3af;font-size:12px;padding:16px;text-align:center;">点击上方「生成锁品首帧」，先用 4K 生图确认商品外观不走样再出视频</div>'}
-          </div>
-          <p class="section-sub" style="text-align:center;margin-top:10px;">
-            ${proj.lockFrame ? '✅ 已锁定首帧画面，出视频时商品将沿用此造型' : '未生成锁品图时，将直接使用你上传的商品原图作参考'}
-          </p>
-        </div>
+        ${lockFrameCardHtml(proj, scene)}
 
         <div class="card">
           <div class="card-title"><span>💬 让右侧 AI 助手帮你精修</span></div>
           <p class="section-sub" style="margin-top:0;">不满意台词口吻？一键把当前方案发给右侧 MiniMax Code 助手，直接改写同步回工作台。</p>
           <button class="btn btn-full" id="askAgentBtn" style="margin-bottom:10px;">发给右侧 AI 帮我润色台词</button>
-          <button class="btn btn-primary btn-full" id="startVideoBtn">🚀 确认方案，立即生成成片 →</button>
+          <button class="btn btn-primary btn-full" id="startVideoBtn">
+            ${mode === 'multi_shot' ? '🚀 确认方案，逐镜生成 15-20s 成片 →' : '🚀 确认方案，立即生成成片 →'}
+          </button>
+          <p class="section-sub" style="text-align:center;margin:10px 0 0;">
+            当前模式：${esc(labelOfMode(mode))}${mode === 'multi_shot' ? '（生成后可单镜重抽再拼接）' : '（一条直出，最快看到效果）'}
+          </p>
         </div>
       </div>
     </div>
@@ -816,33 +1358,53 @@ function renderStep2(container, proj) {
 
   const collectShots = () => {
     const cards = [...container.querySelectorAll('[data-shot-idx]')];
-    return (proj.shots || []).map((s, idx) => {
+    return shots.map((s, idx) => {
       const card = cards[idx];
       if (!card) return s;
       return {
         ...s,
         visualCn: card.querySelector('.shot-visual')?.value ?? s.visualCn,
         voiceover: card.querySelector('.shot-voice')?.value ?? s.voiceover,
+        cameraHint: card.querySelector('.shot-camera')?.value ?? s.cameraHint ?? '',
         onScreenText: card.querySelector('.shot-text')?.value ?? s.onScreenText,
       };
     });
   };
 
+  // 口播字数改动时，节奏徽章实时跟着变
+  container.querySelectorAll('.shot-voice').forEach((el) => {
+    el.addEventListener('input', () => {
+      const card = el.closest('[data-shot-idx]');
+      if (!card) return;
+      const idx = Number(card.dataset.shotIdx);
+      const seconds = Number(shots[idx]?.seconds) || 3;
+      const badge = card.querySelector('[data-pacing]');
+      if (badge) badge.outerHTML = pacingBadgeHtml(estimatePacing(el.value, seconds));
+    });
+  });
+
   container.querySelectorAll('[data-hook]').forEach((el) => {
     el.addEventListener('click', async () => {
       const idx = Number(el.dataset.hook);
-      const shots = collectShots();
-      if (shots[0] && proj.hooks?.[idx]) {
-        shots[0].voiceover = proj.hooks[idx].replace(/^[^：]+：\s*"?|"?$/g, '');
+      const nextShots = collectShots();
+      if (nextShots[0] && proj.hooks?.[idx]) {
+        nextShots[0].voiceover = proj.hooks[idx].replace(/^[^：]+：\s*"?|"?$/g, '');
       }
-      await persistCurrentProject({ selectedHookIndex: idx, shots });
+      rememberShotHints(proj.id, nextShots);
+      await persistCurrentProject({ selectedHookIndex: idx, shots: nextShots });
       render();
     });
   });
 
   document.getElementById('saveShotsBtn')?.addEventListener('click', async () => {
-    await persistCurrentProject({ shots: collectShots() });
-    toast('分镜与违禁词检测已更新');
+    const nextShots = collectShots();
+    rememberShotHints(proj.id, nextShots);
+    try {
+      await persistCurrentProject({ shots: nextShots });
+      toast('分镜、运镜指引与违禁词检测已更新');
+    } catch (err) {
+      toast(`已保留本地修改，同步失败：${err.message}`, 'error');
+    }
     render();
   });
 
@@ -867,20 +1429,33 @@ function renderStep2(container, proj) {
     }
   });
 
-  document.getElementById('genLockBtn')?.addEventListener('click', async () => {
-    state.busyAction = 'lock';
-    render();
-    try {
-      await persistCurrentProject({ shots: collectShots() });
-      const data = await apiFetch(`/api/projects/${proj.id}/lock-frame`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
-      upsertProject(data.project);
-      toast('锁品首帧已生成！');
-    } catch (err) {
-      toast(err.message, 'error');
-    } finally {
-      state.busyAction = '';
+  container.querySelectorAll('[data-lock-slot]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const slot = btn.dataset.lockSlot === 'last' ? 'last' : 'first';
+      state.busyAction = `lock:${slot}`;
       render();
-    }
+      try {
+        const nextShots = collectShots();
+        rememberShotHints(proj.id, nextShots);
+        await persistCurrentProject({ shots: nextShots });
+        const data = await apiFetch(`/api/projects/${proj.id}/lock-frame`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ slot }),
+        });
+        if (data?.project) {
+          upsertProject(data.project);
+          if (slot === 'last' && data.project.endLockFrame) rememberPref(proj.id, { endLockFrame: data.project.endLockFrame });
+          if (slot === 'first' && data.project.lockFrame) rememberPref(proj.id, { lockFrame: data.project.lockFrame });
+        }
+        toast(slot === 'last' ? '尾帧对比图已生成！' : '锁品首帧已生成！');
+      } catch (err) {
+        toast(err.message, 'error');
+      } finally {
+        state.busyAction = '';
+        render();
+      }
+    });
   });
 
   document.getElementById('askAgentBtn')?.addEventListener('click', async () => {
@@ -901,14 +1476,16 @@ function renderStep2(container, proj) {
 
   document.getElementById('startVideoBtn')?.addEventListener('click', async () => {
     try {
-      await persistCurrentProject({ shots: collectShots() });
+      const nextShots = collectShots();
+      rememberShotHints(proj.id, nextShots);
+      await persistCurrentProject({ shots: nextShots });
       const data = await apiFetch(`/api/projects/${proj.id}/generate-video`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ tier: proj.tier }),
+        body: JSON.stringify({ tier: proj.tier, productionMode: mode }),
       });
       upsertJob(data.job);
-      proj.latestJobId = data.job.id;
+      if (state.currentProject) state.currentProject.latestJobId = data.job.id;
       state.step = 3;
       render();
     } catch (err) {
@@ -917,10 +1494,71 @@ function renderStep2(container, proj) {
   });
 }
 
+/* ------------------------------------------------------------------ */
+/* Step 3：生成成片 & 多镜单抽重拼                                      */
+/* ------------------------------------------------------------------ */
+
+function clipTrackHtml(proj) {
+  const shots = proj.shots || [];
+  const statuses = shots.map((s) => clipStatusOf(s));
+  const allDone = shots.length > 0 && statuses.every((s) => s === 'done');
+  const rows = shots.map((shot, idx) => {
+    const status = statuses[idx];
+    const clipUrl = shot?.clipMedia?.url || shot?.clipVideoUrl || '';
+    const busy = state.busyAction === `regen:${shot.id}`;
+    return `
+      <div class="clip-row">
+        <div class="clip-thumb">
+          ${clipUrl
+            ? `<video src="${esc(clipUrl)}" muted playsinline preload="metadata"></video>`
+            : `<span class="clip-thumb-num">${idx + 1}</span>`}
+        </div>
+        <div class="clip-info">
+          <div class="clip-name">第 ${idx + 1} 镜 · ${esc(shot.role)}</div>
+          <div class="clip-sub">
+            <span class="clip-status ${status}">${clipLabelOf(status)}</span>
+            <span>${esc(shot.seconds)}s</span>
+            ${shot.clipError ? `<span class="clip-error">${esc(shot.clipError)}</span>` : ''}
+          </div>
+        </div>
+        <button class="btn btn-sm" data-regen-shot="${esc(shot.id)}" ${status === 'running' || busy ? 'disabled' : ''}>
+          ${busy ? '重抽中...' : '🔄 只重抽这一镜'}
+        </button>
+      </div>
+    `;
+  }).join('');
+
+  return `
+    <div class="card">
+      <div class="card-title">
+        <span>🎞️ 分镜成片轨道（不满意可单镜重抽）</span>
+        <span class="mini-chip">${statuses.filter((s) => s === 'done').length}/${shots.length} 完成</span>
+      </div>
+      <div class="clip-track">${rows}</div>
+      ${allDone ? `
+        <button class="btn btn-primary btn-full" id="reassembleBtn" style="margin-top:12px;" ${state.busyAction === 'reassemble' ? 'disabled' : ''}>
+          ${state.busyAction === 'reassemble' ? '拼接中...' : '🧩 重新拼接混音成片'}
+        </button>
+        <p class="section-sub" style="text-align:center;margin:8px 0 0;">把当前所有分镜按顺序重新拼接、混音并覆盖成片</p>
+      ` : `
+        <p class="section-sub" style="margin:10px 0 0;">
+          ${shots.some((s) => clipStatusOf(s) === 'running')
+            ? '正在逐镜生成中，完成后即可一键拼接；某一镜不满意可以只重抽那一镜。'
+            : '逐镜生成完成后，这里会出现「重新拼接混音成片」按钮。'}
+        </p>
+      `}
+    </div>
+  `;
+}
+
 function renderStep3(container, proj) {
+  const scene = sceneOf(proj.sceneId);
   const job = jobOf(proj);
   const videoUrl = proj.outputVideo?.url || job?.outputVideo?.url || '';
   const isRunning = job && (job.status === 'running' || job.status === 'polling');
+  const mode = currentProductionMode(proj, scene);
+  const shots = proj.shots || [];
+  const showClipTrack = mode === 'multi_shot' || shots.some((s) => clipStatusOf(s) !== 'idle' || s?.clipMedia?.url);
 
   container.innerHTML = `
     <div class="two-col">
@@ -953,7 +1591,10 @@ function renderStep3(container, proj) {
 
       <div>
         <div class="card">
-          <div class="card-title"><span>⚡ 生成进度与导出交付</span></div>
+          <div class="card-title">
+            <span>⚡ 生成进度与导出交付</span>
+            <span class="mini-chip">${esc(labelOfMode(mode))}</span>
+          </div>
           ${job ? `
             <div>
               <div style="display:flex;justify-content:space-between;font-weight:700;">
@@ -990,6 +1631,8 @@ function renderStep3(container, proj) {
             </div>
           `}
         </div>
+
+        ${showClipTrack ? clipTrackHtml(proj) : ''}
 
         <div class="card">
           <div class="card-title"><span>✍️ 配套发布文案</span></div>
@@ -1037,20 +1680,73 @@ function renderStep3(container, proj) {
     toast('已保存到「灵感模板 → 我的模板」');
   });
 
-  const triggerTier = async (tierId) => {
-    const data = await apiFetch(`/api/projects/${proj.id}/generate-video`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ tier: tierId }),
+  container.querySelectorAll('[data-regen-shot]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const shotId = btn.dataset.regenShot;
+      if (!shotId || state.busyAction) return;
+      state.busyAction = `regen:${shotId}`;
+      render();
+      try {
+        const data = await apiFetch(`/api/projects/${proj.id}/shots/${shotId}/regenerate`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: '{}',
+        });
+        if (data?.project) upsertProject(data.project);
+        if (data?.job) upsertJob(data.job);
+        toast('已开始重抽这一镜');
+      } catch (err) {
+        toast(err.message, 'error');
+      } finally {
+        state.busyAction = '';
+        render();
+      }
     });
-    upsertJob(data.job);
-    proj.latestJobId = data.job.id;
+  });
+
+  document.getElementById('reassembleBtn')?.addEventListener('click', async () => {
+    if (state.busyAction) return;
+    state.busyAction = 'reassemble';
+    render();
+    try {
+      const data = await apiFetch(`/api/projects/${proj.id}/reassemble`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      if (data?.project) upsertProject(data.project);
+      if (data?.job) upsertJob(data.job);
+      toast('已开始重新拼接混音');
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      state.busyAction = '';
+      render();
+    }
+  });
+
+  const triggerGenerate = async (tierId) => {
+    try {
+      const data = await apiFetch(`/api/projects/${proj.id}/generate-video`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ tier: tierId, productionMode: mode }),
+      });
+      upsertJob(data.job);
+      if (state.currentProject) state.currentProject.latestJobId = data.job.id;
+    } catch (err) {
+      toast(err.message, 'error');
+    }
     render();
   };
 
-  document.getElementById('fallbackTokenBtn')?.addEventListener('click', () => triggerTier('token_plan'));
-  document.getElementById('regenVideoNowBtn')?.addEventListener('click', () => triggerTier(proj.tier));
+  document.getElementById('fallbackTokenBtn')?.addEventListener('click', () => triggerGenerate('token_plan'));
+  document.getElementById('regenVideoNowBtn')?.addEventListener('click', () => triggerGenerate(proj.tier));
 }
+
+/* ------------------------------------------------------------------ */
+/* 渲染调度与实时事件                                                   */
+/* ------------------------------------------------------------------ */
 
 function render() {
   const root = document.getElementById('mainContent');
