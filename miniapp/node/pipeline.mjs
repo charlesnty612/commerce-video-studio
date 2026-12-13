@@ -9,7 +9,6 @@ import {
   buildSceneWorkflowScript,
   compileImagePrompt,
   compileVideoPrompt,
-  evaluateProjectPacing,
 } from './creative-engine.mjs';
 import { RATIO_DIMENSIONS, canApplyXfade, isUnderstandTimeout } from './ffmpeg.mjs';
 import { VIDEO_TIERS } from './matrix-client.mjs';
@@ -17,181 +16,35 @@ import {
   buildSubtitleCues,
   generateAssDocument,
   generateCoverCardAss,
-  generateSrtDocument,
   normalizePostProduction,
 } from './post-production.mjs';
-import { buildPublishCopyText, createZipBuffer } from './zip-bundle.mjs';
 import { runVideoQc } from './qc.mjs';
+import {
+  MAX_MULTI_SHOT_CLIPS,
+  MAX_TRANSIENT_QUERY_ATTEMPTS,
+  VIDEO_POLL_MS,
+  applyPacing,
+  buildCombinedScriptText,
+  buildVoiceoverText,
+  describeMatrixText,
+  effectiveShotDuration,
+  extractJsonObject,
+  isJobPollExpired,
+  normalizeProductionMode,
+  normalizeShot,
+  pickWorkflowOption,
+  shotSubmitDuration,
+} from './pipeline/helpers.mjs';
+import { createAssetHandlers } from './pipeline/assets.mjs';
+import { createDeliveryHandlers } from './pipeline/delivery.mjs';
 
-const VIDEO_POLL_MS = 10_000;
-/** 多镜模式一次最多提交的分镜数量，控制额度消耗与排队时长。 */
-const MAX_MULTI_SHOT_CLIPS = 4;
-/** 轮询查询遇到非厂商错误的连续重试上限，超过才判定失败，避免临时抖动毁掉任务。 */
-const MAX_TRANSIENT_QUERY_ATTEMPTS = 5;
-/** 单个异步渲染任务的最长轮询时长（30 分钟），防止云端任务卡死导致永久轮询。 */
-const MAX_JOB_POLL_AGE_MS = 30 * 60 * 1000;
-/** 多镜任务最多 4 镜排队，给更宽裕的轮询时长（60 分钟）。 */
-const MAX_MULTI_SHOT_POLL_AGE_MS = 60 * 60 * 1000;
-
-export function isJobPollExpired(job, now = Date.now()) {
-  const created = Date.parse(job?.createdAt || '');
-  const resumed = Date.parse(job?.pollResumedAt || '');
-  const baseline = Math.max(Number.isFinite(created) ? created : 0, Number.isFinite(resumed) ? resumed : 0);
-  if (!baseline) return false;
-  const limit = job?.mode === 'multi_shot' ? MAX_MULTI_SHOT_POLL_AGE_MS : MAX_JOB_POLL_AGE_MS;
-  return now - baseline > limit;
-}
-
-const PRODUCTION_MODES = new Set(['single', 'multi_shot']);
-
-function extractJsonObject(text) {
-  const raw = String(text ?? '').trim();
-  if (!raw) return null;
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(raw);
-  const candidate = fenced ? fenced[1].trim() : raw;
-  const start = candidate.indexOf('{');
-  const end = candidate.lastIndexOf('}');
-  if (start < 0 || end <= start) return null;
-  try {
-    return JSON.parse(candidate.slice(start, end + 1));
-  } catch {
-    return null;
-  }
-}
-
-function buildCombinedScriptText(project) {
-  const parts = [];
-  const selectedHook = project.hooks?.[project.selectedHookIndex ?? 0] ?? '';
-  if (selectedHook) parts.push(selectedHook);
-  for (const shot of project.shots ?? []) {
-    if (shot.voiceover) parts.push(shot.voiceover);
-    if (shot.onScreenText) parts.push(shot.onScreenText);
-  }
-  if (project.publishCopy?.title) parts.push(project.publishCopy.title);
-  return parts.join('\n');
-}
-
-function describeMatrixText(value) {
-  if (!value) return '';
-  if (typeof value === 'string') return value;
-  if (Array.isArray(value?.results) && value.results[0]) {
-    return value.results[0].description ?? value.results[0].text ?? JSON.stringify(value.results[0]);
-  }
-  if (Array.isArray(value?.items) && value.items[0]) {
-    return value.items[0].description ?? value.items[0].text ?? JSON.stringify(value.items[0]);
-  }
-  return value.description ?? value.text ?? value.summary ?? JSON.stringify(value);
-}
-
-/** 只接受引擎认识的两种生产模式，其余返回空串交给上层兜底。 */
-function normalizeProductionMode(value) {
-  const mode = String(value ?? '').trim();
-  return PRODUCTION_MODES.has(mode) ? mode : '';
-}
-
-/**
- * 把 scenes.json 里的 workflowOptions 条目归一化成项目持久化结构，
- * 同时保留 `id`，便于 creative-engine 依据玩法 id 命中对应剧情变体。
- */
-function normalizeWorkflowOption(option, fallbackLabel = '') {
-  if (!option || typeof option !== 'object') return null;
-  const optionId = String(option.id ?? option.optionId ?? '').trim();
-  return {
-    id: optionId,
-    optionId: optionId || null,
-    label: String(option.label ?? option.name ?? '').trim() || fallbackLabel,
-    visualStyle: String(option.visualStyle ?? '').trim(),
-    toneHint: String(option.toneHint ?? '').trim(),
-    cameraStyle: String(option.cameraStyle ?? '').trim(),
-    supportsFirstLast: Boolean(option.supportsFirstLast),
-  };
-}
-
-/** 找不到指定玩法时回落到该场景的第一套玩法。 */
-function pickWorkflowOption(scene, optionId) {
-  const options = Array.isArray(scene?.workflowOptions) ? scene.workflowOptions : [];
-  const wanted = String(optionId ?? '').trim();
-  const hit = wanted
-    ? options.find((item) => String(item?.id ?? item?.optionId ?? '') === wanted)
-    : null;
-  return normalizeWorkflowOption(hit ?? options[0] ?? null, String(scene?.name ?? ''));
-}
-
-/** 统一分镜结构，保证 cameraHint / pacing / clip* 字段始终存在。 */
-function normalizeShot(shot, index) {
-  const rawStart = Number(shot?.trimStart);
-  const trimStart = Number.isFinite(rawStart) && rawStart > 0 ? Number(rawStart.toFixed(2)) : 0;
-  const rawEnd = shot?.trimEnd === null || shot?.trimEnd === undefined || shot?.trimEnd === ''
-    ? Number.NaN
-    : Number(shot.trimEnd);
-  const trimEnd = Number.isFinite(rawEnd) && rawEnd > trimStart ? Number(rawEnd.toFixed(2)) : null;
-  return {
-    ...shot,
-    id: String(shot?.id || `shot_${index + 1}`),
-    order: index + 1,
-    role: String(shot?.role || `第 ${index + 1} 镜`),
-    seconds: Math.max(1, Number(shot?.seconds) || 3),
-    trimStart,
-    trimEnd,
-    visualCn: String(shot?.visualCn || ''),
-    cameraHint: String(shot?.cameraHint || ''),
-    voiceover: String(shot?.voiceover || ''),
-    onScreenText: String(shot?.onScreenText || ''),
-    clipMedia: shot?.clipMedia ?? null,
-    clipStatus: shot?.clipStatus ?? 'idle',
-    clipTaskId: shot?.clipTaskId ?? null,
-    clipError: shot?.clipError ?? null,
-  };
-}
-
-function effectiveShotDuration(shot) {
-  const start = Math.max(0, Number(shot?.trimStart) || 0);
-  const end = Number(shot?.trimEnd);
-  if (Number.isFinite(end) && end > start) {
-    return Math.max(0.2, Number((end - start).toFixed(2)));
-  }
-  const base = Math.max(1, Number(shot?.seconds) || 3);
-  if (start > 0) {
-    return base > start ? Math.max(0.2, Number((base - start).toFixed(2))) : base;
-  }
-  return base;
-}
-
-function buildVoiceoverText(shots) {
-  return [...(Array.isArray(shots) ? shots : [])]
-    .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0))
-    .map((s) => String(s?.voiceover || '').trim())
-    .filter(Boolean)
-    .join('，');
-}
-
-/** 重算口播节奏并返回汇总，shots 与 pacing 一起使用，避免只更新一半。 */
-function applyPacing(shots) {
-  const { shotsWithPacing, summary } = evaluateProjectPacing(shots);
-  return { shots: shotsWithPacing, pacing: summary };
-}
-
-/** 对齐厂商支持的时长档位，避免传 4 秒这类不被接受的取值。 */
-function shotSubmitDuration(seconds, tier) {
-  const allowed = Array.isArray(tier?.durations) && tier.durations.length ? tier.durations : [5, 6, 8, 10];
-  const target = Math.max(4, Math.min(15, Number(seconds) || 5));
-  let best = allowed[0];
-  let bestDiff = Number.POSITIVE_INFINITY;
-  for (const value of allowed) {
-    const diff = Math.abs(Number(value) - target);
-    if (diff < bestDiff) {
-      bestDiff = diff;
-      best = Number(value);
-    }
-  }
-  return best;
-}
+export { isJobPollExpired };
 
 /**
  * Orchestrates product analysis, reference video remixing, beginner script generation,
- * SKU lock-frame generation, and persistent async video generation + local ffmpeg muxing.
+ * SKU lock-frame generation, mixed AI+real multi-shot timeline, and persistent async video generation.
  *
- * v2.0: 脚本 / 提示词统一由 creative-engine 生成，支持单镜成片与多镜逐镜渲染拼接。
+ * v2.3: 模块化拆分 helpers / assets / delivery，并支持多镜时间线 AI 与实拍混剪。
  */
 export function createPipeline({ context, store, mediaStore, matrix, uploader, ffmpeg }) {
   const sseClients = new Set();
@@ -918,6 +771,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
           voiceover: s.voiceover ?? previous.voiceover ?? '',
           onScreenText: s.onScreenText ?? previous.onScreenText ?? '',
           clipMedia: s.clipMedia ?? previous.clipMedia ?? null,
+          clipSource: s.clipSource ?? previous.clipSource ?? null,
           clipStatus: s.clipStatus ?? previous.clipStatus ?? 'idle',
           clipTaskId: s.clipTaskId ?? previous.clipTaskId ?? null,
           clipError: s.clipError ?? previous.clipError ?? null,
@@ -1652,6 +1506,25 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     const shotTasks = [];
     for (let i = 0; i < targets.length; i += 1) {
       const shot = targets[i];
+      if (shot.clipSource === 'real' && shot.clipMedia?.id) {
+        const realMeta = await mediaStore.getMeta(shot.clipMedia.id);
+        if (realMeta) {
+          shotTasks.push({
+            shotId: shot.id,
+            order: shot.order,
+            seconds: effectiveShotDuration(shot),
+            taskId: null,
+            model: 'real-clip',
+            clipSource: 'real',
+            status: 'done',
+            mediaId: realMeta.id,
+            mediaUrl: realMeta.url || shot.clipMedia.url || `/api/media/${realMeta.id}`,
+            error: null,
+            attempts: 0,
+          });
+          continue;
+        }
+      }
       await updateJobProgress(
         jobId,
         20 + Math.round((i / targets.length) * 38),
@@ -1683,6 +1556,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
         seconds: shotSubmitDuration(shot.seconds, tier),
         taskId: submitted.taskId,
         model: submitted.model,
+        clipSource: 'ai',
         status: 'polling',
         mediaId: null,
         mediaUrl: null,
@@ -1698,12 +1572,40 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       shots: (cur.shots || []).map((s) => {
         const task = taskByShotId.get(s.id);
         if (!task) return s;
-        return { ...s, clipStatus: 'polling', clipTaskId: task.taskId, clipError: null };
+        if (task.clipSource === 'real' && task.status === 'done') {
+          return { ...s, clipSource: 'real', clipStatus: 'done', clipTaskId: null, clipError: null };
+        }
+        return { ...s, clipSource: 'ai', clipStatus: 'polling', clipTaskId: task.taskId, clipError: null };
       }),
     }));
     if (updatedProject) emit('project.updated', { project: updatedProject });
 
-    await updateJobProgress(jobId, 62, `多镜渲染已排队（共 ${shotTasks.length} 镜，逐镜回填）...`, {
+    const pendingAiCount = shotTasks.filter((t) => t.status === 'polling').length;
+    const realCount = shotTasks.filter((t) => t.clipSource === 'real').length;
+    if (pendingAiCount === 0 && updatedProject) {
+      const readyJob = await updateJobProgress(jobId, 84, `全部分镜均为实拍素材（${realCount} 镜），正在本地混剪拼接...`, {
+        status: 'running',
+        mode: 'multi_shot',
+        productionMode: 'multi_shot',
+        shotTasks,
+        providerTaskId: null,
+        providerModel: 'real-clip',
+        voiceMediaId: audioAssets.voiceMedia?.id ?? null,
+        voiceText: audioAssets.voiceText ?? buildVoiceoverText(project.shots),
+        bgmMediaId: audioAssets.bgmMedia?.id ?? null,
+      });
+      const finalVideo = await assembleShotsToVideo(readyJob, updatedProject);
+      await finalizeAssembledJob(readyJob, updatedProject, finalVideo, {
+        stageLabel: '实拍多镜成片已拼接完成，可预览与导出',
+      });
+      return;
+    }
+
+    const queueLabel = realCount > 0
+      ? `AI + 实拍混剪已排队（${realCount} 镜实拍就绪，${pendingAiCount} 镜 AI 渲染中）...`
+      : `多镜渲染已排队（共 ${shotTasks.length} 镜，逐镜回填）...`;
+
+    await updateJobProgress(jobId, 62, queueLabel, {
       status: 'polling',
       mode: 'multi_shot',
       productionMode: 'multi_shot',
@@ -1773,6 +1675,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
           return {
             ...s,
             clipMedia: { id: task.mediaId, url: task.mediaUrl || `/api/media/${task.mediaId}` },
+            clipSource: task.clipSource === 'real' ? 'real' : 'ai',
             clipStatus: 'done',
             clipTaskId: null,
             clipError: null,
@@ -1902,6 +1805,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
           ? {
               ...s,
               clipMedia: { id: res.media.id, url: res.media.url },
+              clipSource: 'ai',
               clipStatus: 'done',
               clipTaskId: null,
               clipError: null,
@@ -2361,805 +2265,82 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     return saved;
   }
 
-  /** 阶段二：一键基于已有视频/分镜批量生成多版「黄金 3 秒 Hook」A/B 测款成片 */
-  async function generateAbHookVariantsUnlocked(projectId, { hookIndices } = {}) {
+  /** v2.3：为指定分镜挂载本地实拍片段，实现 AI + 实拍混合多镜时间线 */
+  async function attachRealClipToShot(projectId, shotId, input = {}) {
     const project = await store.getProject(projectId);
-    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
-
-    const ffStatus = await ffmpeg.checkAvailable();
-    if (!ffStatus.available) {
-      throw Object.assign(new Error('本机未检测到 ffmpeg，无法批量生成 Hook A/B 测款变体'), { code: 'INVALID_ARGUMENTS', status: 400 });
-    }
-    const hooks = Array.isArray(project.hooks) ? project.hooks.filter(Boolean) : [];
-    if (!hooks.length) {
-      throw Object.assign(new Error('当前项目没有可用的黄金 3 秒开头文案'), { code: 'INVALID_ARGUMENTS', status: 400 });
-    }
-
+    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
     const shots = Array.isArray(project.shots) ? project.shots : [];
-    const orderedShots = [...shots].sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
-    const hasAllMultiClips = orderedShots.length > 0 && orderedShots.every((s) => Boolean(s.clipMedia?.id));
-    const realClipPaths = [];
-    if (project.tier === 'real_cut' && Array.isArray(project.realClips)) {
-      for (const item of project.realClips) {
-        const meta = item?.id ? await mediaStore.getMeta(item.id) : null;
-        if (meta?.filePath) realClipPaths.push(meta.filePath);
-      }
+    const targetShot = shots.find((s) => s.id === shotId);
+    if (!targetShot) throw Object.assign(new Error(`分镜 ${shotId} 不存在`), { code: 'NOT_FOUND', status: 404 });
+
+    const mediaId = String(input?.mediaId || input?.media?.id || input?.id || '').trim();
+    if (!mediaId) {
+      throw Object.assign(new Error('请提供已上传实拍视频的 mediaId'), { code: 'INVALID_ARGUMENTS', status: 400 });
     }
-    const hasRealClips = project.tier === 'real_cut' && realClipPaths.length > 0;
-    const cleanSingleId = project.rawOutputVideo?.id || null;
-    const legacySingleId = project.outputVideo?.id || null;
-    if (!hasAllMultiClips && !hasRealClips && !cleanSingleId && !legacySingleId) {
-      throw Object.assign(
-        new Error('请先生成至少一条成片或完成全部分镜素材后，再一键批量生成 Hook A/B 测款成片'),
-        { code: 'INVALID_ARGUMENTS', status: 400 },
-      );
+    const meta = await mediaStore.getMeta(mediaId);
+    if (!meta) {
+      throw Object.assign(new Error(`未找到媒体文件：${mediaId}`), { code: 'NOT_FOUND', status: 404 });
     }
 
-    const requested = Array.isArray(hookIndices) && hookIndices.length
-      ? hookIndices.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n >= 0 && n < hooks.length)
-      : hooks.slice(0, 3).map((_, idx) => idx);
-    const indices = [...new Set(requested)].slice(0, 3);
-    if (!indices.length) {
-      throw Object.assign(new Error('hookIndices 参数无效，未匹配到可用开头'), { code: 'INVALID_ARGUMENTS', status: 400 });
-    }
-
-    const scenes = await loadScenes();
-    const scene = scenes.find((s) => s.id === project.sceneId) ?? scenes[0];
-    const latestJob = project.latestJobId ? await store.getJob(project.latestJobId) : null;
-
-    const jobId = `job_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`;
-    const job = await store.saveJob({
-      id: jobId,
-      projectId,
-      tier: project.tier || 'token_plan',
-      model: 'local-ffmpeg-ab',
-      mode: 'ab_variants',
-      productionMode: hasAllMultiClips ? 'multi_shot' : 'single',
-      status: 'running',
-      progress: 10,
-      stageLabel: `正在批量生成 ${indices.length} 版黄金 3 秒 A/B 测款成片...`,
-      providerTaskId: null,
-      error: null,
-      fallbackSuggested: false,
-      shotTasks: [],
-      voiceMediaId: null,
-      bgmMediaId: latestJob?.bgmMediaId ?? null,
-      outputVideo: null,
-      outputThumbnail: null,
-    });
-    await store.updateProject(projectId, (cur) => ({ ...cur, latestJobId: jobId }));
-    emit('job.updated', { job });
-
-    void (async () => {
-      const variants = [];
-      const bgmMediaId = job.bgmMediaId ?? null;
-      const bgmMeta = bgmMediaId ? await mediaStore.getMeta(bgmMediaId) : null;
-      const dims = RATIO_DIMENSIONS[project.ratio || '9:16'] ?? RATIO_DIMENSIONS['9:16'];
-
-      for (let pos = 0; pos < indices.length; pos += 1) {
-        const hookIdx = indices[pos];
-        const variantTag = String.fromCharCode(65 + pos);
-        const rawHook = String(hooks[hookIdx] || '').trim();
-        const cleanHook = rawHook.replace(/^[^：:]{1,12}[：:]\s*"?|"?$/g, '').trim() || rawHook;
-        await updateJobProgress(
-          jobId,
-          15 + Math.round((pos / indices.length) * 75),
-          `正在合成 A/B 版本 ${variantTag}（${pos + 1}/${indices.length}）：${cleanHook.slice(0, 14)}...`,
-        );
-
-        const variantShots = orderedShots.map((s, idx) => (
-          idx === 0 ? { ...s, voiceover: cleanHook } : { ...s }
-        ));
-        const variantProject = {
-          ...project,
-          selectedHookIndex: hookIdx,
-          shots: variantShots,
-          postProduction: normalizePostProduction({
-            ...(project.postProduction || {}),
-            coverTitle: cleanHook.slice(0, 20),
-          }),
-        };
-
-        let voiceMedia = null;
-        const voiceText = buildVoiceoverText(variantShots);
-        if (voiceText) {
-          try {
-            voiceMedia = await matrix.synthesizeSpeech({
-              text: voiceText,
-              voiceId: project.voiceId || 'male-qn-qingse',
-              emotion: project.voiceEmotion || scene.defaultVoiceEmotion || 'happy',
-              projectId: project.id,
-            });
-          } catch (err) {
-            context.logger?.warn?.('ab_variant_tts_skip', { variantTag, message: err?.message });
-          }
-        }
-
-        let variantVideo = null;
-        let coverSourcePath = null;
-        if (hasAllMultiClips) {
-          variantVideo = await assembleShotsToVideo(
-            { ...job, voiceMediaId: voiceMedia?.id ?? null, bgmMediaId },
-            variantProject,
-            { silentProgress: true, filenamePrefix: `${project.productName || '带货成片'}_Hook${variantTag}` },
-          );
-          const firstMeta = orderedShots[0]?.clipMedia?.id ? await mediaStore.getMeta(orderedShots[0].clipMedia.id) : null;
-          coverSourcePath = firstMeta?.filePath ?? null;
-        } else if (hasRealClips) {
-          const voiceMeta = voiceMedia ? await mediaStore.getMeta(voiceMedia.id) : null;
-          const [caps, clipProbes] = await Promise.all([
-            ffmpeg.checkCapabilities(),
-            Promise.all(realClipPaths.map((p) => ffmpeg.probe(p).catch(() => ({ duration: 0 })))),
-          ]);
-          const maxDuration = Number(project.duration) || 10;
-          const perClipSec = Math.max(2, Math.min(5, maxDuration / realClipPaths.length));
-          const effectiveDurations = clipProbes.map((pr) => Math.min(perClipSec, Number(pr?.duration) || perClipSec));
-          const postCfg = normalizePostProduction(variantProject.postProduction);
-          const xfadeApplied = canApplyXfade({
-            clipDurations: effectiveDurations,
-            transition: postCfg.transition,
-            transitionDuration: postCfg.transitionDuration,
-            hasXfade: caps.xfade,
-          });
-          const effectiveTd = xfadeApplied ? postCfg.transitionDuration : 0;
-          const estTotal = Math.max(
-            2,
-            effectiveDurations.reduce((sum, sec) => sum + sec, 0) - effectiveTd * Math.max(0, effectiveDurations.length - 1),
-          );
-          const post = await preparePostProductionAss(variantProject, {
-            totalDuration: estTotal,
-            transitionDuration: effectiveTd,
-            width: dims.width,
-            height: dims.height,
-          });
-          const tempOut = join(mediaStore.mediaDirPath(), `ab_real_${variantTag}_${randomUUID().slice(0, 6)}.mp4`);
-          try {
-            await ffmpeg.concatRealClips({
-              clipPaths: realClipPaths,
-              voicePath: voiceMeta?.filePath ?? null,
-              bgmPath: bgmMeta?.filePath ?? null,
-              outputPath: tempOut,
-              ratio: project.ratio || '9:16',
-              maxDuration,
-              assPath: post.assPath,
-              transition: post.cfg.transition,
-              transitionDuration: post.cfg.transitionDuration,
-              bgmDucking: post.cfg.bgmDucking,
-          voiceSpeed: post.cfg.voiceSpeed,
-          normalizeLoudness: post.cfg.normalizeLoudness,
-            });
-            variantVideo = await mediaStore.saveFromLocalPath(tempOut, {
-              filename: `${project.productName || '带货成片'}_Hook${variantTag}.mp4`,
-              kind: 'video',
-              projectId: project.id,
-            });
-          } finally {
-            await post.cleanup();
-            await unlink(tempOut).catch(() => {});
-          }
-          coverSourcePath = realClipPaths[0];
-        } else {
-          const singleId = cleanSingleId || legacySingleId;
-          const baseMeta = await mediaStore.getMeta(singleId);
-          if (!baseMeta) throw new Error('找不到基础成片视频文件');
-          const voiceMeta = voiceMedia ? await mediaStore.getMeta(voiceMedia.id) : null;
-          let post = { cfg: normalizePostProduction(variantProject.postProduction), assPath: null, cleanup: async () => {} };
-          if (cleanSingleId) {
-            const baseProbe = await ffmpeg.probe(baseMeta.filePath).catch(() => ({ width: 0, height: 0, duration: 0 }));
-            post = await preparePostProductionAss(variantProject, {
-              totalDuration: baseProbe.duration || Number(project.duration) || 8,
-              width: baseProbe.width || dims.width,
-              height: baseProbe.height || dims.height,
-            });
-            coverSourcePath = baseMeta.filePath;
-          }
-          const tempOut = join(mediaStore.mediaDirPath(), `ab_${variantTag}_${randomUUID().slice(0, 6)}.mp4`);
-          try {
-            await ffmpeg.muxVideoWithAudio({
-              videoPath: baseMeta.filePath,
-              voicePath: voiceMeta?.filePath ?? null,
-              bgmPath: bgmMeta?.filePath ?? null,
-              outputPath: tempOut,
-              assPath: post.assPath,
-              bgmDucking: post.cfg.bgmDucking,
-          voiceSpeed: post.cfg.voiceSpeed,
-          normalizeLoudness: post.cfg.normalizeLoudness,
-            });
-            variantVideo = await mediaStore.saveFromLocalPath(tempOut, {
-              filename: `${project.productName || '带货成片'}_Hook${variantTag}.mp4`,
-              kind: 'video',
-              projectId: project.id,
-            });
-          } finally {
-            await post.cleanup();
-            await unlink(tempOut).catch(() => {});
-          }
-        }
-
-        const finalFile = await mediaStore.getMeta(variantVideo.id);
-        const thumbSource = coverSourcePath || finalFile?.filePath;
-        const thumbMeta = thumbSource ? await renderProjectThumbnail(variantProject, thumbSource) : null;
-        variants.push({
-          id: `ab_${variantTag.toLowerCase()}_${hookIdx}`,
-          variantTag,
-          label: `版本 ${variantTag}`,
-          hookIndex: hookIdx,
-          hookText: cleanHook,
-          video: { id: variantVideo.id, url: variantVideo.url },
-          thumbnail: thumbMeta ? { id: thumbMeta.id, url: thumbMeta.url } : null,
-          createdAt: new Date().toISOString(),
-        });
-      }
-
-      const completedJob = await store.updateJob(jobId, {
-        status: 'completed',
-        progress: 100,
-        stageLabel: `已生成 ${variants.length} 版 Hook A/B 测款成片，可对比下载`,
-        outputVideo: variants[0]?.video ?? null,
-        outputThumbnail: variants[0]?.thumbnail ?? null,
-      });
-      const updatedProject = await store.updateProject(projectId, (cur) => ({
-        ...cur,
-        abVariants: variants,
-      }));
-      emit('job.updated', { job: completedJob });
-      if (updatedProject) emit('project.updated', { project: updatedProject });
-    })().catch(async (err) => {
-      const failedJob = await store.updateJob(jobId, {
-        status: 'failed',
-        progress: 100,
-        stageLabel: 'A/B 测款成片生成失败',
-        error: String(err?.message ?? err),
-      });
-      emit('job.updated', { job: failedJob });
-    });
-
-    const currentProject = await store.getProject(projectId);
-    return { job, project: currentProject ?? project };
+    const clipMedia = {
+      id: meta.id,
+      url: meta.url || `/api/media/${meta.id}`,
+      filename: meta.filename || input?.media?.filename || '',
+    };
+    const nextShots = shots.map((s, idx) => (
+      s.id === shotId
+        ? normalizeShot({
+            ...s,
+            clipMedia,
+            clipSource: 'real',
+            clipStatus: 'done',
+            clipTaskId: null,
+            clipError: null,
+          }, idx)
+        : normalizeShot(s, idx)
+    ));
+    const paced = applyPacing(nextShots);
+    const updated = await store.updateProject(projectId, (cur) => ({
+      ...cur,
+      productionMode: 'multi_shot',
+      shots: paced.shots,
+      pacing: paced.pacing,
+    }));
+    emit('project.updated', { project: updated });
+    const updatedShot = (updated?.shots || []).find((s) => s.id === shotId) || null;
+    return { ok: true, project: updated, shot: updatedShot };
   }
 
   function reassembleMultiShot(projectId) {
     return withProjectStartLock(projectId, () => reassembleMultiShotUnlocked(projectId));
   }
 
-  function generateAbHookVariants(projectId, opts = {}) {
-    return withProjectStartLock(projectId, () => generateAbHookVariantsUnlocked(projectId, opts));
-  }
+  const assetHandlers = createAssetHandlers({
+    store,
+    mediaStore,
+    loadScenes,
+    updateScript,
+    emit,
+  });
 
-  const ASSET_TYPES = new Set(['product', 'model', 'brand']);
-
-  async function collectProtectedMediaIds({ excludeProjectId = '', excludeAssetId = '' } = {}) {
-    const [projects, assets] = await Promise.all([store.listProjects(), store.listAssets()]);
-    const protectedIds = new Set();
-    const addId = (id) => {
-      const clean = String(id || '').trim();
-      if (clean) protectedIds.add(clean);
-    };
-
-    for (const p of projects) {
-      if (!p || p.id === excludeProjectId) continue;
-      for (const m of (p.productMedia || [])) addId(m?.id);
-      addId(p.lockFrame?.id);
-      addId(p.endLockFrame?.id);
-      addId(p.referenceVideo?.id);
-      for (const c of (p.realClips || [])) addId(c?.id);
-      for (const s of (p.shots || [])) addId(s?.clipMedia?.id);
-      addId(p.outputVideo?.id);
-      addId(p.rawOutputVideo?.id);
-      addId(p.outputThumbnail?.id);
-      for (const v of (p.abVariants || [])) {
-        addId(v?.video?.id);
-        addId(v?.thumbnail?.id);
-      }
-      for (const r of (p.ratioExports || [])) {
-        addId(r?.video?.id);
-      }
-    }
-
-    for (const a of assets) {
-      if (!a || a.id === excludeAssetId) continue;
-      const pl = a.payload || {};
-      for (const m of (pl.productMedia || [])) addId(m?.id);
-      addId(pl.lockFrame?.id);
-    }
-    return protectedIds;
-  }
-
-  async function cloneMediaItem(item, ownerTag) {
-    if (!item || typeof item !== 'object' || !item.id) return item ?? null;
-    const cloned = await mediaStore.cloneMedia(item.id, { projectId: ownerTag });
-    return cloned ? { ...item, ...cloned } : item;
-  }
-
-  async function deleteProject(projectId) {
-    const ok = await store.deleteProject(projectId);
-    if (ok) {
-      const protectedIds = await collectProtectedMediaIds({ excludeProjectId: projectId });
-      await mediaStore.deleteByProject(projectId, protectedIds).catch(() => {});
-    }
-    return ok;
-  }
-
-  async function listAssets(type = '') {
-    const clean = String(type || '').trim().toLowerCase();
-    return store.listAssets(ASSET_TYPES.has(clean) ? clean : '');
-  }
-
-  async function saveAsset(input = {}) {
-    const type = String(input.type || 'product').trim().toLowerCase();
-    if (!ASSET_TYPES.has(type)) {
-      throw Object.assign(new Error('资产类型仅支持 product / model / brand'), { code: 'INVALID_ARGUMENTS', status: 400 });
-    }
-    const sourceProject = input.projectId ? await store.getProject(input.projectId) : null;
-    const id = String(input.id || '').trim() || `asset_${type}_${Date.now().toString(36)}_${randomUUID().slice(0, 5)}`;
-    const assetOwner = `asset:${id}`;
-
-    let payload = {};
-    let defaultName = '';
-    if (type === 'product') {
-      const productName = String(input.productName ?? sourceProject?.productName ?? '').trim();
-      defaultName = productName || '未命名商品资产';
-      const rawMedia = Array.isArray(input.productMedia) ? input.productMedia : (sourceProject?.productMedia || []);
-      const rawLock = input.lockFrame ?? sourceProject?.lockFrame ?? null;
-      const clonedMedia = await Promise.all(rawMedia.map((m) => cloneMediaItem(m, assetOwner)));
-      const clonedLock = rawLock ? await cloneMediaItem(rawLock, assetOwner) : null;
-      payload = {
-        productName,
-        sellingPoints: Array.isArray(input.sellingPoints) ? input.sellingPoints : (sourceProject?.sellingPoints || []),
-        targetAudience: String(input.targetAudience ?? sourceProject?.targetAudience ?? '').trim(),
-        productMedia: clonedMedia.filter(Boolean),
-        productDna: input.productDna ?? sourceProject?.productDna ?? null,
-        lockFrame: clonedLock,
-      };
-    } else if (type === 'model') {
-      defaultName = String(input.name || input.modelName || '专属出镜人设').trim();
-      const rawLock = input.lockFrame ?? sourceProject?.lockFrame ?? null;
-      const clonedLock = rawLock ? await cloneMediaItem(rawLock, assetOwner) : null;
-      payload = {
-        voiceId: String(input.voiceId ?? sourceProject?.voiceId ?? 'male-qn-qingse').trim(),
-        voiceEmotion: String(input.voiceEmotion ?? sourceProject?.voiceEmotion ?? 'happy').trim(),
-        style: String(input.style ?? sourceProject?.style ?? '真实种草').trim(),
-        appearanceNotes: String(input.appearanceNotes ?? sourceProject?.modelAppearanceNotes ?? '').trim(),
-        lockFrame: clonedLock,
-      };
-    } else {
-      defaultName = String(input.name || input.brandName || '品牌视觉规范').trim();
-      payload = {
-        targetPlatform: normalizePlatform(input.targetPlatform || sourceProject?.targetPlatform || 'douyin'),
-        postProduction: normalizePostProduction(input.postProduction ?? sourceProject?.postProduction ?? {}),
-        hashtags: Array.isArray(input.hashtags) ? input.hashtags : (sourceProject?.publishCopy?.hashtags || []),
-      };
-    }
-
-    const saved = await store.saveAsset({
-      id,
-      type,
-      name: String(input.name || defaultName).trim(),
-      payload,
-    });
-    emit('assets.updated', { assets: await store.listAssets() });
-    return saved;
-  }
-
-  async function deleteAsset(assetId) {
-    const ok = await store.deleteAsset(assetId);
-    if (ok) {
-      const protectedIds = await collectProtectedMediaIds({ excludeAssetId: assetId });
-      await mediaStore.deleteByProject(`asset:${assetId}`, protectedIds).catch(() => {});
-      emit('assets.updated', { assets: await store.listAssets() });
-    }
-    return ok;
-  }
-
-  async function applyAssetToProject(projectId, assetId) {
-    const project = await store.getProject(projectId);
-    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
-    const asset = await store.getAsset(assetId);
-    if (!asset) throw Object.assign(new Error('资产不存在'), { code: 'NOT_FOUND' });
-
-    const p = asset.payload || {};
-    const patch = {};
-    if (asset.type === 'product') {
-      if (p.productName) {
-        patch.productName = p.productName;
-        const scenes = await loadScenes();
-        const sceneName = (scenes.find((s) => s.id === project.sceneId) ?? scenes[0])?.name || '带货';
-        patch.title = `${p.productName} · ${sceneName}`;
-      }
-      if (Array.isArray(p.sellingPoints) && p.sellingPoints.length) patch.sellingPoints = p.sellingPoints;
-      if (p.targetAudience) patch.targetAudience = p.targetAudience;
-      if (Array.isArray(p.productMedia) && p.productMedia.length) patch.productMedia = p.productMedia;
-      if (p.productDna) patch.productDna = p.productDna;
-      if (p.lockFrame) patch.lockFrame = p.lockFrame;
-    } else if (asset.type === 'model') {
-      if (p.voiceId) patch.voiceId = p.voiceId;
-      if (p.voiceEmotion) patch.voiceEmotion = p.voiceEmotion;
-      if (p.style) patch.style = p.style;
-      if (p.appearanceNotes) patch.modelAppearanceNotes = p.appearanceNotes;
-      if (p.lockFrame) patch.lockFrame = p.lockFrame;
-    } else if (asset.type === 'brand') {
-      if (p.targetPlatform) patch.targetPlatform = normalizePlatform(p.targetPlatform);
-      if (p.postProduction) {
-        patch.postProduction = normalizePostProduction({
-          ...(project.postProduction || {}),
-          ...p.postProduction,
-        });
-      }
-      if (Array.isArray(p.hashtags) && p.hashtags.length) {
-        patch.publishCopy = {
-          ...(project.publishCopy || {}),
-          hashtags: p.hashtags,
-        };
-      }
-    }
-
-    const updated = await updateScript(projectId, patch);
-    return { project: updated, asset };
-  }
-
-  /** v2.1：口播配音试听（不创建生成任务，直接返回临时音频供试听） */
-  async function previewVoiceover({ text = '', voiceId = 'male-qn-qingse', voiceEmotion = 'happy', projectId = null } = {}) {
-    const cleanText = String(text ?? '').trim();
-    if (!cleanText) {
-      throw Object.assign(new Error('请先输入试听口播台词'), { code: 'INVALID_ARGUMENTS', status: 400 });
-    }
-    const media = await matrix.synthesizeSpeech({
-      text: cleanText.slice(0, 120),
-      voiceId: String(voiceId || 'male-qn-qingse').trim(),
-      emotion: String(voiceEmotion || 'happy').trim(),
-      projectId: projectId || null,
-    });
-    return { ok: true, media, audio: media };
-  }
-
-  /** v2.1：免重跑云端视频，基于已有原始视频/分镜秒级重渲染后期（字幕/角标/封面/配音/语速/响度） */
-  async function rerenderPostProductionUnlocked(projectId, options = {}) {
-    let project = await store.getProject(projectId);
-    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
-
-    const ffStatus = await ffmpeg.checkAvailable();
-    if (!ffStatus.available) {
-      throw Object.assign(new Error('本机未检测到 ffmpeg，无法执行秒级重渲染后期'), { code: 'INVALID_ARGUMENTS', status: 400 });
-    }
-
-    const patch = {};
-    if (options.postProduction && typeof options.postProduction === 'object') {
-      patch.postProduction = normalizePostProduction({
-        ...(project.postProduction || {}),
-        ...options.postProduction,
-      });
-    }
-    if (options.voiceId) patch.voiceId = String(options.voiceId).trim();
-    if (options.voiceEmotion) patch.voiceEmotion = String(options.voiceEmotion).trim();
-    if (options.includeBgm !== undefined) patch.includeBgm = Boolean(options.includeBgm);
-    if (Object.keys(patch).length) {
-      project = await updateScript(projectId, patch);
-    }
-
-    const shots = Array.isArray(project.shots) ? project.shots : [];
-    const orderedShots = [...shots].sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
-    const hasAllMultiClips = orderedShots.length > 0 && orderedShots.every((s) => Boolean(s.clipMedia?.id));
-    const realClipPaths = [];
-    if (project.tier === 'real_cut' && Array.isArray(project.realClips)) {
-      for (const item of project.realClips) {
-        const meta = item?.id ? await mediaStore.getMeta(item.id) : null;
-        if (meta?.filePath) realClipPaths.push(meta.filePath);
-      }
-    }
-    const hasRealClips = project.tier === 'real_cut' && realClipPaths.length > 0;
-    const baseVideoId = project.rawOutputVideo?.id || project.outputVideo?.id || null;
-    if (!hasAllMultiClips && !hasRealClips && !baseVideoId) {
-      throw Object.assign(new Error('请先生成至少一条成片或完成分镜素材后，再使用秒级重渲染后期'), { code: 'INVALID_ARGUMENTS', status: 400 });
-    }
-
-    const scenes = await loadScenes();
-    const scene = scenes.find((s) => s.id === project.sceneId) ?? scenes[0];
-    const latestJob = project.latestJobId ? await store.getJob(project.latestJobId) : null;
-    const currentVoiceText = buildVoiceoverText(project.shots);
-    const voiceSignature = `${project.voiceId || ''}|${project.voiceEmotion || ''}|${currentVoiceText}`;
-    const canReuseVoice = Boolean(latestJob?.voiceMediaId)
-      && latestJob?.voiceText === currentVoiceText
-      && (!latestJob?.voiceSignature || latestJob.voiceSignature === voiceSignature);
-
-    const jobId = `job_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`;
-    const job = await store.saveJob({
-      id: jobId,
-      projectId,
-      tier: project.tier || 'token_plan',
-      model: 'local-ffmpeg-post',
-      mode: 'rerender_post',
-      productionMode: hasAllMultiClips ? 'multi_shot' : 'single',
-      status: 'running',
-      progress: 15,
-      stageLabel: '正在准备音频与后期配置（无需重跑云端视频）...',
-      providerTaskId: null,
-      error: null,
-      fallbackSuggested: false,
-      shotTasks: [],
-      voiceMediaId: canReuseVoice ? latestJob.voiceMediaId : null,
-      voiceText: canReuseVoice ? currentVoiceText : '',
-      voiceSignature,
-      bgmMediaId: project.includeBgm === false ? null : (latestJob?.bgmMediaId ?? null),
-      outputVideo: null,
-      outputThumbnail: null,
-    });
-    await store.updateProject(projectId, (cur) => ({ ...cur, latestJobId: jobId }));
-    emit('job.updated', { job });
-
-    void (async () => {
-      let voiceMediaId = job.voiceMediaId ?? null;
-      let voiceText = job.voiceText || '';
-      let bgmMediaId = job.bgmMediaId ?? null;
-      if (!voiceMediaId && currentVoiceText) {
-        const synth = await synthesizeProjectAudio(project, scene, jobId, {
-          skipBgm: project.includeBgm === false || Boolean(bgmMediaId),
-        });
-        voiceMediaId = synth.voiceMedia?.id ?? null;
-        voiceText = synth.voiceText || currentVoiceText;
-        if (project.includeBgm !== false) {
-          bgmMediaId = bgmMediaId ?? synth.bgmMedia?.id ?? null;
-        }
-      }
-      const jobWithAudio = await store.updateJob(jobId, {
-        voiceMediaId,
-        voiceText,
-        voiceSignature,
-        bgmMediaId,
-        progress: 65,
-        stageLabel: '正在本地秒级重烧字幕、角标与封面卡...',
-      });
-      emit('job.updated', { job: jobWithAudio });
-
-      if (hasAllMultiClips) {
-        const finalVideo = await assembleShotsToVideo(jobWithAudio, project);
-        await finalizeAssembledJob(jobWithAudio, project, finalVideo, {
-          stageLabel: '后期已秒级重渲染完成，可预览与导出',
-        });
-        return;
-      }
-
-      if (hasRealClips) {
-        const voiceMeta = voiceMediaId ? await mediaStore.getMeta(voiceMediaId) : null;
-        const bgmMeta = bgmMediaId ? await mediaStore.getMeta(bgmMediaId) : null;
-        const [caps, clipProbes] = await Promise.all([
-          ffmpeg.checkCapabilities(),
-          Promise.all(realClipPaths.map((fp) => ffmpeg.probe(fp).catch(() => ({ duration: 0 })))),
-        ]);
-        const maxDuration = Number(project.duration) || 10;
-        const perClipSec = Math.max(2, Math.min(5, maxDuration / realClipPaths.length));
-        const effectiveDurations = clipProbes.map((pr) => Math.min(perClipSec, Number(pr?.duration) || perClipSec));
-        const postCfg = normalizePostProduction(project?.postProduction);
-        const xfadeApplied = canApplyXfade({
-          clipDurations: effectiveDurations,
-          transition: postCfg.transition,
-          transitionDuration: postCfg.transitionDuration,
-          hasXfade: caps.xfade,
-        });
-        const effectiveTd = xfadeApplied ? postCfg.transitionDuration : 0;
-        const estRealTotal = Math.max(
-          2,
-          effectiveDurations.reduce((sum, sec) => sum + sec, 0) - effectiveTd * Math.max(0, effectiveDurations.length - 1),
-        );
-        const dims = RATIO_DIMENSIONS[project.ratio || '9:16'] ?? RATIO_DIMENSIONS['9:16'];
-        const post = await preparePostProductionAss(project, {
-          totalDuration: estRealTotal,
-          transitionDuration: effectiveTd,
-          width: dims.width,
-          height: dims.height,
-        });
-        const tempOut = join(mediaStore.mediaDirPath(), `post_real_${randomUUID().slice(0, 8)}.mp4`);
-        let finalVideo;
-        try {
-          await ffmpeg.concatRealClips({
-            clipPaths: realClipPaths,
-            voicePath: voiceMeta?.filePath ?? null,
-            bgmPath: bgmMeta?.filePath ?? null,
-            outputPath: tempOut,
-            ratio: project.ratio || '9:16',
-            maxDuration,
-            assPath: post.assPath,
-            transition: post.cfg.transition,
-            transitionDuration: post.cfg.transitionDuration,
-            bgmDucking: post.cfg.bgmDucking,
-            voiceSpeed: post.cfg.voiceSpeed,
-            normalizeLoudness: post.cfg.normalizeLoudness,
-          });
-          finalVideo = await mediaStore.saveFromLocalPath(tempOut, {
-            filename: `${project.productName || '实拍带货'}.mp4`,
-            kind: 'video',
-            projectId: project.id,
-          });
-        } finally {
-          await post.cleanup();
-          await unlink(tempOut).catch(() => {});
-        }
-        await finalizeJobWithVideo(jobWithAudio, project, finalVideo, {
-          skipVisualPost: true,
-          coverSourcePath: realClipPaths[0],
-        });
-        return;
-      }
-
-      const rawMeta = await mediaStore.getMeta(baseVideoId);
-      if (!rawMeta) throw new Error('找不到原始视频文件，无法重渲染后期');
-      const voiceMeta = voiceMediaId ? await mediaStore.getMeta(voiceMediaId) : null;
-      const bgmMeta = bgmMediaId ? await mediaStore.getMeta(bgmMediaId) : null;
-      await finalizeJobWithVideo(
-        jobWithAudio,
-        project,
-        { id: rawMeta.id, url: rawMeta.url },
-        { voiceMedia: voiceMeta, bgmMedia: bgmMeta },
-      );
-    })().catch(async (err) => {
-      const failedJob = await store.updateJob(jobId, {
-        status: 'failed',
-        progress: 100,
-        stageLabel: '秒级重渲染后期失败',
-        error: String(err?.message ?? err),
-      });
-      emit('job.updated', { job: failedJob });
-    });
-
-    const latestProject = await store.getProject(projectId);
-    return { ok: true, job, project: latestProject ?? project };
-  }
-
-  function rerenderPostProduction(projectId, options = {}) {
-    return withProjectStartLock(projectId, () => rerenderPostProductionUnlocked(projectId, options));
-  }
-
-  /** v2.1：多平台画幅一键转码（9:16 / 1:1 / 16:9，支持高斯模糊背景填充或居中裁切） */
-  async function transcodeProjectRatio(projectId, { ratio = '1:1', fitMode = 'blur_pad' } = {}) {
-    const project = await store.getProject(projectId);
-    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
-    if (!RATIO_DIMENSIONS[ratio]) {
-      throw Object.assign(new Error('目标画幅仅支持 9:16、1:1 或 16:9'), { code: 'INVALID_ARGUMENTS', status: 400 });
-    }
-    const cleanFit = fitMode === 'crop' ? 'crop' : 'blur_pad';
-    const sourceId = project.outputVideo?.id || project.rawOutputVideo?.id;
-    if (!sourceId) {
-      throw Object.assign(new Error('请先生成成片后再进行多画幅转码'), { code: 'INVALID_ARGUMENTS', status: 400 });
-    }
-    const ffStatus = await ffmpeg.checkAvailable();
-    if (!ffStatus.available) {
-      throw Object.assign(new Error('本机未检测到 ffmpeg，无法执行多画幅转码'), { code: 'INVALID_ARGUMENTS', status: 400 });
-    }
-    const sourceMeta = await mediaStore.getMeta(sourceId);
-    if (!sourceMeta) throw Object.assign(new Error('找不到成片文件'), { code: 'NOT_FOUND' });
-
-    const safeRatio = ratio.replace(':', 'x');
-    const tempOut = join(mediaStore.mediaDirPath(), `ratio_${safeRatio}_${randomUUID().slice(0, 6)}.mp4`);
-    let savedVideo;
-    try {
-      await ffmpeg.transcodeAspectRatio({
-        videoPath: sourceMeta.filePath,
-        outputPath: tempOut,
-        ratio,
-        fitMode: cleanFit,
-      });
-      savedVideo = await mediaStore.saveFromLocalPath(tempOut, {
-        filename: `${project.productName || '带货成片'}_${safeRatio}.mp4`,
-        kind: 'video',
-        projectId: project.id,
-      });
-    } finally {
-      await unlink(tempOut).catch(() => {});
-    }
-
-    const exportItem = {
-      id: `ratio_${safeRatio}_${cleanFit}`,
-      ratio,
-      fitMode: cleanFit,
-      video: { id: savedVideo.id, url: savedVideo.url },
-      createdAt: new Date().toISOString(),
-    };
-    const updated = await store.updateProject(projectId, (cur) => {
-      const existing = Array.isArray(cur.ratioExports) ? cur.ratioExports : [];
-      const filtered = existing.filter((e) => !(e.ratio === ratio && e.fitMode === cleanFit));
-      return {
-        ...cur,
-        ratioExports: [exportItem, ...filtered],
-      };
-    });
-    emit('project.updated', { project: updated });
-    return { ok: true, project: updated, exportItem, ratioExport: exportItem };
-  }
-
-  /** v2.1：一键打包零依赖投放交付包 ZIP（成片 + A/B 变体 + 多画幅 + 封面 + SRT 字幕 + 发布文案） */
-  async function exportDeliveryBundle(projectId) {
-    const project = await store.getProject(projectId);
-    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
-
-    const entries = [];
-    const safeBase = String(project.productName || project.title || 'commerce-bundle')
-      .replace(/[\\/:*?"<>|\r\n]+/g, '_')
-      .trim()
-      .slice(0, 40) || 'commerce-bundle';
-
-    async function appendMedia(mediaId, zipPath) {
-      if (!mediaId) return false;
-      const meta = await mediaStore.getMeta(mediaId);
-      if (!meta?.filePath) return false;
-      try {
-        const data = await readFile(meta.filePath);
-        entries.push({ name: zipPath, data, compress: false });
-        return true;
-      } catch {
-        return false;
-      }
-    }
-
-    await appendMedia(project.outputVideo?.id, `01_主成片_${safeBase}.mp4`);
-    await appendMedia(project.outputThumbnail?.id, `02_封面卡_${safeBase}.jpg`);
-
-    for (const v of (project.abVariants || [])) {
-      const tag = String(v.variantTag || 'A').replace(/[^A-Za-z0-9_-]/g, '');
-      await appendMedia(v?.video?.id, `ab_variants/Hook_${tag}_${safeBase}.mp4`);
-      await appendMedia(v?.thumbnail?.id, `ab_variants/Hook_${tag}_封面.jpg`);
-    }
-
-    for (const r of (project.ratioExports || [])) {
-      const tag = String(r.ratio || '1:1').replace(':', 'x');
-      await appendMedia(r?.video?.id, `ratio_exports/${safeBase}_${tag}_${r.fitMode || 'blur_pad'}.mp4`);
-    }
-
-    const cues = buildSubtitleCues(project, { totalDuration: Number(project.duration) || 8 });
-    const srtText = generateSrtDocument(cues);
-    if (srtText) {
-      entries.push({ name: 'subtitles.srt', data: srtText, compress: true });
-    }
-
-    const copyText = buildPublishCopyText(project);
-    entries.push({ name: 'publish-copy.txt', data: copyText, compress: true });
-
-    const manifest = {
-      schemaVersion: 1,
-      exportedAt: new Date().toISOString(),
-      projectId: project.id,
-      title: project.title,
-      productName: project.productName,
-      targetPlatform: project.targetPlatform || 'douyin',
-      ratio: project.ratio || '9:16',
-      compliance: project.compliance || null,
-      files: entries.map((e) => e.name),
-    };
-    entries.push({ name: 'manifest.json', data: JSON.stringify(manifest, null, 2), compress: true });
-
-    const buffer = createZipBuffer(entries);
-    return {
-      filename: `${safeBase}_投放交付包.zip`,
-      buffer,
-      entryNames: entries.map((e) => e.name),
-    };
-  }
-
-  /** 对已生成成片手动或重新执行自动化质检并回写 project.qcReport。 */
-  async function runProjectQc(projectId) {
-    const project = await store.getProject(projectId);
-    if (!project) {
-      const err = new Error('未找到对应的带货项目');
-      err.status = 404;
-      throw err;
-    }
-    if (!project.outputVideo?.id) {
-      const err = new Error('当前项目尚未生成成片，无法执行质检');
-      err.status = 400;
-      throw err;
-    }
-    const meta = await mediaStore.getMeta(project.outputVideo.id);
-    if (!meta?.filePath) {
-      const err = new Error('未找到成片本地文件，请重新生成成片后再质检');
-      err.status = 404;
-      throw err;
-    }
-    const qcReport = await runVideoQc({ videoPath: meta.filePath, project, ffmpeg });
-    const updated = await store.updateProject(projectId, (cur) => ({
-      ...cur,
-      qcReport,
-    }));
-    emit('project.updated', { project: updated });
-    return { project: updated, qcReport };
-  }
+  const deliveryHandlers = createDeliveryHandlers({
+    context,
+    store,
+    mediaStore,
+    matrix,
+    ffmpeg,
+    loadScenes,
+    updateScript,
+    updateJobProgress,
+    synthesizeProjectAudio,
+    preparePostProductionAss,
+    renderProjectThumbnail,
+    assembleShotsToVideo,
+    finalizeJobWithVideo,
+    finalizeAssembledJob,
+    withProjectStartLock,
+    emit,
+  });
 
   return {
     loadScenes,
@@ -3167,7 +2348,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     subscribeSse,
     emit,
     createProject,
-    deleteProject,
+    deleteProject: assetHandlers.deleteProject,
     analyzeProduct,
     applyCreativePitch,
     analyzeReferenceVideo,
@@ -3180,16 +2361,17 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     reassembleMultiShot,
     reorderShots,
     trimShot,
-    generateAbHookVariants,
-    listAssets,
-    saveAsset,
-    deleteAsset,
-    applyAssetToProject,
-    previewVoiceover,
-    rerenderPostProduction,
-    transcodeProjectRatio,
-    exportDeliveryBundle,
-    runProjectQc,
+    attachRealClipToShot,
+    generateAbHookVariants: deliveryHandlers.generateAbHookVariants,
+    listAssets: assetHandlers.listAssets,
+    saveAsset: assetHandlers.saveAsset,
+    deleteAsset: assetHandlers.deleteAsset,
+    applyAssetToProject: assetHandlers.applyAssetToProject,
+    previewVoiceover: deliveryHandlers.previewVoiceover,
+    rerenderPostProduction: deliveryHandlers.rerenderPostProduction,
+    transcodeProjectRatio: deliveryHandlers.transcodeProjectRatio,
+    exportDeliveryBundle: deliveryHandlers.exportDeliveryBundle,
+    runProjectQc: deliveryHandlers.runProjectQc,
     pollPendingJobsOnce,
     restore,
     dispose,
