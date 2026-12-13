@@ -602,6 +602,7 @@ export const MCP_TOOLS = [
           description: '目标主发平台，默认 douyin',
         },
         ratio: { type: 'string', description: '画幅比例，默认 9:16' },
+        duration: { type: 'number', description: '可选：单镜目标时长（秒）' },
         productionMode: { type: 'string', enum: ['single', 'multi_shot'], description: '单镜或完整多镜模式' },
         ipAvatarAssetId: { type: 'string', description: '可选：绑定的数字人 IP（model）资产 ID' },
         brandAssetId: { type: 'string', description: '可选：套用的品牌规范（brand）资产 ID' },
