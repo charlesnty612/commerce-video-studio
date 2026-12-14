@@ -108,6 +108,8 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
         if (inp.ipAvatar) {
           addId(inp.ipAvatar.avatarMedia?.id);
           addId(inp.ipAvatar.secondaryPoseMedia?.id);
+          addId(inp.ipAvatar.voiceSampleMedia?.id);
+          for (const sp of (inp.ipAvatar.sourcePhotos || [])) addId(sp?.id);
           addPosePackIds(inp.ipAvatar.posePack);
         }
       }
@@ -115,21 +117,38 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
     return protectedIds;
   }
 
-  async function cloneMediaItem(item, ownerTag) {
+  async function cloneMediaItem(item, ownerTag, cloneCache = null) {
     if (!item || typeof item !== 'object' || !item.id) return item ?? null;
+    if (cloneCache?.has(item.id)) {
+      const cached = cloneCache.get(item.id);
+      return cached ? { ...item, ...cached } : item;
+    }
     const cloned = await mediaStore.cloneMedia(item.id, { projectId: ownerTag });
+    if (cloneCache && cloned) cloneCache.set(item.id, cloned);
     return cloned ? { ...item, ...cloned } : item;
   }
 
-  async function clonePosePack(rawPosePack, ownerTag) {
+  async function clonePosePack(rawPosePack, ownerTag, cloneCache = null) {
     if (!rawPosePack || typeof rawPosePack !== 'object') return {};
     const out = {};
     for (const [poseKey, media] of Object.entries(rawPosePack)) {
       if (media && typeof media === 'object' && media.id) {
-        out[poseKey] = await cloneMediaItem(media, ownerTag);
+        out[poseKey] = await cloneMediaItem(media, ownerTag, cloneCache);
       }
     }
     return out;
+  }
+
+  async function validateAndCloneMedia(item, ownerTag, expectedKind, label, cloneCache = null) {
+    if (item === null) return null;
+    if (!item || typeof item !== 'object' || !String(item.id || '').trim()) {
+      throw Object.assign(new Error(`${label} 必须包含有效的媒体 id`), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
+    const meta = await mediaStore.getMeta(item.id);
+    if (!meta || (expectedKind && meta.kind !== expectedKind)) {
+      throw Object.assign(new Error(`${label} 媒体不存在或类型不匹配`), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
+    return cloneMediaItem({ ...item, id: meta.id }, ownerTag, cloneCache);
   }
 
   async function deleteProject(projectId) {
@@ -180,13 +199,15 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
       const rawVoiceSample = input.voiceSampleMedia ?? srcIp?.voiceSampleMedia ?? null;
       const rawSourcePhotos = Array.isArray(input.sourcePhotos) ? input.sourcePhotos : (srcIp?.sourcePhotos || []);
       const rawPosePack = input.posePack ?? srcIp?.posePack ?? null;
-      const [clonedAvatar, clonedSecondary, clonedVoiceSample, clonedSourcePhotos, clonedPosePack] = await Promise.all([
-        rawAvatar ? cloneMediaItem(rawAvatar, assetOwner) : null,
-        rawSecondary ? cloneMediaItem(rawSecondary, assetOwner) : null,
-        rawVoiceSample ? cloneMediaItem(rawVoiceSample, assetOwner) : null,
-        Promise.all(rawSourcePhotos.slice(0, 4).map((m) => cloneMediaItem(m, assetOwner))),
-        clonePosePack(rawPosePack, assetOwner),
-      ]);
+      const cloneCache = new Map();
+      const clonedAvatar = rawAvatar ? await cloneMediaItem(rawAvatar, assetOwner, cloneCache) : null;
+      const clonedSecondary = rawSecondary ? await cloneMediaItem(rawSecondary, assetOwner, cloneCache) : null;
+      const clonedVoiceSample = rawVoiceSample ? await cloneMediaItem(rawVoiceSample, assetOwner, cloneCache) : null;
+      const clonedSourcePhotos = [];
+      for (const m of rawSourcePhotos.slice(0, 4)) {
+        clonedSourcePhotos.push(await cloneMediaItem(m, assetOwner, cloneCache));
+      }
+      const clonedPosePack = await clonePosePack(rawPosePack, assetOwner, cloneCache);
       const normalized = normalizeIpAvatar({
         assetId: id,
         name: String(input.name || defaultName).trim(),
@@ -239,12 +260,19 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
   /**
    * v2.8 独立更新资产（支持数字人 IP 改名、口头禅、人设、音色、风格、多机位定妆包更新）。
    */
-  async function updateAsset(assetId, patch = {}) {
+  async function updateAsset(assetId, patch = {}, options = {}) {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      throw Object.assign(new Error('更新参数必须为对象'), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
     const existing = await store.getAsset(assetId);
     if (!existing) {
       throw Object.assign(new Error('资产不存在'), { code: 'NOT_FOUND', status: 404 });
     }
+    if (options.expectedType && existing.type !== options.expectedType) {
+      throw Object.assign(new Error(`仅支持更新 ${options.expectedType} 类型资产`), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
     const assetOwner = `asset:${existing.id}`;
+    const cloneCache = new Map();
     const nextName = patch.name !== undefined && String(patch.name).trim()
       ? String(patch.name).trim()
       : existing.name;
@@ -252,29 +280,47 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
     let nextPayload = { ...prev };
 
     if (existing.type === 'model') {
-      const mergedPosePack = patch.posePack && typeof patch.posePack === 'object'
-        ? { ...(prev.posePack || {}), ...(await clonePosePack(patch.posePack, assetOwner)) }
-        : prev.posePack;
+      let mergedPosePack = prev.posePack;
+      if (patch.posePack !== undefined) {
+        if (patch.posePack === null) {
+          mergedPosePack = {};
+        } else if (typeof patch.posePack === 'object' && !Array.isArray(patch.posePack)) {
+          const validatedPack = {};
+          for (const [poseKey, media] of Object.entries(patch.posePack)) {
+            if (media !== null && media !== undefined) {
+              validatedPack[poseKey] = await validateAndCloneMedia(media, assetOwner, 'image', `posePack.${poseKey}`, cloneCache);
+            }
+          }
+          mergedPosePack = { ...(prev.posePack || {}), ...validatedPack };
+        } else {
+          throw Object.assign(new Error('posePack 必须为对象'), { code: 'INVALID_ARGUMENTS', status: 400 });
+        }
+      }
       const nextAvatar = patch.avatarMedia !== undefined
-        ? (patch.avatarMedia ? await cloneMediaItem(patch.avatarMedia, assetOwner) : null)
+        ? await validateAndCloneMedia(patch.avatarMedia, assetOwner, 'image', 'avatarMedia', cloneCache)
         : prev.avatarMedia;
       const nextSecondary = patch.secondaryPoseMedia !== undefined
-        ? (patch.secondaryPoseMedia ? await cloneMediaItem(patch.secondaryPoseMedia, assetOwner) : null)
+        ? await validateAndCloneMedia(patch.secondaryPoseMedia, assetOwner, 'image', 'secondaryPoseMedia', cloneCache)
         : prev.secondaryPoseMedia;
       const nextVoiceSample = patch.voiceSampleMedia !== undefined
-        ? (patch.voiceSampleMedia ? await cloneMediaItem(patch.voiceSampleMedia, assetOwner) : null)
+        ? await validateAndCloneMedia(patch.voiceSampleMedia, assetOwner, 'audio', 'voiceSampleMedia', cloneCache)
         : prev.voiceSampleMedia;
+
+      const styleIdOverride = String(patch.styleId || '').trim();
+      const voiceIdOverride = String(patch.voiceId || '').trim();
+      const voiceEmotionOverride = String(patch.voiceEmotion || '').trim();
 
       const normalized = normalizeIpAvatar({
         ...prev,
+        lockFrame: nextAvatar,
         assetId: existing.id,
         name: nextName,
-        styleId: patch.styleId ?? prev.styleId ?? 'studio_founder',
+        styleId: styleIdOverride || prev.styleId || 'studio_founder',
         personaNotes: patch.personaNotes !== undefined ? patch.personaNotes : prev.personaNotes,
         appearanceNotes: patch.appearanceNotes !== undefined ? patch.appearanceNotes : prev.appearanceNotes,
         catchphrases: patch.catchphrases !== undefined ? patch.catchphrases : prev.catchphrases,
-        voiceId: patch.voiceId ?? prev.voiceId ?? 'male-qn-qingse',
-        voiceEmotion: patch.voiceEmotion ?? prev.voiceEmotion ?? 'happy',
+        voiceId: voiceIdOverride || prev.voiceId || 'male-qn-qingse',
+        voiceEmotion: voiceEmotionOverride || prev.voiceEmotion || 'happy',
         avatarMedia: nextAvatar,
         secondaryPoseMedia: nextSecondary,
         posePack: mergedPosePack,
@@ -284,7 +330,9 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
       nextPayload = {
         ...prev,
         ...normalized,
-        style: String(patch.style ?? normalized.styleLabel ?? prev.style ?? '真实种草').trim(),
+        style: patch.style !== undefined && String(patch.style).trim()
+          ? String(patch.style).trim()
+          : (styleIdOverride ? normalized.styleLabel : (prev.style || normalized.styleLabel || '真实种草')),
         lockFrame: normalized.avatarMedia,
         isDigitalHuman: patch.isDigitalHuman !== undefined ? Boolean(patch.isDigitalHuman) : prev.isDigitalHuman,
       };
@@ -296,10 +344,33 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
         ...(patch.targetAudience !== undefined ? { targetAudience: String(patch.targetAudience).trim() } : {}),
       };
     } else if (existing.type === 'brand') {
+      let nextPost = prev.postProduction;
+      if (patch.postProduction && typeof patch.postProduction === 'object' && !Array.isArray(patch.postProduction)) {
+        const mergedPost = normalizePostProduction({ ...(prev.postProduction || {}), ...patch.postProduction });
+        if (patch.postProduction.customBgmMedia !== undefined) {
+          mergedPost.customBgmMedia = await validateAndCloneMedia(
+            patch.postProduction.customBgmMedia,
+            assetOwner,
+            'audio',
+            'postProduction.customBgmMedia',
+            cloneCache,
+          );
+        }
+        if (patch.postProduction.watermarkMedia !== undefined) {
+          mergedPost.watermarkMedia = await validateAndCloneMedia(
+            patch.postProduction.watermarkMedia,
+            assetOwner,
+            'image',
+            'postProduction.watermarkMedia',
+            cloneCache,
+          );
+        }
+        nextPost = mergedPost;
+      }
       nextPayload = {
         ...prev,
         ...(patch.targetPlatform ? { targetPlatform: normalizePlatform(patch.targetPlatform) } : {}),
-        ...(patch.postProduction ? { postProduction: normalizePostProduction({ ...(prev.postProduction || {}), ...patch.postProduction }) } : {}),
+        ...(nextPost !== prev.postProduction ? { postProduction: nextPost } : {}),
         ...(Array.isArray(patch.hashtags) ? { hashtags: patch.hashtags } : {}),
       };
     }

@@ -74,8 +74,10 @@ export async function startNewProject(payload = {}) {
     state.tab = 'workspace';
     state.step = payload.presetId ? 2 : 1;
     render();
+    return data.project;
   } catch (err) {
     toast(err.message, 'error');
+    return null;
   }
 }
 
