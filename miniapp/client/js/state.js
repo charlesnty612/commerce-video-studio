@@ -22,6 +22,7 @@ export const state = {
   batchCsvDraft: '',
   storageStats: null,
   analyticsSummary: null,
+  carouselTheme: 'warm',
   platformCopyTab: 'douyin',
   platformCopyCache: {},
   projectPrefs: {}, // 本地已确认、但后端可能尚未落库的字段（productionMode / workflowChoice / selectedPitchId 等）

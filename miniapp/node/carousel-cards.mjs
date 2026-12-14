@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { detectCjkFont } from './post-production.mjs';
 
 /**
  * v2.9 零积分小红书 3:4 图文轮播卡生成引擎。
@@ -64,7 +65,7 @@ function wrapChineseLine(text, maxChars = 15, maxLines = 3) {
     lines.push(clean.slice(cursor, cursor + maxChars));
     cursor += maxChars;
   }
-  return lines.join('\\N');
+  return lines.join('\n');
 }
 
 function normalizePoints(project) {
@@ -81,9 +82,10 @@ export function buildCarouselCardPlans(project, { count = 4 } = {}) {
   const productName = cleanLine(project?.productName || project?.title || '精选好物', 24);
   const points = normalizePoints(project);
   const hooks = Array.isArray(project?.hooks) ? project.hooks : [];
+  const rawHook = String(hooks[Number(project?.selectedHookIndex) || 0] || hooks[0] || project?.shots?.[0]?.voiceover || `${productName}真实实测分享`);
   const mainHook = cleanLine(
-    (hooks[Number(project?.selectedHookIndex) || 0] || hooks[0] || project?.shots?.[0]?.voiceover || `${productName}真实实测分享`)
-      .replace(/^[^：:]{1,12}[：:]\s*"?|"?$/g, ''),
+    rawHook
+      .replace(/^[^\d：:\s]{1,12}[：:]\s*[“"']?|[”"']?$/g, ''),
     40,
   );
   const priceTag = cleanLine(project?.postProduction?.priceTag || '', 20);
@@ -140,8 +142,9 @@ export function buildCarouselCardPlans(project, { count = 4 } = {}) {
   return allPlans.slice(0, cardCount);
 }
 
-function buildCarouselCardAss(plan, theme) {
+export function buildCarouselCardAss(plan, theme) {
   const { width, height } = CAROUSEL_CARD_DIMENSIONS;
+  const fontName = detectCjkFont().name || 'Sans';
   const badgeText = escapeAssText(plan.badge);
   const titleText = escapeAssText(wrapChineseLine(plan.title, 11, 2));
   const subtitleText = escapeAssText(wrapChineseLine(plan.subtitle, 16, 2));
@@ -160,13 +163,14 @@ function buildCarouselCardAss(plan, theme) {
     `PlayResX: ${width}`,
     `PlayResY: ${height}`,
     'WrapStyle: 2',
+    'ScaledBorderAndShadow: yes',
     '',
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-    `Style: Badge,Noto Sans CJK SC,34,${theme.accentAss},&H00FFFFFF,${outlineColor},${theme.pillBackAss},1,0,0,0,100,100,1,0,3,8,0,7,64,64,72,1`,
-    `Style: Title,Noto Sans CJK SC,66,${theme.titleAss},&H00FFFFFF,${outlineColor},&H60000000,1,0,0,0,100,100,1,0,1,${outlineSize},2,7,64,64,170,1`,
-    `Style: Sub,Noto Sans CJK SC,40,${theme.accentAss},&H00FFFFFF,${outlineColor},&H60000000,1,0,0,0,100,100,0,0,1,${outlineSize},1,7,64,64,370,1`,
-    `Style: Body,Noto Sans CJK SC,36,${theme.bodyAss},&H00FFFFFF,${outlineColor},${theme.pillBackAss},0,0,0,0,100,100,0,0,3,12,0,1,64,64,110,1`,
+    `Style: Badge,${fontName},34,${theme.accentAss},&H00FFFFFF,${outlineColor},${theme.pillBackAss},1,0,0,0,100,100,1,0,3,8,0,7,64,64,72,1`,
+    `Style: Title,${fontName},66,${theme.titleAss},&H00FFFFFF,${outlineColor},&H60000000,1,0,0,0,100,100,1,0,1,${outlineSize},2,7,64,64,170,1`,
+    `Style: Sub,${fontName},40,${theme.accentAss},&H00FFFFFF,${outlineColor},&H60000000,1,0,0,0,100,100,0,0,1,${outlineSize},1,7,64,64,370,1`,
+    `Style: Body,${fontName},36,${theme.bodyAss},&H00FFFFFF,${outlineColor},${theme.pillBackAss},0,0,0,0,100,100,0,0,3,12,0,1,64,64,110,1`,
     '',
     '[Events]',
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
@@ -210,13 +214,27 @@ export async function generateCarouselCardsForProject({
   if (!project) {
     throw Object.assign(new Error('项目不存在，无法生成图文轮播卡'), { code: 'NOT_FOUND', status: 404 });
   }
+  if (theme !== undefined && !CAROUSEL_THEMES[theme]) {
+    throw Object.assign(new Error(`不支持的轮播卡配色主题：${theme}（仅支持 warm / minimal / dark）`), {
+      code: 'INVALID_ARGUMENTS',
+      status: 400,
+    });
+  }
+  const numericCount = count !== undefined ? Number(count) : 4;
+  if (!Number.isInteger(numericCount) || (numericCount !== 3 && numericCount !== 4)) {
+    throw Object.assign(new Error('轮播卡张数 count 仅支持整数 3 或 4'), {
+      code: 'INVALID_ARGUMENTS',
+      status: 400,
+    });
+  }
+
   const ffStatus = await ffmpeg.checkAvailable();
   if (!ffStatus.available) {
     throw Object.assign(new Error('本机未检测到 ffmpeg，无法渲染 3:4 图文轮播卡'), { code: 'INVALID_ARGUMENTS', status: 400 });
   }
 
   const themeCfg = CAROUSEL_THEMES[theme] ?? CAROUSEL_THEMES.warm;
-  const plans = buildCarouselCardPlans(project, { count });
+  const plans = buildCarouselCardPlans(project, { count: numericCount });
   const bgPaths = await resolveCandidateBgPaths(project, mediaStore);
   const safeBase = cleanLine(project.productName || project.title || '带货好物', 24).replace(/[\\/:*?"<>|]/g, '_') || '带货好物';
 

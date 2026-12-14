@@ -45,7 +45,9 @@ function normalizeHashtags(list, prefix = '#') {
   const seen = new Set();
   const out = [];
   for (const item of list) {
-    const clean = cleanStr(item, 28).replace(/^#+/, '').replace(/\s+/g, '');
+    const clean = cleanStr(item, 28)
+      .replace(/^#+/, '')
+      .replace(/[^\p{L}\p{N}_]/gu, '');
     if (!clean) continue;
     const key = clean.toLowerCase();
     if (seen.has(key)) continue;
@@ -59,8 +61,8 @@ function normalizeHashtags(list, prefix = '#') {
 function extractMainHook(project) {
   const idx = Number(project?.selectedHookIndex) || 0;
   const hooks = Array.isArray(project?.hooks) ? project.hooks : [];
-  const raw = hooks[idx] || hooks[0] || project?.shots?.[0]?.voiceover || '';
-  return cleanStr(raw.replace(/^[^：:]{1,12}[：:]\s*"?|"?$/g, ''), 90);
+  const raw = String(hooks[idx] ?? hooks[0] ?? project?.shots?.[0]?.voiceover ?? '');
+  return cleanStr(raw.replace(/^[^\d：:\s]{1,12}[：:]\s*[“"']?|[”"']?$/g, ''), 90);
 }
 
 function extractVoiceoverSummary(project) {
@@ -110,8 +112,8 @@ function buildDouyinCopy(project, { productName, points, hook, audience, voiceov
 
 function buildXiaohongshuCopy(project, { productName, points, hook, audience, baseTags, priceTag }) {
   const title = cleanStr(
-    `挖到宝了✨${productName}真实体验｜${points[0] || '用完直接回购'}${priceTag ? `(${priceTag})` : ''}`,
-    40,
+    `挖到宝✨${productName}｜${points[0] || '用完回购'}${priceTag ? `(${priceTag})` : ''}`,
+    20,
   );
   const leadHook = hook || `本来只是抱着试试看的心态入手了${productName}，结果连用一周真香了！`;
   const bulletLines = (points.length ? points : ['质感在线、细节做工扎实', '日常高频使用顺手不闲置', '性价比高、新手闭眼入'])
@@ -119,12 +121,11 @@ function buildXiaohongshuCopy(project, { productName, points, hook, audience, ba
     .map((pt, i) => `${['1️⃣', '2️⃣', '3️⃣', '4️⃣'][i] || '•'} ${pt}`);
   const bodyLines = [
     leadHook,
-    '',
     '📝 实测下来最打动我的几个点：',
     ...bulletLines,
-    audience ? `\n👩🏻‍💻 适合人群：${audience}` : '',
+    audience ? `👩🏻‍💻 适合人群：${audience}` : '',
     priceTag ? `💰 入手参考：${priceTag}` : '',
-  ].filter((line) => line !== '');
+  ].filter(Boolean);
   const hashtags = normalizeHashtags([
     ...(baseTags || []),
     productName,
@@ -181,24 +182,30 @@ function buildChannelsCopy(project, { productName, points, hook, audience, baseT
   };
 }
 
-function buildTikTokCopy(project, { productName, points, hook, priceTag }) {
+function buildTikTokCopy(project, { productName, priceTag }) {
   const localizedEn = (project?.localizedExports || []).find((x) => x.lang === 'en');
+  const enProductName = cleanStr(
+    localizedEn?.productName || (!/[\u4e00-\u9fff]/.test(productName) ? productName : 'this everyday essential'),
+    60,
+  );
   const enTitle = cleanStr(
-    localizedEn?.publishCopy?.title || `Why everyone is switching to ${productName} ${priceTag ? `(${priceTag})` : ''}`.trim(),
+    localizedEn?.publishCopy?.title || `Why everyone is switching to ${enProductName}`,
     90,
   );
   const enHook = cleanStr(
-    localizedEn?.shots?.[0]?.voiceover || `Stop scrolling if you're still looking for a better ${productName}!`,
+    localizedEn?.shots?.[0]?.voiceover || `Stop scrolling if you're still looking for a better ${enProductName}!`,
     100,
   );
-  const bullets = (points.length ? points : ['Clean design & everyday comfort', 'Built for real daily use'])
-    .slice(0, 3)
-    .map((p) => `• ${p}`);
-  const bodyLines = [
-    enHook,
-    ...bullets,
-    hook ? `Original Hook: ${hook}` : '',
-  ].filter(Boolean);
+  const enShotBullets = (Array.isArray(localizedEn?.shots) ? localizedEn.shots : [])
+    .slice(1, 4)
+    .map((s) => cleanStr(s?.onScreenText || s?.voiceover, 90))
+    .filter(Boolean);
+  const bullets = (enShotBullets.length ? enShotBullets : [
+    'Clean design & everyday comfort',
+    'Built for real daily use without compromise',
+    priceTag && !/[\u4e00-\u9fff¥￥]/.test(priceTag) ? `Limited offer: ${priceTag}` : 'Check the yellow basket for today’s bundle',
+  ]).slice(0, 3).map((p) => `• ${p}`);
+  const bodyLines = [enHook, ...bullets].filter(Boolean);
   const hashtags = normalizeHashtags([
     ...(localizedEn?.publishCopy?.hashtags || []),
     'TikTokMadeMeBuyIt',
@@ -219,6 +226,7 @@ function buildTikTokCopy(project, { productName, points, hook, priceTag }) {
     body,
     hashtags,
     cta,
+    needsLocalization: !localizedEn,
     complianceHint: PLATFORM_COPY_SPECS.tiktok.complianceHint,
     fullText: `${enTitle}\n\n${body}\n\n${cta}\n${hashtags.join(' ')}`,
   };
