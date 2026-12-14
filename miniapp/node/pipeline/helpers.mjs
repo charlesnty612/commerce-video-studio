@@ -38,6 +38,13 @@ export function extractJsonObject(text) {
 
 export function buildCombinedScriptText(project) {
   const parts = [];
+  if (Array.isArray(project.sellingPoints)) {
+    for (const pt of project.sellingPoints) {
+      if (pt) parts.push(String(pt));
+    }
+  } else if (project.sellingPoints) {
+    parts.push(String(project.sellingPoints));
+  }
   const selectedHook = project.hooks?.[project.selectedHookIndex ?? 0] ?? '';
   if (selectedHook) parts.push(selectedHook);
   for (const shot of project.shots ?? []) {
@@ -45,6 +52,7 @@ export function buildCombinedScriptText(project) {
     if (shot.onScreenText) parts.push(shot.onScreenText);
   }
   if (project.publishCopy?.title) parts.push(project.publishCopy.title);
+  if (project.publishCopy?.cta) parts.push(project.publishCopy.cta);
   return parts.join('\n');
 }
 

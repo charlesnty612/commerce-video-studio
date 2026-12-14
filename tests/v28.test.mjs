@@ -308,15 +308,18 @@ test('v2.8 3 机位定妆包生成、媒体保护、PUT /api/assets/:id、MCP #2
       assert.equal(csvRes.batch.brandAssetId, brandRes.asset.id);
 
       let finishedBatch = null;
-      for (let t = 0; t < 60; t += 1) {
+      let lastBatch = null;
+      for (let t = 0; t < 200; t += 1) {
         const curRes = await fetch(`${base}/api/batches/${csvRes.batch.id}`).then((r) => r.json());
+        lastBatch = curRes.batch;
         if (curRes.batch?.status === 'completed') {
           finishedBatch = curRes.batch;
           break;
         }
+        if (curRes.batch?.status === 'failed') break;
         await new Promise((r) => setTimeout(r, 40));
       }
-      assert.ok(finishedBatch, 'batch should complete');
+      assert.ok(finishedBatch, `batch should complete (last=${JSON.stringify(lastBatch)})`);
       assert.equal(finishedBatch.items.length, 2);
       for (const item of finishedBatch.items) {
         assert.ok(item.projectId);

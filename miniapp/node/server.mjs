@@ -548,6 +548,12 @@ export async function start(context) {
       return sendJson(res, 200, result);
     }
 
+    if (path === '/api/autopilot/campaign' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = await pipeline.runAutopilotCampaign(body ?? {});
+      return sendJson(res, 200, result);
+    }
+
     if (path === '/api/analytics/summary' && req.method === 'GET') {
       const result = await pipeline.getAnalyticsSummary();
       return sendJson(res, 200, result);
