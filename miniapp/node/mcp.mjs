@@ -574,7 +574,7 @@ export const MCP_TOOLS = [
       additionalProperties: false,
       properties: {
         projectId: { type: 'string', description: '项目 ID' },
-        count: { type: 'number', description: '卡片张数（3-4，默认 4）' },
+        count: { type: 'integer', enum: [3, 4], description: '卡片张数（3-4，默认 4）' },
         theme: { type: 'string', enum: ['warm', 'minimal', 'dark'], description: '卡片配色主题：warm 暖橙种草 / minimal 极简白卡 / dark 暗夜高级' },
       },
       required: ['projectId'],
@@ -963,7 +963,7 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
       }
       if (toolName === 'commerce_update_ip_avatar') {
         const { assetId, ...patch } = args ?? {};
-        const asset = await pipeline.updateAsset(assetId, patch);
+        const asset = await pipeline.updateAsset(assetId, patch, { expectedType: 'model' });
         return jsonRpcResult(res, id, toolSuccess({
           asset,
           note: `已更新数字人 IP 档案「${asset.name}」（${asset.id}）。`,

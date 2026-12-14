@@ -181,11 +181,12 @@ export function buildWinnerClonePayload(project, { variantTag = '' } = {}) {
 export function summarizeAnalytics(projects = [], scenes = []) {
   const list = Array.isArray(projects) ? projects : [];
   const sceneNameMap = new Map((Array.isArray(scenes) ? scenes : []).map((s) => [s.id, s.name || s.id]));
+  const safeNum = (val, max = 1e9) => clampNum(val, 0, max, 0);
 
   const tracked = list.filter((p) => {
     const m = p?.metrics;
     if (!m) return false;
-    return Number(m.impressions) > 0 || Number(m.retention3s) > 0 || Number(m.ctr) > 0 || Number(m.orders) > 0 || Number(m.score) > 0;
+    return safeNum(m.impressions) > 0 || safeNum(m.retention3s, 100) > 0 || safeNum(m.ctr, 100) > 0 || safeNum(m.orders) > 0 || safeNum(m.score, 100) > 0;
   });
 
   const totalProjects = list.length;
@@ -193,7 +194,9 @@ export function summarizeAnalytics(projects = [], scenes = []) {
   let totalImpressions = 0;
   let totalOrders = 0;
   let sumRet = 0;
+  let retCount = 0;
   let sumCtr = 0;
+  let ctrCount = 0;
   let sumScore = 0;
 
   const sceneMap = new Map();
@@ -210,7 +213,9 @@ export function summarizeAnalytics(projects = [], scenes = []) {
         totalOrders: 0,
         sumScore: 0,
         sumRet: 0,
+        retCount: 0,
         sumCtr: 0,
+        ctrCount: 0,
       });
     }
     sceneMap.get(sid).projectCount += 1;
@@ -230,15 +235,20 @@ export function summarizeAnalytics(projects = [], scenes = []) {
 
   for (const p of tracked) {
     const m = p.metrics;
-    const imp = Number(m.impressions) || 0;
-    const ord = Number(m.orders) || 0;
-    const ret = Number(m.retention3s) || 0;
-    const ctr = Number(m.ctr) || 0;
-    const sc = Number(m.score) || 0;
+    const imp = safeNum(m.impressions);
+    const ord = safeNum(m.orders);
+    const ret = safeNum(m.retention3s, 100);
+    const ctr = safeNum(m.ctr, 100);
+    const sc = safeNum(m.score, 100);
+    const hasTopFunnel = imp > 0 || ret > 0 || ctr > 0;
     totalImpressions += imp;
     totalOrders += ord;
-    sumRet += ret;
-    sumCtr += ctr;
+    if (hasTopFunnel) {
+      sumRet += ret;
+      retCount += 1;
+      sumCtr += ctr;
+      ctrCount += 1;
+    }
     sumScore += sc;
 
     const sRec = sceneMap.get(p.sceneId || 'template');
@@ -246,8 +256,12 @@ export function summarizeAnalytics(projects = [], scenes = []) {
       sRec.trackedCount += 1;
       sRec.totalOrders += ord;
       sRec.sumScore += sc;
-      sRec.sumRet += ret;
-      sRec.sumCtr += ctr;
+      if (hasTopFunnel) {
+        sRec.sumRet += ret;
+        sRec.retCount += 1;
+        sRec.sumCtr += ctr;
+        sRec.ctrCount += 1;
+      }
     }
     const pRec = platformMap.get(p.targetPlatform || 'douyin');
     if (pRec) {
@@ -257,8 +271,8 @@ export function summarizeAnalytics(projects = [], scenes = []) {
     }
   }
 
-  const avgRetention3s = trackedCount ? Number((sumRet / trackedCount).toFixed(2)) : 0;
-  const avgCtr = trackedCount ? Number((sumCtr / trackedCount).toFixed(2)) : 0;
+  const avgRetention3s = retCount ? Number((sumRet / retCount).toFixed(2)) : 0;
+  const avgCtr = ctrCount ? Number((sumCtr / ctrCount).toFixed(2)) : 0;
   const avgScore = trackedCount ? Math.round(sumScore / trackedCount) : 0;
 
   const leaderboard = tracked
@@ -269,16 +283,24 @@ export function summarizeAnalytics(projects = [], scenes = []) {
       sceneId: p.sceneId || 'template',
       sceneName: sceneNameMap.get(p.sceneId || 'template') || p.sceneId || 'template',
       targetPlatform: p.targetPlatform || 'douyin',
-      score: Number(p.metrics?.score) || 0,
-      impressions: Number(p.metrics?.impressions) || 0,
-      retention3s: Number(p.metrics?.retention3s) || 0,
-      ctr: Number(p.metrics?.ctr) || 0,
-      orders: Number(p.metrics?.orders) || 0,
+      score: safeNum(p.metrics?.score, 100),
+      impressions: safeNum(p.metrics?.impressions),
+      retention3s: safeNum(p.metrics?.retention3s, 100),
+      ctr: safeNum(p.metrics?.ctr, 100),
+      orders: safeNum(p.metrics?.orders),
       winningVariantTag: p.metrics?.winningVariantTag || null,
       updatedAt: p.metrics?.updatedAt || p.updatedAt || '',
     }))
     .sort((a, b) => (b.score - a.score) || (b.orders - a.orders) || (b.impressions - a.impressions))
     .slice(0, 8);
+
+  const sortBreakdown = (a, b) => (
+    ((b.trackedCount > 0 ? 1 : 0) - (a.trackedCount > 0 ? 1 : 0))
+    || (b.avgScore - a.avgScore)
+    || (b.totalOrders - a.totalOrders)
+    || (b.trackedCount - a.trackedCount)
+    || (b.projectCount - a.projectCount)
+  );
 
   const sceneBreakdown = [...sceneMap.values()]
     .map((s) => ({
@@ -287,11 +309,11 @@ export function summarizeAnalytics(projects = [], scenes = []) {
       projectCount: s.projectCount,
       trackedCount: s.trackedCount,
       avgScore: s.trackedCount ? Math.round(s.sumScore / s.trackedCount) : 0,
-      avgRetention3s: s.trackedCount ? Number((s.sumRet / s.trackedCount).toFixed(2)) : 0,
-      avgCtr: s.trackedCount ? Number((s.sumCtr / s.trackedCount).toFixed(2)) : 0,
+      avgRetention3s: s.retCount ? Number((s.sumRet / s.retCount).toFixed(2)) : 0,
+      avgCtr: s.ctrCount ? Number((s.sumCtr / s.ctrCount).toFixed(2)) : 0,
       totalOrders: s.totalOrders,
     }))
-    .sort((a, b) => (b.avgScore - a.avgScore) || (b.projectCount - a.projectCount));
+    .sort(sortBreakdown);
 
   const platformBreakdown = [...platformMap.values()]
     .map((x) => ({
@@ -301,7 +323,7 @@ export function summarizeAnalytics(projects = [], scenes = []) {
       avgScore: x.trackedCount ? Math.round(x.sumScore / x.trackedCount) : 0,
       totalOrders: x.totalOrders,
     }))
-    .sort((a, b) => (b.avgScore - a.avgScore) || (b.projectCount - a.projectCount));
+    .sort(sortBreakdown);
 
   const insights = [];
   if (!trackedCount) {

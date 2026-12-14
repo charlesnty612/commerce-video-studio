@@ -469,8 +469,8 @@ export async function start(context) {
       }
       if (action === 'carousel-cards') {
         const result = await pipeline.generateCarouselCards(projectId, {
-          count: body.count,
-          theme: body.theme,
+          count: body?.count,
+          theme: body?.theme,
         });
         return sendJson(res, 200, result);
       }

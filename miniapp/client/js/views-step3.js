@@ -216,9 +216,11 @@ function carouselCardsCardHtml(proj) {
       <div class="section-sub" style="margin-bottom:10px;">复用商品图、封面与卖点脚本，本地 FFmpeg 秒级输出 900×1200（3:4）小红书高转化图文种草卡，并自动打入投放 ZIP 包。</div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:${cards.length ? '12px' : '0'};">
         <select class="select" id="carouselThemeSelect" style="max-width:160px;">
-          <option value="warm">暖橙种草</option>
-          <option value="minimal">极简白卡</option>
-          <option value="dark">暗夜高级</option>
+          ${[
+            { id: 'warm', label: '暖橙种草' },
+            { id: 'minimal', label: '极简白卡' },
+            { id: 'dark', label: '暗夜高级' },
+          ].map((opt) => `<option value="${opt.id}" ${(state.carouselTheme || 'warm') === opt.id ? 'selected' : ''}>${opt.label}</option>`).join('')}
         </select>
         <button class="btn btn-primary btn-sm" id="genCarouselCardsBtn" ${state.busyAction === 'carousel' ? 'disabled' : ''}>
           ${state.busyAction === 'carousel' ? '正在渲染 3:4 图文卡...' : '✨ 一键生成 4 张小红书图文卡'}
@@ -704,6 +706,8 @@ export function renderStep3(container, proj) {
         body: JSON.stringify({ targetLang }),
       });
       if (data?.project) upsertProject(data.project);
+      state.platformCopyCache = { ...(state.platformCopyCache || {}) };
+      delete state.platformCopyCache[proj.id];
       toast(`已生成 ${data?.localizedExport?.label || targetLang} 出海成片`);
     } catch (err) {
       toast(err.message, 'error');
@@ -731,6 +735,7 @@ export function renderStep3(container, proj) {
         body: JSON.stringify(body),
       });
       if (data?.project) upsertProject(data.project);
+      state.analyticsSummary = null;
       toast(`投流数据已保存（综合分 ${data?.metrics?.score ?? 0}）`);
     } catch (err) {
       toast(err.message, 'error');
@@ -765,9 +770,14 @@ export function renderStep3(container, proj) {
     }
   });
 
+  document.getElementById('carouselThemeSelect')?.addEventListener('change', (e) => {
+    state.carouselTheme = e.target.value || 'warm';
+  });
+
   document.getElementById('genCarouselCardsBtn')?.addEventListener('click', async () => {
     if (state.busyAction) return;
-    const theme = document.getElementById('carouselThemeSelect')?.value || 'warm';
+    const theme = document.getElementById('carouselThemeSelect')?.value || state.carouselTheme || 'warm';
+    state.carouselTheme = theme;
     state.busyAction = 'carousel';
     render();
     try {
@@ -788,12 +798,13 @@ export function renderStep3(container, proj) {
 
   document.getElementById('loadPlatformCopyBtn')?.addEventListener('click', async () => {
     if (state.busyAction) return;
+    const reqProjId = proj.id;
     state.busyAction = 'platform_copy';
     render();
     try {
-      const data = await apiFetch(`/api/projects/${proj.id}/platform-copy`);
+      const data = await apiFetch(`/api/projects/${reqProjId}/platform-copy`);
       if (data?.pack) {
-        state.platformCopyCache = { ...(state.platformCopyCache || {}), [proj.id]: data.pack };
+        state.platformCopyCache = { ...(state.platformCopyCache || {}), [reqProjId]: data.pack };
       }
       toast('已生成四平台差异化发布文案包！');
     } catch (err) {
@@ -808,23 +819,56 @@ export function renderStep3(container, proj) {
     btn.addEventListener('click', async () => {
       state.platformCopyTab = btn.dataset.platformCopyTab || 'douyin';
       if (!state.platformCopyCache?.[proj.id] && !state.busyAction) {
+        const reqProjId = proj.id;
+        state.busyAction = 'platform_copy';
+        render();
         try {
-          const data = await apiFetch(`/api/projects/${proj.id}/platform-copy`);
+          const data = await apiFetch(`/api/projects/${reqProjId}/platform-copy`);
           if (data?.pack) {
-            state.platformCopyCache = { ...(state.platformCopyCache || {}), [proj.id]: data.pack };
+            state.platformCopyCache = { ...(state.platformCopyCache || {}), [reqProjId]: data.pack };
           }
-        } catch {}
+        } catch (err) {
+          toast(err.message, 'error');
+        } finally {
+          state.busyAction = '';
+        }
       }
-      render();
+      if (state.currentProject?.id === proj.id) render();
     });
   });
+
+  async function copyToClipboard(text) {
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {}
+    }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch {}
+    document.body.removeChild(ta);
+    return ok;
+  }
 
   document.getElementById('copyActivePlatformBtn')?.addEventListener('click', async () => {
     const pack = state.platformCopyCache?.[proj.id];
     const item = pack?.platforms?.[state.platformCopyTab || 'douyin'];
     if (!item?.fullText) return toast('请先生成多平台文案包', 'error');
-    await navigator.clipboard?.writeText(item.fullText).catch(() => {});
-    toast(`已复制「${item.label}」平台发布文案！`);
+    const copied = await copyToClipboard(item.fullText);
+    if (copied) {
+      toast(`已复制「${item.label}」平台发布文案！`);
+    } else {
+      toast('自动复制失败，请手动选中文本复制', 'error');
+    }
   });
 
   document.getElementById('fallbackTokenBtn')?.addEventListener('click', () => triggerGenerate('token_plan'));

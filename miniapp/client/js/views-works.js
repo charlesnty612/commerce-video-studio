@@ -295,9 +295,9 @@ export function renderWorks(root) {
       state.busyAction = 'ip_launch';
       render();
       try {
-        await startNewProject({ sceneId: 'talking_head', tier: 'flagship_h3' });
-        if (state.currentProject?.id) {
-          const bound = await apiFetch(`/api/projects/${state.currentProject.id}/bind-ip-avatar`, {
+        const created = await startNewProject({ sceneId: 'talking_head', tier: 'flagship_h3' });
+        if (created?.id) {
+          const bound = await apiFetch(`/api/projects/${created.id}/bind-ip-avatar`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ assetId, applyAbRoll: true }),
@@ -319,7 +319,7 @@ export function renderWorks(root) {
   root.querySelectorAll('[data-del-ip-asset]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const assetId = btn.dataset.delIpAsset;
-      if (!assetId) return;
+      if (!assetId || state.busyAction) return;
       try {
         await apiFetch(`/api/assets/${assetId}`, { method: 'DELETE' });
         state.assets = (state.assets || []).filter((x) => x.id !== assetId);
@@ -430,8 +430,14 @@ export function renderWorks(root) {
   root.querySelectorAll('[data-del-proj]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       try {
-        await apiFetch(`/api/projects/${btn.dataset.delProj}`, { method: 'DELETE' });
-        state.projects = state.projects.filter((p) => p.id !== btn.dataset.delProj);
+        const delId = btn.dataset.delProj;
+        await apiFetch(`/api/projects/${delId}`, { method: 'DELETE' });
+        state.projects = state.projects.filter((p) => p.id !== delId);
+        state.analyticsSummary = null;
+        if (state.platformCopyCache?.[delId]) {
+          state.platformCopyCache = { ...state.platformCopyCache };
+          delete state.platformCopyCache[delId];
+        }
         updateWorksBadge();
         toast('已删除作品');
         render();

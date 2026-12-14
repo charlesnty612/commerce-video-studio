@@ -303,8 +303,15 @@ export function createBatchManager({ store, pipeline, emit }) {
     const brandAssetId = String(input.brandAssetId || '').trim() || null;
     if (ipAvatarAssetId && typeof store.getAsset === 'function') {
       const ipAsset = await store.getAsset(ipAvatarAssetId);
-      if (!ipAsset || ipAsset.type !== 'model') {
-        throw Object.assign(new Error('指定的数字人 IP 资产不存在或类型不是 model'), {
+      const ipPayload = ipAsset?.payload || {};
+      const hasIpMedia = Boolean(
+        ipPayload.avatarMedia?.id
+        || ipPayload.posePack?.talking_head?.id
+        || ipPayload.posePack?.holding_product?.id
+        || ipPayload.posePack?.side_interact?.id,
+      );
+      if (!ipAsset || ipAsset.type !== 'model' || ipPayload.isDigitalHuman === false || !hasIpMedia) {
+        throw Object.assign(new Error('指定的数字人 IP 资产不存在或缺少数字人定妆照'), {
           code: 'INVALID_ARGUMENTS',
           status: 400,
         });

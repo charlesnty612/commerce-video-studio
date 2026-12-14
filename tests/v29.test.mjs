@@ -4,9 +4,10 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 
-import { buildCarouselCardPlans } from '../miniapp/node/carousel-cards.mjs';
+import { CAROUSEL_THEMES, buildCarouselCardAss, buildCarouselCardPlans } from '../miniapp/node/carousel-cards.mjs';
 import { summarizeAnalytics } from '../miniapp/node/metrics.mjs';
 import { buildMultiPlatformCopyPack, formatMultiPlatformCopyText } from '../miniapp/node/platform-copy.mjs';
+import { detectCjkFont } from '../miniapp/node/post-production.mjs';
 import { start } from '../miniapp/node/server.mjs';
 
 function makeDummyPngBuffer() {
@@ -218,8 +219,72 @@ test('v2.9 E2E: platform copy API, 3:4 carousel cards, GC protection, ZIP bundle
     assert.equal(mcpListRes.status, 200);
     const mcpList = await mcpListRes.json();
     const tools = mcpList.result?.tools || [];
-    assert.ok(tools.length >= 28, `Expected >= 28 MCP tools, got ${tools.length}`);
+    assert.equal(tools.length >= 28, true, `Expected >= 28 MCP tools in v2.9+, got ${tools.length}`);
     assert.ok(tools.some((t) => t.name === 'commerce_generate_carousel_cards'));
+
+    // Invalid theme / count validation (HTTP 400)
+    const badThemeRes = await fetch(`${base}/api/projects/${project.id}/carousel-cards`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ theme: 'neon', count: 4 }),
+    });
+    assert.equal(badThemeRes.status, 400);
+    const badCountRes = await fetch(`${base}/api/projects/${project.id}/carousel-cards`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ theme: 'warm', count: 3.5 }),
+    });
+    assert.equal(badCountRes.status, 400);
+
+    // buildCarouselCardAss unit assertions (no double-escaped \\N, uses detectCjkFont)
+    const sampleAss = buildCarouselCardAss(
+      {
+        index: 1,
+        badge: '01 / 封面',
+        title: '超长防晒衣测试标题超过十一个字{花括号}',
+        subtitle: '这是一条非常长一定会自动换行的副标题文案测试',
+        bodyLines: ['这是一条超过十八个字会自动折行的卖点正文内容测试'],
+      },
+      CAROUSEL_THEMES.warm,
+    );
+    assert.ok(!sampleAss.includes('\\\\N'), 'ASS must not double-escape \\N');
+    assert.ok(sampleAss.includes('\\N'), 'Wrapped lines should emit single \\N');
+    assert.ok(sampleAss.includes(detectCjkFont().name || 'Sans'), 'ASS should use detected CJK font');
+    assert.ok(!sampleAss.includes('{花括号}'), 'ASS should escape braces');
+
+    // Localized TikTok copy should not leak Chinese & Xiaohongshu title <= 20 chars
+    const copyPack = buildMultiPlatformCopyPack({
+      id: 'proj_loc_check',
+      productName: '冰感防晒衣',
+      sellingPoints: ['UPF50+防晒', '凉感透气'],
+      hooks: ['痛点型：大太阳出门就晒黑'],
+      localizedExports: [
+        {
+          lang: 'en',
+          productName: 'Ice Silk Sun Hoodie',
+          shots: [
+            { voiceover: 'Stay cool under blazing sun!' },
+            { onScreenText: 'UPF50+ UV block' },
+          ],
+          publishCopy: { title: 'Summer UV Essential', cta: 'Tap yellow basket!', hashtags: ['SummerMustHave'] },
+        },
+      ],
+    });
+    assert.ok(copyPack.platforms.xiaohongshu.title.length <= 20);
+    assert.ok(!/[\u4e00-\u9fff]/.test(copyPack.platforms.tiktok.fullText), 'Localized TikTok copy must not leak Chinese');
+
+    // summarizeAnalytics handles negative/Infinity safely and ranks tracked scenes first
+    const safeAna = summarizeAnalytics(
+      [
+        { id: 'u1', sceneId: 'drama', metrics: null },
+        { id: 'u2', sceneId: 'drama', metrics: null },
+        { id: 't1', sceneId: 'ugc', metrics: { impressions: -50, retention3s: Infinity, ctr: 5, orders: 2, score: 78 } },
+      ],
+      [{ id: 'drama', name: '短剧' }, { id: 'ugc', name: 'UGC' }],
+    );
+    assert.equal(safeAna.totalImpressions, 0);
+    assert.equal(safeAna.avgRetention3s, 0);
+    assert.equal(safeAna.sceneBreakdown[0].sceneId, 'ugc');
 
     const mcpCallRes = await fetch(`${base}/mcp/commerce`, {
       method: 'POST',

@@ -108,7 +108,8 @@ export function buildIpAvatarPrompt({
 
 function normalizePosePack(rawPack, avatarMedia, secondaryPoseMedia) {
   const src = rawPack && typeof rawPack === 'object' ? rawPack : {};
-  const talkingHead = src.talking_head ?? avatarMedia ?? null;
+  const hasExplicitOtherPose = Object.keys(src).some((k) => k !== 'talking_head' && src[k]);
+  const talkingHead = src.talking_head ?? (hasExplicitOtherPose ? null : avatarMedia) ?? null;
   const holdingProduct = src.holding_product ?? secondaryPoseMedia ?? null;
   const sideInteract = src.side_interact ?? null;
   const pack = {};
@@ -162,10 +163,16 @@ export function selectIpPoseForShot(ipAvatar, shot = null, idx = 0, totalShots =
   const side = pack.side_interact ?? null;
 
   if (idx === 0) {
-    return { poseId: 'talking_head', media: talking || holding || side };
+    if (talking) return { poseId: 'talking_head', media: talking };
+    if (holding) return { poseId: 'holding_product', media: holding };
+    if (side) return { poseId: 'side_interact', media: side };
+    return { poseId: 'talking_head', media: null };
   }
   if (totalShots > 1 && idx === totalShots - 1) {
-    return { poseId: 'holding_product', media: holding || talking || side };
+    if (holding) return { poseId: 'holding_product', media: holding };
+    if (talking) return { poseId: 'talking_head', media: talking };
+    if (side) return { poseId: 'side_interact', media: side };
+    return { poseId: 'holding_product', media: null };
   }
 
   const text = `${shot?.role || ''} ${shot?.visualCn || ''}`;
@@ -178,7 +185,10 @@ export function selectIpPoseForShot(ipAvatar, shot = null, idx = 0, totalShots =
   if (holding && idx % 2 === 0) {
     return { poseId: 'holding_product', media: holding };
   }
-  return { poseId: 'talking_head', media: talking || side || holding };
+  if (talking) return { poseId: 'talking_head', media: talking };
+  if (side) return { poseId: 'side_interact', media: side };
+  if (holding) return { poseId: 'holding_product', media: holding };
+  return { poseId: 'talking_head', media: null };
 }
 
 /**

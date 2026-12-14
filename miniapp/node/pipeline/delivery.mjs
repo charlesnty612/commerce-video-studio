@@ -680,8 +680,10 @@ export function createDeliveryHandlers({
     entries.push({ name: 'platform-copy/publish-copy-pack.txt', data: formatMultiPlatformCopyText(platformPack), compress: true });
     entries.push({ name: 'platform-copy/platform-copy.json', data: JSON.stringify(platformPack, null, 2), compress: true });
 
-    for (const card of (project.carouselCards || [])) {
-      const idx = String(card?.index || 1).padStart(2, '0');
+    const cards = Array.isArray(project.carouselCards) ? project.carouselCards : [];
+    for (let i = 0; i < cards.length; i += 1) {
+      const card = cards[i];
+      const idx = String(Math.max(1, Math.floor(Number(card?.index) || (i + 1)))).padStart(2, '0');
       const role = String(card?.role || 'card').replace(/[^A-Za-z0-9_-]/g, '');
       await appendMedia(card?.media?.id, `carousel_cards/${idx}_${role}_${safeBase}.jpg`);
     }
