@@ -410,6 +410,8 @@ export const MCP_TOOLS = [
         targetPlatform: { type: 'string' },
         tier: { type: 'string' },
         productionMode: { type: 'string' },
+        ipAvatarAssetId: { type: 'string', description: '可选：整批自动绑定的数字人 IP（model）资产 ID' },
+        brandAssetId: { type: 'string', description: '可选：整批自动绑定的品牌视觉规范（brand）资产 ID' },
         concurrency: { type: 'number' },
         autoGenerate: { type: 'boolean' },
       },
@@ -465,7 +467,10 @@ export const MCP_TOOLS = [
         voiceId: { type: 'string', description: '默认配音音色 ID' },
         voiceEmotion: { type: 'string', description: '默认口播情绪' },
         voiceSampleMediaId: { type: 'string', description: '可选：10-30 秒本人原声样本 mediaId（供 H3 旗舰声线参考）' },
-        count: { type: 'number', description: '生成候选图张数（1-3，默认 2）' },
+        pose: { type: 'string', enum: ['talking_head', 'holding_product', 'side_interact'], description: '单图定妆机位（默认 talking_head）' },
+        generatePosePack: { type: 'boolean', description: '是否一键生成 3 机位定妆包（正面口播 + 手持展示 + 微侧互动），供多镜防站桩调度' },
+        catchphrases: { type: 'array', items: { type: 'string' }, description: '数字人 IP 专属口头禅（最多 6 条）' },
+        count: { type: 'number', description: '生成候选图张数（1-3，默认 2；generatePosePack=true 时固定生成 3 机位）' },
         ratio: { type: 'string', description: '画幅，默认 9:16' },
         saveAsAsset: { type: 'boolean', description: '是否自动存为可复用数字人 IP 档案（默认 true）' },
       },
@@ -531,6 +536,33 @@ export const MCP_TOOLS = [
         voiceEmotion: { type: 'string', description: '可选：覆盖默认外语音色情绪' },
       },
       required: ['projectId', 'targetLang'],
+    },
+  },
+  {
+    name: 'commerce_update_ip_avatar',
+    description:
+      '更新已保存的数字人 IP 档案（model 资产）：支持修改 IP 名称、人设口吻、外貌补充、专属口头禅、风格与默认配音音色，立即生效于后续所有绑定与批量矩阵任务。',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        assetId: { type: 'string', description: '数字人 IP 资产 ID（asset_model_...）' },
+        name: { type: 'string', description: '新 IP 名称' },
+        styleId: {
+          type: 'string',
+          enum: ['studio_founder', 'cozy_lifestyle', 'pro_educator', 'outdoor_vlog'],
+        },
+        personaNotes: { type: 'string', description: '人设气质与口播风格' },
+        appearanceNotes: { type: 'string', description: '个人外貌特征补充' },
+        catchphrases: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '专属口头禅列表（最多 6 条）',
+        },
+        voiceId: { type: 'string', description: '默认配音音色 ID' },
+        voiceEmotion: { type: 'string', description: '默认口播情绪' },
+      },
+      required: ['assetId'],
     },
   },
 ];
@@ -871,9 +903,19 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
         const result = await pipeline.generateIpAvatar(args ?? {});
         return jsonRpcResult(res, id, toolSuccess({
           style: result.style,
+          generatePosePack: Boolean(result.generatePosePack),
+          posePack: result.posePack,
           candidates: result.candidates,
           asset: result.asset,
-          note: `已生成 ${result.candidates.length} 张「${result.style.label}」网感数字人定妆照${result.asset ? `，并保存为数字人 IP 档案（${result.asset.id}）` : ''}。`,
+          note: `已生成 ${result.candidates.length} 张「${result.style.label}」${result.generatePosePack ? '3 机位定妆包' : '网感数字人定妆照'}${result.asset ? `，并保存为数字人 IP 档案（${result.asset.id}）` : ''}。`,
+        }));
+      }
+      if (toolName === 'commerce_update_ip_avatar') {
+        const { assetId, ...patch } = args ?? {};
+        const asset = await pipeline.updateAsset(assetId, patch, { expectedType: 'model' });
+        return jsonRpcResult(res, id, toolSuccess({
+          asset,
+          note: `已更新数字人 IP 档案「${asset.name}」（${asset.id}）。`,
         }));
       }
       if (toolName === 'commerce_bind_ip_avatar') {

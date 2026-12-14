@@ -14,6 +14,9 @@ import {
 } from './helpers.js';
 
 export function renderWorks(root) {
+  const modelAssets = (state.assets || []).filter((a) => a.type === 'model');
+  const brandAssets = (state.assets || []).filter((a) => a.type === 'brand');
+
   root.innerHTML = `
     <div class="page-wrap">
       <div class="section-head" style="margin-top:0">
@@ -22,6 +25,59 @@ export function renderWorks(root) {
           ${state.projects.length ? `<button class="btn btn-sm" id="quickBatchBtn" ${state.busyAction === 'batch' ? 'disabled' : ''}>⚡ 一键多场景矩阵裂变</button>` : ''}
           <button class="btn btn-primary btn-sm" id="newWorkBtn">+ 新建带货视频</button>
         </div>
+      </div>
+
+      <div class="card" style="margin-bottom:16px;" id="ipAssetsHubCard">
+        <div class="card-title">
+          <span>🧑‍🎤 我的数字人 IP 资产中心（v2.8）</span>
+          <span class="mini-chip">共 ${modelAssets.length} 个 IP 档案</span>
+        </div>
+        ${modelAssets.length ? `
+          <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px;">
+            ${modelAssets.map((a) => {
+              const pl = a.payload || {};
+              const imgUrl = pl.avatarMedia?.url || pl.lockFrame?.url || '';
+              const poseCount = pl.posePack ? Object.keys(pl.posePack).length : (imgUrl ? 1 : 0);
+              const isEditing = state.editingIpAssetId === a.id;
+              return `
+                <div class="clip-row" style="flex-direction:column;align-items:stretch;gap:8px;padding:12px;border:1px solid rgba(0,0,0,0.08);border-radius:12px;">
+                  <div style="display:flex;gap:10px;align-items:center;">
+                    ${imgUrl
+                      ? `<img src="${esc(imgUrl)}" alt="" style="width:48px;height:64px;object-fit:cover;border-radius:8px;border:1px solid rgba(0,0,0,0.1);flex-shrink:0;" />`
+                      : `<div style="width:48px;height:64px;border-radius:8px;background:rgba(255,90,54,0.12);display:flex;align-items:center;justify-content:center;font-size:20px;flex-shrink:0;">🧑‍🎤</div>`}
+                    <div style="min-width:0;flex:1;">
+                      <div class="clip-name">${esc(a.name || pl.name || '未命名数字人 IP')}</div>
+                      <div class="clip-sub">
+                        ${esc(pl.styleLabel || pl.style || '网感定妆')} · 📸 ${poseCount} 机位
+                        ${pl.voiceSampleMedia ? ' · 🎙️ 原声样本' : ''}
+                      </div>
+                      ${(pl.catchphrases || []).length ? `<div class="clip-sub" style="margin-top:2px;">口头禅：${esc((pl.catchphrases || []).join(' / '))}</div>` : ''}
+                    </div>
+                  </div>
+                  ${isEditing ? `
+                    <div style="display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px dashed rgba(0,0,0,0.1);">
+                      <input class="input" id="editIpNameInput" placeholder="IP 名称" value="${esc(a.name || pl.name || '')}" />
+                      <input class="input" id="editIpPersonaInput" placeholder="人设口吻" value="${esc(pl.personaNotes || '')}" />
+                      <input class="input" id="editIpCatchInput" placeholder="口头禅（逗号分隔）" value="${esc((pl.catchphrases || []).join('，'))}" />
+                      <div style="display:flex;gap:6px;">
+                        <button class="btn btn-primary btn-sm" data-save-ip-asset="${esc(a.id)}" ${state.busyAction === 'ip_asset_save' ? 'disabled' : ''}>保存修改</button>
+                        <button class="btn btn-sm" data-cancel-ip-edit="${esc(a.id)}">取消</button>
+                      </div>
+                    </div>
+                  ` : `
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                      <button class="btn btn-primary btn-sm" data-launch-ip-asset="${esc(a.id)}" ${state.busyAction === 'ip_launch' ? 'disabled' : ''}>🎬 一键用此 IP 拍口播</button>
+                      <button class="btn btn-sm" data-edit-ip-asset="${esc(a.id)}">✏️ 编辑档案</button>
+                      <button class="btn btn-sm" data-del-ip-asset="${esc(a.id)}">删</button>
+                    </div>
+                  `}
+                </div>
+              `;
+            }).join('')}
+          </div>
+        ` : `
+          <div class="section-sub" style="margin:0;">还没有保存数字人 IP 档案。新建任意带货项目 → 第 1 步展开「创建/管理我的数字人 IP」，上传 1-3 张本人照片即可生成并归档。</div>
+        `}
       </div>
 
       <div class="card" style="margin-bottom:16px;" id="storagePanelCard">
@@ -48,14 +104,22 @@ export function renderWorks(root) {
 
       <div class="card" style="margin-bottom:16px;">
         <div class="card-title">
-          <span>📋 CSV / 表格粘贴批量导入 SKU（v2.5）</span>
+          <span>📋 CSV / 表格粘贴批量导入 SKU（v2.5 · 支持绑定 IP/品牌）</span>
           <span class="mini-chip">最多 12 款 / 批</span>
         </div>
-        <div class="section-sub" style="margin-bottom:8px;">直接从 Excel / 飞书复制粘贴（表头：商品名,卖点,受众,价格），一键生成多 SKU 批量矩阵项目。</div>
+        <div class="section-sub" style="margin-bottom:8px;">直接从 Excel / 飞书复制粘贴（表头：商品名,卖点,受众,价格），一键生成多 SKU 批量矩阵项目并自动绑定数字人 IP 与品牌视觉规范。</div>
         <textarea class="input" id="batchCsvInput" rows="3" style="width:100%;font-family:monospace;font-size:12px;" placeholder="商品名,卖点,受众,价格&#10;冰丝防晒衣,UPF50+、冰感透气,通勤女生,¥99&#10;燕麦蛋白奶昔,0蔗糖、高饱腹,健身减脂人群,¥69">${esc(state.batchCsvDraft || '')}</textarea>
         <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap;">
-          <select class="select" id="batchCsvScene" style="max-width:180px;">
+          <select class="select" id="batchCsvScene" style="max-width:170px;">
             ${(state.scenes || []).map((s) => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('')}
+          </select>
+          <select class="select" id="batchCsvIpAsset" style="max-width:190px;">
+            <option value="">不自动绑定数字人 IP</option>
+            ${modelAssets.map((a) => `<option value="${esc(a.id)}">🧑‍🎤 ${esc(a.name)}</option>`).join('')}
+          </select>
+          <select class="select" id="batchCsvBrandAsset" style="max-width:190px;">
+            <option value="">不自动绑定品牌规范</option>
+            ${brandAssets.map((a) => `<option value="${esc(a.id)}">🏷️ ${esc(a.name)}</option>`).join('')}
           </select>
           <button class="btn btn-primary btn-sm" id="importCsvBatchBtn" ${state.busyAction === 'batch_csv' ? 'disabled' : ''}>
             ${state.busyAction === 'batch_csv' ? '导入中...' : '📥 一键批量导入草稿'}
@@ -77,6 +141,8 @@ export function renderWorks(root) {
                   <div class="clip-sub">
                     状态：${esc(b.status)} · 完成 ${b.completedCount || 0}/${b.totalCount || 0}
                     ${b.failedCount ? ` · 失败 ${b.failedCount}` : ''}
+                    ${b.ipAvatarAssetId ? ' · 🧑‍🎤 已绑 IP' : ''}
+                    ${b.brandAssetId ? ' · 🏷️ 已绑品牌' : ''}
                     · 预估视频额度 ${b.estimate?.estimatedCredits ?? 0} 次
                   </div>
                 </div>
@@ -134,12 +200,99 @@ export function renderWorks(root) {
   `;
 
   document.getElementById('newWorkBtn')?.addEventListener('click', () => setActiveTab('home'));
+  root.querySelectorAll('[data-edit-ip-asset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.editingIpAssetId = btn.dataset.editIpAsset;
+      render();
+    });
+  });
+  root.querySelectorAll('[data-cancel-ip-edit]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.editingIpAssetId = '';
+      render();
+    });
+  });
+  root.querySelectorAll('[data-save-ip-asset]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const assetId = btn.dataset.saveIpAsset;
+      if (!assetId || state.busyAction) return;
+      const name = document.getElementById('editIpNameInput')?.value?.trim() || '';
+      const personaNotes = document.getElementById('editIpPersonaInput')?.value?.trim() || '';
+      const catchText = document.getElementById('editIpCatchInput')?.value || '';
+      const catchphrases = catchText.split(/[、，,\n]+/).map((s) => s.trim()).filter(Boolean);
+      state.busyAction = 'ip_asset_save';
+      render();
+      try {
+        const res = await apiFetch(`/api/assets/${assetId}`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ name, personaNotes, catchphrases }),
+        });
+        if (res?.asset) {
+          state.assets = (state.assets || []).map((x) => (x.id === assetId ? res.asset : x));
+        }
+        state.editingIpAssetId = '';
+        toast('已更新数字人 IP 档案');
+      } catch (err) {
+        toast(err.message, 'error');
+      } finally {
+        state.busyAction = '';
+        render();
+      }
+    });
+  });
+  root.querySelectorAll('[data-launch-ip-asset]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const assetId = btn.dataset.launchIpAsset;
+      if (!assetId || state.busyAction) return;
+      state.busyAction = 'ip_launch';
+      render();
+      try {
+        const created = await startNewProject({ sceneId: 'talking_head', tier: 'flagship_h3' });
+        if (created?.id) {
+          const bound = await apiFetch(`/api/projects/${created.id}/bind-ip-avatar`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ assetId, applyAbRoll: true }),
+          });
+          if (bound?.project) {
+            upsertProject(bound.project);
+            state.currentProject = bound.project;
+          }
+          toast('已用该数字人 IP 发起口播带货项目！');
+        }
+      } catch (err) {
+        toast(err.message, 'error');
+      } finally {
+        state.busyAction = '';
+        render();
+      }
+    });
+  });
+  root.querySelectorAll('[data-del-ip-asset]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const assetId = btn.dataset.delIpAsset;
+      if (!assetId || state.busyAction) return;
+      try {
+        await apiFetch(`/api/assets/${assetId}`, { method: 'DELETE' });
+        state.assets = (state.assets || []).filter((x) => x.id !== assetId);
+        if (state.editingIpAssetId === assetId) state.editingIpAssetId = '';
+        toast('已删除数字人 IP 档案');
+        render();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+
   document.getElementById('batchCsvInput')?.addEventListener('input', (e) => {
     state.batchCsvDraft = e.target.value;
   });
   document.getElementById('importCsvBatchBtn')?.addEventListener('click', async () => {
     const csvText = document.getElementById('batchCsvInput')?.value || '';
     const sceneId = document.getElementById('batchCsvScene')?.value || '';
+    const ipAvatarAssetId = document.getElementById('batchCsvIpAsset')?.value || '';
+    const brandAssetId = document.getElementById('batchCsvBrandAsset')?.value || '';
     state.batchCsvDraft = csvText;
     if (!csvText.trim()) return toast('请先粘贴 CSV 或表格内容', 'error');
     if (state.busyAction) return;
@@ -149,7 +302,13 @@ export function renderWorks(root) {
       const data = await apiFetch('/api/batches/import-csv', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ csvText, sceneId, autoGenerate: false }),
+        body: JSON.stringify({
+          csvText,
+          sceneId,
+          ipAvatarAssetId: ipAvatarAssetId || undefined,
+          brandAssetId: brandAssetId || undefined,
+          autoGenerate: false,
+        }),
       });
       if (data?.batch) {
         state.batches = [data.batch, ...(state.batches || []).filter((x) => x.id !== data.batch.id)];

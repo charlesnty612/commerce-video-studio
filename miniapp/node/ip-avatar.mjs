@@ -1,5 +1,5 @@
 /**
- * v2.4 数字人 IP 工坊：真人形象 H3 Image 网感优化 + IP 档案规范化 + 口播提示词构建。
+ * v2.4 / v2.8 数字人 IP 工坊：真人形象 H3 Image 网感优化 + 多机位定妆包 + IP 档案规范化 + 口播提示词构建。
  */
 
 export const IP_AVATAR_STYLES = [
@@ -41,8 +41,33 @@ export const IP_AVATAR_STYLES = [
   },
 ];
 
+export const IP_AVATAR_POSES = [
+  {
+    id: 'talking_head',
+    label: '正面口播特写',
+    roleHint: '开场黄金 3 秒钩子 / 强交流感口播',
+    prompt: '短视频口播黄金中近景构图（胸部以上），人物正对镜头眼神真诚有交流感，嘴角带自然微扬亲和力，头部与肩部留出合理呼吸感，底部留出 25% 字幕安全区。',
+  },
+  {
+    id: 'holding_product',
+    label: '手持展示半身',
+    roleHint: '商品展示 / 信任背书 / 结尾促单',
+    prompt: '中近景半身构图，人物面对镜头自然微笑，单手微抬呈自然展示好物的手势（手部干净自然不畸形），身体微侧 15 度更有镜头感。',
+  },
+  {
+    id: 'side_interact',
+    label: '微侧互动中景',
+    roleHint: '中段干货拆解 / 问答互动防站桩',
+    prompt: '微侧 30 度互动中景构图，人物身体轻转向镜头一侧并配合自然手势讲解，眼神带交流感与故事感，画面留出侧边空间便于叠加卖点花字。',
+  },
+];
+
 export function getIpAvatarStyle(styleId) {
   return IP_AVATAR_STYLES.find((s) => s.id === styleId) ?? IP_AVATAR_STYLES[0];
+}
+
+export function getIpAvatarPose(poseId) {
+  return IP_AVATAR_POSES.find((p) => p.id === poseId) ?? IP_AVATAR_POSES[0];
 }
 
 /**
@@ -57,9 +82,7 @@ export function buildIpAvatarPrompt({
   variantIndex = 0,
 } = {}) {
   const style = getIpAvatarStyle(styleId);
-  const poseText = pose === 'holding_product'
-    ? '中近景半身构图，人物面对镜头自然微笑，单手微抬呈自然展示好物的手势（手部干净自然不畸形），身体微侧 15 度更有镜头感。'
-    : '短视频口播黄金中近景构图（胸部以上），人物正对镜头眼神真诚有交流感，嘴角带自然微扬亲和力，头部与肩部留出合理呼吸感，底部留出 25% 字幕安全区。';
+  const poseObj = getIpAvatarPose(pose);
 
   const variantNuance = [
     '镜头焦段 50mm 经典人像视角，表情自然亲切，网感高级不刻意。',
@@ -76,11 +99,24 @@ export function buildIpAvatarPrompt({
     `严格以参考图中的真实人物为唯一原型进行网感短视频定妆精修（${ratio}画幅，2K 超清人像摄影）。`,
     '核心铁律（形神一致）：100% 保留参考图本人的五官比例、眼型、鼻梁、嘴型、脸型骨相、年龄感与独特神态特征，一眼认出就是本人，严禁磨皮过度或替换成千篇一律的 AI 网红脸。',
     `风格升级（${style.label}）：${style.lighting}；穿搭调整为${style.wardrobe}；背景为${style.background}。`,
-    poseText,
+    poseObj.prompt,
     variantNuance,
     extra,
     '真实单反相机实拍质感，自然眼神光，无多余文字、无水印、无边框、无畸变。',
   ].filter(Boolean).join(' ');
+}
+
+function normalizePosePack(rawPack, avatarMedia, secondaryPoseMedia) {
+  const src = rawPack && typeof rawPack === 'object' ? rawPack : {};
+  const hasExplicitOtherPose = Object.keys(src).some((k) => k !== 'talking_head' && src[k]);
+  const talkingHead = src.talking_head ?? (hasExplicitOtherPose ? null : avatarMedia) ?? null;
+  const holdingProduct = src.holding_product ?? secondaryPoseMedia ?? null;
+  const sideInteract = src.side_interact ?? null;
+  const pack = {};
+  if (talkingHead) pack.talking_head = talkingHead;
+  if (holdingProduct) pack.holding_product = holdingProduct;
+  if (sideInteract) pack.side_interact = sideInteract;
+  return pack;
 }
 
 export function normalizeIpAvatar(raw) {
@@ -94,6 +130,10 @@ export function normalizeIpAvatar(raw) {
         .filter(Boolean)
         .slice(0, 6);
 
+  const avatarMedia = raw.avatarMedia ?? raw.lockFrame ?? raw.posePack?.talking_head ?? null;
+  const secondaryPoseMedia = raw.secondaryPoseMedia ?? raw.posePack?.holding_product ?? null;
+  const posePack = normalizePosePack(raw.posePack, avatarMedia, secondaryPoseMedia);
+
   return {
     assetId: String(raw.assetId || raw.id || '').trim() || null,
     name: String(raw.name || '我的数字人 IP').trim(),
@@ -104,11 +144,51 @@ export function normalizeIpAvatar(raw) {
     catchphrases,
     voiceId: String(raw.voiceId || 'male-qn-qingse').trim(),
     voiceEmotion: String(raw.voiceEmotion || 'happy').trim(),
-    avatarMedia: raw.avatarMedia ?? raw.lockFrame ?? null,
-    secondaryPoseMedia: raw.secondaryPoseMedia ?? null,
+    avatarMedia,
+    secondaryPoseMedia,
+    posePack,
     sourcePhotos: Array.isArray(raw.sourcePhotos) ? raw.sourcePhotos.filter(Boolean).slice(0, 4) : [],
     voiceSampleMedia: raw.voiceSampleMedia ?? null,
   };
+}
+
+/**
+ * v2.8 多机位数字人防站桩调度：根据分镜位置与画面语义从 posePack 中挑选最合适的定妆机位。
+ */
+export function selectIpPoseForShot(ipAvatar, shot = null, idx = 0, totalShots = 1) {
+  if (!ipAvatar || typeof ipAvatar !== 'object') return { poseId: 'talking_head', media: null };
+  const pack = ipAvatar.posePack && typeof ipAvatar.posePack === 'object' ? ipAvatar.posePack : {};
+  const talking = pack.talking_head ?? ipAvatar.avatarMedia ?? null;
+  const holding = pack.holding_product ?? ipAvatar.secondaryPoseMedia ?? null;
+  const side = pack.side_interact ?? null;
+
+  if (idx === 0) {
+    if (talking) return { poseId: 'talking_head', media: talking };
+    if (holding) return { poseId: 'holding_product', media: holding };
+    if (side) return { poseId: 'side_interact', media: side };
+    return { poseId: 'talking_head', media: null };
+  }
+  if (totalShots > 1 && idx === totalShots - 1) {
+    if (holding) return { poseId: 'holding_product', media: holding };
+    if (talking) return { poseId: 'talking_head', media: talking };
+    if (side) return { poseId: 'side_interact', media: side };
+    return { poseId: 'holding_product', media: null };
+  }
+
+  const text = `${shot?.role || ''} ${shot?.visualCn || ''}`;
+  if (/手持|同框|背书|促单|下单/.test(text) && holding) {
+    return { poseId: 'holding_product', media: holding };
+  }
+  if (side && idx % 2 === 1) {
+    return { poseId: 'side_interact', media: side };
+  }
+  if (holding && idx % 2 === 0) {
+    return { poseId: 'holding_product', media: holding };
+  }
+  if (talking) return { poseId: 'talking_head', media: talking };
+  if (side) return { poseId: 'side_interact', media: side };
+  if (holding) return { poseId: 'holding_product', media: holding };
+  return { poseId: 'talking_head', media: null };
 }
 
 /**

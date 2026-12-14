@@ -23,6 +23,10 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
       const clean = String(id || '').trim();
       if (clean) protectedIds.add(clean);
     };
+    const addPosePackIds = (posePack) => {
+      if (!posePack || typeof posePack !== 'object') return;
+      for (const media of Object.values(posePack)) addId(media?.id);
+    };
 
     for (const p of projects) {
       if (!p || p.id === excludeProjectId) continue;
@@ -43,11 +47,12 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
       for (const r of (p.ratioExports || [])) {
         addId(r?.video?.id);
       }
-      // v2.4 数字人 IP 媒体保护
+      // v2.4 / v2.8 数字人 IP 媒体保护（含多机位定妆包）
       if (p.ipAvatar) {
         addId(p.ipAvatar.avatarMedia?.id);
         addId(p.ipAvatar.secondaryPoseMedia?.id);
         addId(p.ipAvatar.voiceSampleMedia?.id);
+        addPosePackIds(p.ipAvatar.posePack);
         for (const sp of (p.ipAvatar.sourcePhotos || [])) addId(sp?.id);
       }
       // v2.5 品牌自定义 BGM 与 PNG 水印媒体保护
@@ -70,6 +75,7 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
       addId(pl.avatarMedia?.id);
       addId(pl.secondaryPoseMedia?.id);
       addId(pl.voiceSampleMedia?.id);
+      addPosePackIds(pl.posePack);
       for (const sp of (pl.sourcePhotos || [])) addId(sp?.id);
       if (pl.postProduction) {
         addId(pl.postProduction.customBgmMedia?.id);
@@ -95,15 +101,50 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
         for (const c of (inp.realClips || [])) addId(c?.id);
         addId(inp.postProduction?.customBgmMedia?.id);
         addId(inp.postProduction?.watermarkMedia?.id);
+        if (inp.ipAvatar) {
+          addId(inp.ipAvatar.avatarMedia?.id);
+          addId(inp.ipAvatar.secondaryPoseMedia?.id);
+          addId(inp.ipAvatar.voiceSampleMedia?.id);
+          for (const sp of (inp.ipAvatar.sourcePhotos || [])) addId(sp?.id);
+          addPosePackIds(inp.ipAvatar.posePack);
+        }
       }
     }
     return protectedIds;
   }
 
-  async function cloneMediaItem(item, ownerTag) {
+  async function cloneMediaItem(item, ownerTag, cloneCache = null) {
     if (!item || typeof item !== 'object' || !item.id) return item ?? null;
+    if (cloneCache?.has(item.id)) {
+      const cached = cloneCache.get(item.id);
+      return cached ? { ...item, ...cached } : item;
+    }
     const cloned = await mediaStore.cloneMedia(item.id, { projectId: ownerTag });
+    if (cloneCache && cloned) cloneCache.set(item.id, cloned);
     return cloned ? { ...item, ...cloned } : item;
+  }
+
+  async function clonePosePack(rawPosePack, ownerTag, cloneCache = null) {
+    if (!rawPosePack || typeof rawPosePack !== 'object') return {};
+    const out = {};
+    for (const [poseKey, media] of Object.entries(rawPosePack)) {
+      if (media && typeof media === 'object' && media.id) {
+        out[poseKey] = await cloneMediaItem(media, ownerTag, cloneCache);
+      }
+    }
+    return out;
+  }
+
+  async function validateAndCloneMedia(item, ownerTag, expectedKind, label, cloneCache = null) {
+    if (item === null) return null;
+    if (!item || typeof item !== 'object' || !String(item.id || '').trim()) {
+      throw Object.assign(new Error(`${label} 必须包含有效的媒体 id`), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
+    const meta = await mediaStore.getMeta(item.id);
+    if (!meta || (expectedKind && meta.kind !== expectedKind)) {
+      throw Object.assign(new Error(`${label} 媒体不存在或类型不匹配`), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
+    return cloneMediaItem({ ...item, id: meta.id }, ownerTag, cloneCache);
   }
 
   async function deleteProject(projectId) {
@@ -153,12 +194,16 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
       const rawSecondary = input.secondaryPoseMedia ?? srcIp?.secondaryPoseMedia ?? null;
       const rawVoiceSample = input.voiceSampleMedia ?? srcIp?.voiceSampleMedia ?? null;
       const rawSourcePhotos = Array.isArray(input.sourcePhotos) ? input.sourcePhotos : (srcIp?.sourcePhotos || []);
-      const [clonedAvatar, clonedSecondary, clonedVoiceSample, clonedSourcePhotos] = await Promise.all([
-        rawAvatar ? cloneMediaItem(rawAvatar, assetOwner) : null,
-        rawSecondary ? cloneMediaItem(rawSecondary, assetOwner) : null,
-        rawVoiceSample ? cloneMediaItem(rawVoiceSample, assetOwner) : null,
-        Promise.all(rawSourcePhotos.slice(0, 4).map((m) => cloneMediaItem(m, assetOwner))),
-      ]);
+      const rawPosePack = input.posePack ?? srcIp?.posePack ?? null;
+      const cloneCache = new Map();
+      const clonedAvatar = rawAvatar ? await cloneMediaItem(rawAvatar, assetOwner, cloneCache) : null;
+      const clonedSecondary = rawSecondary ? await cloneMediaItem(rawSecondary, assetOwner, cloneCache) : null;
+      const clonedVoiceSample = rawVoiceSample ? await cloneMediaItem(rawVoiceSample, assetOwner, cloneCache) : null;
+      const clonedSourcePhotos = [];
+      for (const m of rawSourcePhotos.slice(0, 4)) {
+        clonedSourcePhotos.push(await cloneMediaItem(m, assetOwner, cloneCache));
+      }
+      const clonedPosePack = await clonePosePack(rawPosePack, assetOwner, cloneCache);
       const normalized = normalizeIpAvatar({
         assetId: id,
         name: String(input.name || defaultName).trim(),
@@ -168,16 +213,17 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
         catchphrases: input.catchphrases ?? srcIp?.catchphrases ?? [],
         voiceId: input.voiceId ?? srcIp?.voiceId ?? sourceProject?.voiceId ?? 'male-qn-qingse',
         voiceEmotion: input.voiceEmotion ?? srcIp?.voiceEmotion ?? sourceProject?.voiceEmotion ?? 'happy',
-        avatarMedia: clonedAvatar,
-        secondaryPoseMedia: clonedSecondary,
+        avatarMedia: clonedAvatar ?? clonedPosePack.talking_head ?? null,
+        secondaryPoseMedia: clonedSecondary ?? clonedPosePack.holding_product ?? null,
+        posePack: clonedPosePack,
         sourcePhotos: clonedSourcePhotos.filter(Boolean),
         voiceSampleMedia: clonedVoiceSample,
       });
       payload = {
         ...normalized,
         style: String(input.style ?? sourceProject?.style ?? normalized.styleLabel ?? '真实种草').trim(),
-        lockFrame: clonedAvatar,
-        isDigitalHuman: Boolean(input.isDigitalHuman ?? (clonedAvatar && (clonedSourcePhotos.length > 0 || input.styleId))),
+        lockFrame: normalized.avatarMedia,
+        isDigitalHuman: Boolean(input.isDigitalHuman ?? (normalized.avatarMedia && (clonedSourcePhotos.length > 0 || input.styleId || Object.keys(clonedPosePack).length > 0))),
       };
     } else {
       defaultName = String(input.name || input.brandName || '品牌视觉规范').trim();
@@ -205,6 +251,135 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
     });
     emit('assets.updated', { assets: await store.listAssets() });
     return saved;
+  }
+
+  /**
+   * v2.8 独立更新资产（支持数字人 IP 改名、口头禅、人设、音色、风格、多机位定妆包更新）。
+   */
+  async function updateAsset(assetId, patch = {}, options = {}) {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      throw Object.assign(new Error('更新参数必须为对象'), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
+    const existing = await store.getAsset(assetId);
+    if (!existing) {
+      throw Object.assign(new Error('资产不存在'), { code: 'NOT_FOUND', status: 404 });
+    }
+    if (options.expectedType && existing.type !== options.expectedType) {
+      throw Object.assign(new Error(`仅支持更新 ${options.expectedType} 类型资产`), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
+    const assetOwner = `asset:${existing.id}`;
+    const cloneCache = new Map();
+    const nextName = patch.name !== undefined && String(patch.name).trim()
+      ? String(patch.name).trim()
+      : existing.name;
+    const prev = existing.payload || {};
+    let nextPayload = { ...prev };
+
+    if (existing.type === 'model') {
+      let mergedPosePack = prev.posePack;
+      if (patch.posePack !== undefined) {
+        if (patch.posePack === null) {
+          mergedPosePack = {};
+        } else if (typeof patch.posePack === 'object' && !Array.isArray(patch.posePack)) {
+          const validatedPack = {};
+          for (const [poseKey, media] of Object.entries(patch.posePack)) {
+            if (media !== null && media !== undefined) {
+              validatedPack[poseKey] = await validateAndCloneMedia(media, assetOwner, 'image', `posePack.${poseKey}`, cloneCache);
+            }
+          }
+          mergedPosePack = { ...(prev.posePack || {}), ...validatedPack };
+        } else {
+          throw Object.assign(new Error('posePack 必须为对象'), { code: 'INVALID_ARGUMENTS', status: 400 });
+        }
+      }
+      const nextAvatar = patch.avatarMedia !== undefined
+        ? await validateAndCloneMedia(patch.avatarMedia, assetOwner, 'image', 'avatarMedia', cloneCache)
+        : prev.avatarMedia;
+      const nextSecondary = patch.secondaryPoseMedia !== undefined
+        ? await validateAndCloneMedia(patch.secondaryPoseMedia, assetOwner, 'image', 'secondaryPoseMedia', cloneCache)
+        : prev.secondaryPoseMedia;
+      const nextVoiceSample = patch.voiceSampleMedia !== undefined
+        ? await validateAndCloneMedia(patch.voiceSampleMedia, assetOwner, 'audio', 'voiceSampleMedia', cloneCache)
+        : prev.voiceSampleMedia;
+
+      const styleIdOverride = String(patch.styleId || '').trim();
+      const voiceIdOverride = String(patch.voiceId || '').trim();
+      const voiceEmotionOverride = String(patch.voiceEmotion || '').trim();
+
+      const normalized = normalizeIpAvatar({
+        ...prev,
+        lockFrame: nextAvatar,
+        assetId: existing.id,
+        name: nextName,
+        styleId: styleIdOverride || prev.styleId || 'studio_founder',
+        personaNotes: patch.personaNotes !== undefined ? patch.personaNotes : prev.personaNotes,
+        appearanceNotes: patch.appearanceNotes !== undefined ? patch.appearanceNotes : prev.appearanceNotes,
+        catchphrases: patch.catchphrases !== undefined ? patch.catchphrases : prev.catchphrases,
+        voiceId: voiceIdOverride || prev.voiceId || 'male-qn-qingse',
+        voiceEmotion: voiceEmotionOverride || prev.voiceEmotion || 'happy',
+        avatarMedia: nextAvatar,
+        secondaryPoseMedia: nextSecondary,
+        posePack: mergedPosePack,
+        sourcePhotos: prev.sourcePhotos || [],
+        voiceSampleMedia: nextVoiceSample,
+      });
+      nextPayload = {
+        ...prev,
+        ...normalized,
+        style: patch.style !== undefined && String(patch.style).trim()
+          ? String(patch.style).trim()
+          : (styleIdOverride ? normalized.styleLabel : (prev.style || normalized.styleLabel || '真实种草')),
+        lockFrame: normalized.avatarMedia,
+        isDigitalHuman: patch.isDigitalHuman !== undefined ? Boolean(patch.isDigitalHuman) : prev.isDigitalHuman,
+      };
+    } else if (existing.type === 'product') {
+      nextPayload = {
+        ...prev,
+        ...(patch.productName !== undefined ? { productName: String(patch.productName).trim() } : {}),
+        ...(Array.isArray(patch.sellingPoints) ? { sellingPoints: patch.sellingPoints } : {}),
+        ...(patch.targetAudience !== undefined ? { targetAudience: String(patch.targetAudience).trim() } : {}),
+      };
+    } else if (existing.type === 'brand') {
+      let nextPost = prev.postProduction;
+      if (patch.postProduction && typeof patch.postProduction === 'object' && !Array.isArray(patch.postProduction)) {
+        const mergedPost = normalizePostProduction({ ...(prev.postProduction || {}), ...patch.postProduction });
+        if (patch.postProduction.customBgmMedia !== undefined) {
+          mergedPost.customBgmMedia = await validateAndCloneMedia(
+            patch.postProduction.customBgmMedia,
+            assetOwner,
+            'audio',
+            'postProduction.customBgmMedia',
+            cloneCache,
+          );
+        }
+        if (patch.postProduction.watermarkMedia !== undefined) {
+          mergedPost.watermarkMedia = await validateAndCloneMedia(
+            patch.postProduction.watermarkMedia,
+            assetOwner,
+            'image',
+            'postProduction.watermarkMedia',
+            cloneCache,
+          );
+        }
+        nextPost = mergedPost;
+      }
+      nextPayload = {
+        ...prev,
+        ...(patch.targetPlatform ? { targetPlatform: normalizePlatform(patch.targetPlatform) } : {}),
+        ...(nextPost !== prev.postProduction ? { postProduction: nextPost } : {}),
+        ...(Array.isArray(patch.hashtags) ? { hashtags: patch.hashtags } : {}),
+      };
+    }
+
+    const updated = await store.saveAsset({
+      ...existing,
+      id: existing.id,
+      type: existing.type,
+      name: nextName,
+      payload: nextPayload,
+    });
+    emit('assets.updated', { assets: await store.listAssets() });
+    return updated;
   }
 
   async function deleteAsset(assetId) {
@@ -244,12 +419,13 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
       if (p.appearanceNotes || p.personaNotes) {
         patch.modelAppearanceNotes = [p.appearanceNotes, p.personaNotes].filter(Boolean).join('；');
       }
-      const primaryImg = p.avatarMedia ?? p.lockFrame ?? null;
+      const primaryImg = p.avatarMedia ?? p.lockFrame ?? p.posePack?.talking_head ?? null;
       if (primaryImg) patch.lockFrame = primaryImg;
       const isDigitalHumanAsset = p.isDigitalHuman === true || (
         p.isDigitalHuman === undefined && Boolean(
           p.avatarMedia?.id
-          || (Array.isArray(p.sourcePhotos) && p.sourcePhotos.length > 0),
+          || (Array.isArray(p.sourcePhotos) && p.sourcePhotos.length > 0)
+          || (p.posePack && Object.keys(p.posePack).length > 0),
         )
       );
       if (isDigitalHumanAsset) {
@@ -285,6 +461,7 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
     deleteProject,
     listAssets,
     saveAsset,
+    updateAsset,
     deleteAsset,
     applyAssetToProject,
   };

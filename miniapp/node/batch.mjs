@@ -110,6 +110,14 @@ export function createBatchManager({ store, pipeline, emit }) {
         projectId = created.id;
         await updateBatchItem(batch.id, item.itemId, { projectId });
       }
+      if (batch.ipAvatarAssetId && typeof pipeline.bindIpAvatar === 'function' && !item.ipAvatarBound) {
+        await pipeline.bindIpAvatar(projectId, { assetId: batch.ipAvatarAssetId, applyAbRoll: true });
+        await updateBatchItem(batch.id, item.itemId, { ipAvatarBound: true });
+      }
+      if (batch.brandAssetId && typeof pipeline.applyAssetToProject === 'function' && !item.brandAssetApplied) {
+        await pipeline.applyAssetToProject(projectId, batch.brandAssetId);
+        await updateBatchItem(batch.id, item.itemId, { brandAssetApplied: true });
+      }
 
       if (!batch.autoGenerate) {
         await updateBatchItem(batch.id, item.itemId, { status: 'completed', error: null });
@@ -291,11 +299,41 @@ export function createBatchManager({ store, pipeline, emit }) {
         ? `${baseFields.productName || '单品'} · ${items.length} 场景矩阵`
         : `多 SKU 批量矩阵（${items.length} 款）`);
 
+    const ipAvatarAssetId = String(input.ipAvatarAssetId || '').trim() || null;
+    const brandAssetId = String(input.brandAssetId || '').trim() || null;
+    if (ipAvatarAssetId && typeof store.getAsset === 'function') {
+      const ipAsset = await store.getAsset(ipAvatarAssetId);
+      const ipPayload = ipAsset?.payload || {};
+      const hasIpMedia = Boolean(
+        ipPayload.avatarMedia?.id
+        || ipPayload.posePack?.talking_head?.id
+        || ipPayload.posePack?.holding_product?.id
+        || ipPayload.posePack?.side_interact?.id,
+      );
+      if (!ipAsset || ipAsset.type !== 'model' || ipPayload.isDigitalHuman === false || !hasIpMedia) {
+        throw Object.assign(new Error('指定的数字人 IP 资产不存在或缺少数字人定妆照'), {
+          code: 'INVALID_ARGUMENTS',
+          status: 400,
+        });
+      }
+    }
+    if (brandAssetId && typeof store.getAsset === 'function') {
+      const brandAsset = await store.getAsset(brandAssetId);
+      if (!brandAsset || brandAsset.type !== 'brand') {
+        throw Object.assign(new Error('指定的品牌资产不存在或类型不是 brand'), {
+          code: 'INVALID_ARGUMENTS',
+          status: 400,
+        });
+      }
+    }
+
     const batch = await store.saveBatch({
       id: batchId,
       title,
       mode,
       sourceProjectId: sourceProject?.id ?? null,
+      ipAvatarAssetId,
+      brandAssetId,
       tier,
       productionMode,
       concurrency,

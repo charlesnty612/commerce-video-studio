@@ -103,6 +103,15 @@ function patchStep3JobProgress(job) {
   return true;
 }
 
+function isEditingWorksForm() {
+  if (state.editingIpAssetId) return true;
+  const active = document.activeElement;
+  if (!active) return false;
+  const tag = active.tagName;
+  if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') return false;
+  return Boolean(active.closest('#mainContent'));
+}
+
 function connectEvents() {
   const es = new EventSource('/api/events');
   es.addEventListener('job.updated', (e) => {
@@ -135,7 +144,7 @@ function connectEvents() {
         }
       }
       render();
-    } else if (state.tab === 'works') {
+    } else if (state.tab === 'works' && !isEditingWorksForm()) {
       render();
     }
   });
@@ -145,7 +154,7 @@ function connectEvents() {
       const idx = (state.batches || []).findIndex((b) => b.id === payload.batch.id);
       if (idx >= 0) state.batches[idx] = payload.batch;
       else state.batches.unshift(payload.batch);
-      if (state.tab === 'works') render();
+      if (state.tab === 'works' && !isEditingWorksForm()) render();
     }
   });
   es.addEventListener('assets.updated', (e) => {
@@ -153,6 +162,8 @@ function connectEvents() {
     if (Array.isArray(payload.assets)) {
       state.assets = payload.assets;
       if (state.tab === 'workspace' && state.step === 1 && !isEditingWorkspaceForm()) {
+        render();
+      } else if (state.tab === 'works' && !isEditingWorksForm()) {
         render();
       }
     }
