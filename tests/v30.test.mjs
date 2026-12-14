@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import * as creativeFacade from '../miniapp/node/creative-engine.mjs';
 import * as creativeDna from '../miniapp/node/creative/dna.mjs';
@@ -12,7 +13,7 @@ import { createScriptHandlers } from '../miniapp/node/pipeline/scripts.mjs';
 import { CLIENT_FILES, start } from '../miniapp/node/server.mjs';
 import { MCP_PATH, MCP_TOOLS } from '../miniapp/node/mcp.mjs';
 
-const PLUGIN_ROOT = resolve('.');
+const PLUGIN_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
 function createNoopLogger() {
   return { info() {}, warn() {}, error() {} };
@@ -165,9 +166,76 @@ test('v3.0 E2E: POST /api/autopilot/campaign & MCP #29 commerce_autopilot_campai
     assert.equal(camp.compliancePassedCount, 2);
     assert.equal(camp.carouselCardCount, 6);
     assert.equal(camp.items.length, 2);
+    assert.equal(camp.items[0].productionMode, 'multi_shot', 'default productionMode should honor scene recommended multi_shot');
     assert.ok(camp.items[0].platformCopy?.platforms?.douyin?.title);
     assert.ok(camp.items[0].platformCopy?.platforms?.xiaohongshu?.title);
     assert.equal(camp.items[0].carouselCards.length, 3);
+    assert.ok(
+      !JSON.stringify(camp.items[0].platformCopy).includes('全网第一'),
+      'autoFixCompliance must scrub banned superlatives from platformCopy',
+    );
+    assert.ok(
+      !JSON.stringify(camp.items[0].carouselCards).includes('全网第一'),
+      'autoFixCompliance must scrub banned superlatives from carouselCards',
+    );
+
+    // 1b. HTTP 400 validation checks
+    for (const badBody of [
+      { productName: '' },
+      { productName: '测试品', sceneIds: ['nonexistent_scene'] },
+      { productName: '测试品', duration: 999 },
+      { productName: '测试品', brandAssetId: 'missing_brand' },
+    ]) {
+      const badRes = await fetch(`${baseUrl}/api/autopilot/campaign`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(badBody),
+      });
+      assert.equal(badRes.status, 400, `Expected 400 for ${JSON.stringify(badBody)}`);
+    }
+
+    // 1c. Happy-path Autopilot with brandAssetId + ipAvatarAssetId
+    const dummyPng = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64',
+    );
+    const upMedia = await fetch(`${baseUrl}/api/media/upload?filename=ip.png&kind=image`, {
+      method: 'POST',
+      body: dummyPng,
+    }).then((r) => r.json());
+    const brandAsset = await fetch(`${baseUrl}/api/assets`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ type: 'brand', name: '品牌规范A', targetPlatform: 'douyin', hashtags: ['#品牌严选'] }),
+    }).then((r) => r.json());
+    const ipAsset = await fetch(`${baseUrl}/api/assets`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        type: 'model',
+        name: '主理人小美',
+        styleId: 'studio_founder',
+        isDigitalHuman: true,
+        avatarMedia: upMedia.media,
+        posePack: { talking_head: upMedia.media },
+      }),
+    }).then((r) => r.json());
+    const boundCamp = await fetch(`${baseUrl}/api/autopilot/campaign`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        productName: '胶原精华液',
+        sceneIds: ['talking_head'],
+        targetPlatform: 'xiaohongshu',
+        brandAssetId: brandAsset.asset.id,
+        ipAvatarAssetId: ipAsset.asset.id,
+        includeCarouselCards: false,
+      }),
+    }).then((r) => r.json());
+    assert.equal(boundCamp.ok, true, JSON.stringify(boundCamp));
+    assert.equal(boundCamp.cloudVideoCreditsUsed, 0);
+    assert.equal(boundCamp.items[0].ipAvatarBound, true);
+    assert.equal(boundCamp.items[0].targetPlatform, 'xiaohongshu');
 
     // 2. MCP tools/list exact count = 29
     const listRes = await fetch(`${baseUrl}${MCP_PATH}`, {
@@ -193,6 +261,7 @@ test('v3.0 E2E: POST /api/autopilot/campaign & MCP #29 commerce_autopilot_campai
             productName: '便携式筋膜枪',
             sellingPoints: ['静音大推力', '口袋便携'],
             sceneIds: ['snacks_daily'],
+            duration: 12,
             includePlatformCopy: true,
             includeCarouselCards: false,
           },

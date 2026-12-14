@@ -680,8 +680,13 @@ export function createScriptHandlers({
     const rules = await loadComplianceRules(context.pluginRoot);
     const platform = normalizePlatform(project.targetPlatform || 'douyin');
 
+    const cleanedSellingPoints = Array.isArray(project.sellingPoints)
+      ? project.sellingPoints.map((pt) => autoFixComplianceText(pt, rules, { platform }))
+      : autoFixComplianceText(project.sellingPoints || '', rules, { platform });
+
     const next = {
       ...project,
+      sellingPoints: cleanedSellingPoints,
       hooks: (project.hooks || []).map((h) => autoFixComplianceText(h, rules, { platform })),
       shots: (project.shots || []).map((s) => ({
         ...s,
@@ -691,6 +696,7 @@ export function createScriptHandlers({
       publishCopy: {
         ...project.publishCopy,
         title: autoFixComplianceText(project.publishCopy?.title || '', rules, { platform }),
+        cta: autoFixComplianceText(project.publishCopy?.cta || '', rules, { platform }),
       },
     };
     const paced = applyPacing(next.shots);

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { CAROUSEL_THEMES } from './carousel-cards.mjs';
 import { normalizePlatform } from './compliance.mjs';
 
 const DEFAULT_SCENES = ['talking_head', 'ugc'];
@@ -39,30 +40,80 @@ export async function runAutopilotCampaign({ pipeline, store, input = {} } = {})
 
   const sellingPoints = normalizeSellingPoints(input.sellingPoints);
   const targetAudience = String(input.targetAudience ?? '').trim();
-  const targetPlatform = normalizePlatform(input.targetPlatform || 'douyin');
+  const explicitPlatform = input.targetPlatform !== undefined && String(input.targetPlatform).trim()
+    ? normalizePlatform(input.targetPlatform)
+    : null;
+  const targetPlatform = explicitPlatform || 'douyin';
   const ratio = String(input.ratio || '9:16').trim() || '9:16';
-  const productionMode = input.productionMode === 'multi_shot' ? 'multi_shot' : 'single';
-  const duration = Number(input.duration) > 0 ? Number(input.duration) : undefined;
-  const autoFixCompliance = input.autoFixCompliance !== false;
-  const includePlatformCopy = input.includePlatformCopy !== false;
-  const includeCarouselCards = Boolean(input.includeCarouselCards);
-  const carouselTheme = ['warm', 'minimal', 'dark'].includes(input.carouselTheme) ? input.carouselTheme : 'warm';
-  const carouselCount = Math.min(4, Math.max(3, Number(input.carouselCount) || 4));
-  const applyAbRoll = input.applyAbRoll !== false;
 
-  const scenes = await pipeline.loadScenes();
-  const validSceneIds = new Set(scenes.map((s) => s.id));
-  const rawScenes = Array.isArray(input.sceneIds) && input.sceneIds.length
-    ? input.sceneIds
-    : (input.sceneId ? [input.sceneId] : DEFAULT_SCENES);
-  const sceneIds = [...new Set(rawScenes.map((id) => String(id ?? '').trim()).filter((id) => validSceneIds.has(id)))]
-    .slice(0, MAX_CAMPAIGN_SCENES);
-  if (!sceneIds.length) {
-    throw Object.assign(new Error('sceneIds 未匹配到有效场景，请检查场景 ID'), {
+  if (input.productionMode !== undefined && input.productionMode !== '' && input.productionMode !== 'single' && input.productionMode !== 'multi_shot') {
+    throw Object.assign(new Error('productionMode 仅支持 single 或 multi_shot'), {
       code: 'INVALID_ARGUMENTS',
       status: 400,
     });
   }
+  const productionMode = (input.productionMode === 'single' || input.productionMode === 'multi_shot')
+    ? input.productionMode
+    : undefined;
+
+  let duration;
+  if (input.duration !== undefined && input.duration !== null && input.duration !== '') {
+    const d = Number(input.duration);
+    if (!Number.isFinite(d) || d <= 0 || d > 60) {
+      throw Object.assign(new Error('duration 必须为 1–60 之间的有效数字'), {
+        code: 'INVALID_ARGUMENTS',
+        status: 400,
+      });
+    }
+    duration = d;
+  }
+
+  const autoFixCompliance = input.autoFixCompliance !== false;
+  const includePlatformCopy = input.includePlatformCopy !== false;
+  const includeCarouselCards = Boolean(input.includeCarouselCards);
+  if (input.carouselTheme !== undefined && !CAROUSEL_THEMES[input.carouselTheme]) {
+    throw Object.assign(new Error(`不支持的轮播卡配色主题：${input.carouselTheme}（仅支持 warm / minimal / dark）`), {
+      code: 'INVALID_ARGUMENTS',
+      status: 400,
+    });
+  }
+  const carouselTheme = input.carouselTheme || 'warm';
+
+  const rawCarouselCount = input.carouselCount !== undefined ? Number(input.carouselCount) : 4;
+  if (!Number.isInteger(rawCarouselCount) || (rawCarouselCount !== 3 && rawCarouselCount !== 4)) {
+    throw Object.assign(new Error('carouselCount 仅支持整数 3 或 4'), {
+      code: 'INVALID_ARGUMENTS',
+      status: 400,
+    });
+  }
+  const carouselCount = rawCarouselCount;
+  const applyAbRoll = input.applyAbRoll !== false;
+
+  const scenes = await pipeline.loadScenes();
+  const validSceneIds = new Set(scenes.map((s) => s.id));
+  let rawScenes;
+  if (input.sceneIds !== undefined) {
+    if (!Array.isArray(input.sceneIds) || !input.sceneIds.length) {
+      throw Object.assign(new Error('sceneIds 必须为非空场景 ID 数组'), {
+        code: 'INVALID_ARGUMENTS',
+        status: 400,
+      });
+    }
+    rawScenes = input.sceneIds;
+  } else if (input.sceneId !== undefined && String(input.sceneId).trim()) {
+    rawScenes = [String(input.sceneId).trim()];
+  } else {
+    rawScenes = DEFAULT_SCENES;
+  }
+  const normalizedInputScenes = [...new Set(rawScenes.map((id) => String(id ?? '').trim()).filter(Boolean))];
+  const invalidScenes = normalizedInputScenes.filter((id) => !validSceneIds.has(id));
+  if (!normalizedInputScenes.length || invalidScenes.length) {
+    throw Object.assign(new Error(`存在无效场景 ID：${invalidScenes.join(', ') || '(空)'}`), {
+      code: 'INVALID_ARGUMENTS',
+      status: 400,
+    });
+  }
+  const sceneIds = normalizedInputScenes.slice(0, MAX_CAMPAIGN_SCENES);
 
   const brandAssetId = String(input.brandAssetId ?? '').trim();
   if (brandAssetId && store?.getAsset) {
@@ -86,74 +137,96 @@ export async function runAutopilotCampaign({ pipeline, store, input = {} } = {})
     }
   }
 
+  if (includeCarouselCards && typeof pipeline.ffmpeg?.checkAvailable === 'function') {
+    const ffStatus = await pipeline.ffmpeg.checkAvailable();
+    if (!ffStatus?.available) {
+      throw Object.assign(new Error('本机未检测到 ffmpeg，无法渲染 3:4 图文轮播卡'), {
+        code: 'INVALID_ARGUMENTS',
+        status: 400,
+      });
+    }
+  }
+
   const campaignId = `camp_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`;
   const items = [];
+  const createdProjectIds = [];
   let compliancePassedCount = 0;
   let carouselCardCount = 0;
 
-  for (const sceneId of sceneIds) {
-    let project = await pipeline.createProject({
-      sceneId,
-      productName,
-      sellingPoints,
-      targetAudience,
-      targetPlatform,
-      ratio,
-      productionMode,
-      ...(duration ? { duration } : {}),
-    });
-
-    if (brandAssetId) {
-      const applied = await pipeline.applyAssetToProject(project.id, brandAssetId);
-      if (applied?.project) project = applied.project;
-    }
-
-    if (ipAvatarAssetId) {
-      const bound = await pipeline.bindIpAvatar(project.id, {
-        assetId: ipAvatarAssetId,
-        applyAbRoll,
+  try {
+    for (const sceneId of sceneIds) {
+      let project = await pipeline.createProject({
+        sceneId,
+        productName,
+        sellingPoints,
+        targetAudience,
+        targetPlatform,
+        ratio,
+        ...(productionMode ? { productionMode } : {}),
+        ...(duration ? { duration } : {}),
       });
-      if (bound?.project) project = bound.project;
-    }
+      createdProjectIds.push(project.id);
 
-    let complianceAutoFixed = false;
-    if (autoFixCompliance && project.compliance && !project.compliance.passed) {
-      project = await pipeline.fixProjectCompliance(project.id);
-      complianceAutoFixed = true;
-    }
-    if (project.compliance?.passed) compliancePassedCount += 1;
+      if (brandAssetId) {
+        const applied = await pipeline.applyAssetToProject(project.id, brandAssetId);
+        if (applied?.project) project = applied.project;
+        if (explicitPlatform && project.targetPlatform !== explicitPlatform) {
+          project = await pipeline.updateScript(project.id, { targetPlatform: explicitPlatform });
+        }
+      }
 
-    let platformCopy = null;
-    if (includePlatformCopy) {
-      const copyRes = await pipeline.getPlatformCopyPack(project.id);
-      platformCopy = copyRes?.pack ?? null;
-    }
+      if (ipAvatarAssetId) {
+        const bound = await pipeline.bindIpAvatar(project.id, {
+          assetId: ipAvatarAssetId,
+          applyAbRoll,
+        });
+        if (bound?.project) project = bound.project;
+      }
 
-    let carouselCards = [];
-    if (includeCarouselCards) {
-      const cardRes = await pipeline.generateCarouselCards(project.id, {
-        count: carouselCount,
-        theme: carouselTheme,
+      let complianceAutoFixed = false;
+      if (autoFixCompliance && project.compliance && !project.compliance.passed) {
+        project = await pipeline.fixProjectCompliance(project.id);
+        complianceAutoFixed = true;
+      }
+      if (project.compliance?.passed) compliancePassedCount += 1;
+
+      let platformCopy = null;
+      if (includePlatformCopy) {
+        const copyRes = await pipeline.getPlatformCopyPack(project.id);
+        platformCopy = copyRes?.pack ?? null;
+      }
+
+      let carouselCards = [];
+      if (includeCarouselCards) {
+        const cardRes = await pipeline.generateCarouselCards(project.id, {
+          count: carouselCount,
+          theme: carouselTheme,
+        });
+        carouselCards = Array.isArray(cardRes?.carouselCards) ? cardRes.carouselCards : [];
+        if (cardRes?.project) project = cardRes.project;
+        carouselCardCount += carouselCards.length;
+      }
+
+      items.push({
+        projectId: project.id,
+        sceneId: project.sceneId,
+        title: project.title,
+        productionMode: project.productionMode,
+        targetPlatform: project.targetPlatform,
+        compliance: project.compliance,
+        complianceAutoFixed,
+        pacing: project.pacing,
+        ipAvatarBound: Boolean(project.ipAvatar?.avatarMedia?.id || project.ipAvatar?.assetId),
+        platformCopy,
+        carouselCards,
+        project,
       });
-      carouselCards = Array.isArray(cardRes?.carouselCards) ? cardRes.carouselCards : [];
-      if (cardRes?.project) project = cardRes.project;
-      carouselCardCount += carouselCards.length;
     }
-
-    items.push({
-      projectId: project.id,
-      sceneId: project.sceneId,
-      title: project.title,
-      productionMode: project.productionMode,
-      targetPlatform: project.targetPlatform,
-      compliance: project.compliance,
-      complianceAutoFixed,
-      pacing: project.pacing,
-      ipAvatarBound: Boolean(project.ipAvatar?.avatarMedia?.id || project.ipAvatar?.assetId),
-      platformCopy,
-      carouselCards,
-      project,
-    });
+  } catch (err) {
+    for (const pid of createdProjectIds) {
+      await pipeline.deleteProject?.(pid).catch(() => {});
+    }
+    throw err;
   }
 
   return {

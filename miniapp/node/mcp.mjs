@@ -7,6 +7,7 @@ function matchesSchemaType(value, expectedType) {
   if (!expectedType) return true;
   if (expectedType === 'string') return typeof value === 'string';
   if (expectedType === 'number') return typeof value === 'number' && Number.isFinite(value);
+  if (expectedType === 'integer') return typeof value === 'number' && Number.isInteger(value);
   if (expectedType === 'boolean') return typeof value === 'boolean';
   if (expectedType === 'array') return Array.isArray(value);
   if (expectedType === 'object') return typeof value === 'object' && value !== null && !Array.isArray(value);
