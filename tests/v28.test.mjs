@@ -154,18 +154,39 @@ test('v2.8 3 机位定妆包生成、媒体保护、PUT /api/assets/:id、MCP #2
       assert.ok(genRes.posePack?.holding_product?.id);
       assert.ok(genRes.posePack?.side_interact?.id);
       assert.ok(genRes.asset?.id);
+      assert.equal(genRes.asset.payload.avatarMedia?.id, genRes.asset.payload.posePack?.talking_head?.id);
 
-      // Verify storage prune protects all posePack media IDs
+      // Verify storage prune with minAgeMs: 0 deletes unreferenced orphan while protecting posePack media IDs
+      const orphanRes = await fetch(`${base}/api/media/upload?filename=orphan-check.png&kind=image`, {
+        method: 'POST',
+        body: ONE_PIXEL_PNG,
+      }).then((r) => r.json());
+      assert.ok(orphanRes.media?.id);
+
       const pruneRes = await fetch(`${base}/api/storage/prune`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({}),
+        body: JSON.stringify({ minAgeMs: 0 }),
       }).then((r) => r.json());
-      assert.equal(typeof pruneRes.removedFiles, 'number');
+      assert.ok(pruneRes.removedFiles >= 1, 'Expected unreferenced orphan file to be pruned');
       for (const poseMedia of Object.values(genRes.asset.payload.posePack)) {
         const checkMedia = await fetch(`${base}/api/media/${poseMedia.id}`);
         assert.equal(checkMedia.status, 200, `posePack media ${poseMedia.id} must remain protected after prune`);
       }
+
+      // PUT /api/assets/:id 404 on missing & 400 on invalid media ID
+      const missingPut = await fetch(`${base}/api/assets/asset_does_not_exist`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'test' }),
+      });
+      assert.equal(missingPut.status, 404);
+      const badMediaPut = await fetch(`${base}/api/assets/${genRes.asset.id}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ avatarMedia: { id: 'nonexistent_media_id' } }),
+      });
+      assert.equal(badMediaPut.status, 400);
 
       // 2. PUT /api/assets/:id updates IP name & catchphrases
       const putRes = await fetch(`${base}/api/assets/${genRes.asset.id}`, {
@@ -302,6 +323,53 @@ test('v2.8 3 机位定妆包生成、媒体保护、PUT /api/assets/:id、MCP #2
         const child = await fetch(`${base}/api/projects/${item.projectId}`).then((r) => r.json());
         assert.equal(child.project.ipAvatar?.assetId, genRes.asset.id);
         assert.equal(child.project.targetPlatform, 'xiaohongshu');
+      }
+
+      // 6. MCP commerce_update_ip_avatar rejects non-model (brand) asset
+      const badMcpRes = await fetch(`${base}/mcp/commerce`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 29,
+          method: 'tools/call',
+          params: {
+            name: 'commerce_update_ip_avatar',
+            arguments: { assetId: brandRes.asset.id, name: '不应成功' },
+          },
+        }),
+      }).then((r) => r.json());
+      assert.ok(badMcpRes.error || badMcpRes.result?.isError, 'MCP commerce_update_ip_avatar must reject brand asset');
+
+      // 7. Multi-shot flagship_h3 + IP sends collection reference_images
+      submittedLog.length = 0;
+      const h3ProjRes = await fetch(`${base}/api/projects`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sceneId: 'talking_head',
+          productName: '冰感防晒袖套',
+          productionMode: 'multi_shot',
+          duration: 15,
+          tier: 'flagship_h3',
+        }),
+      }).then((r) => r.json());
+      await fetch(`${base}/api/projects/${h3ProjRes.project.id}/bind-ip-avatar`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ assetId: genRes.asset.id, applyAbRoll: true }),
+      });
+      await fetch(`${base}/api/projects/${h3ProjRes.project.id}/generate-video`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ tier: 'flagship_h3', productionMode: 'multi_shot' }),
+      });
+      for (let t = 0; t < 80 && submittedLog.length < 3; t += 1) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.equal(submittedLog.length, 3);
+      for (const reqBody of submittedLog) {
+        assert.ok(Array.isArray(reqBody.reference_images) && reqBody.reference_images.length >= 1, 'flagship_h3 multi-shot IP should send collection reference_images');
       }
     } finally {
       await app.dispose();

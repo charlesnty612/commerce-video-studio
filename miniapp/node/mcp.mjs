@@ -912,7 +912,7 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
       }
       if (toolName === 'commerce_update_ip_avatar') {
         const { assetId, ...patch } = args ?? {};
-        const asset = await pipeline.updateAsset(assetId, patch);
+        const asset = await pipeline.updateAsset(assetId, patch, { expectedType: 'model' });
         return jsonRpcResult(res, id, toolSuccess({
           asset,
           note: `已更新数字人 IP 档案「${asset.name}」（${asset.id}）。`,

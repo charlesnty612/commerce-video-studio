@@ -306,13 +306,14 @@ export function createVideoJobHandlers({
         hasIpAvatar: Boolean(shotIpUrl),
         hasVoiceSample: false,
       });
+      const submitMode = tier.id === 'flagship_h3' && effectiveRefs.length ? 'collection' : 'keyframe';
       const submitted = await matrix.submitVideo({
         model: tier.model,
         prompt,
         duration: shotSubmitDuration(shot.seconds, tier),
         resolution: tier.defaultResolution,
         ratio: project.ratio || '9:16',
-        mode: 'keyframe',
+        mode: submitMode,
         firstFrameUrl: effectiveFirstFrame,
         referenceImageUrls: effectiveRefs,
       });
@@ -671,6 +672,17 @@ export function createVideoJobHandlers({
       let refUrl = await uploadFrameUrl(project.lockFrame?.id);
       if (!refUrl) refUrl = productUrls[0] || '';
 
+      const sortedShots = [...(project.shots || [])].sort((a, b) => (a.order || 0) - (b.order || 0));
+      const shotIdx = Math.max(0, sortedShots.findIndex((s) => s.id === shot.id));
+      const selectedPose = project.ipAvatar
+        ? selectIpPoseForShot(project.ipAvatar, shot, shotIdx, sortedShots.length)
+        : { poseId: 'talking_head', media: null };
+      const shotIpUrl = selectedPose.media ? await uploadFrameUrl(selectedPose.media.id) : '';
+      const effectiveFirstFrame = shotIpUrl || refUrl;
+      const effectiveRefs = shotIpUrl
+        ? [shotIpUrl, ...productUrls.filter((u) => u && u !== shotIpUrl)]
+        : (refUrl ? [refUrl] : []);
+
       let voiceMediaId = job.voiceMediaId ?? null;
       let voiceText = job.voiceText || '';
       let bgmMediaId = job.bgmMediaId ?? null;
@@ -688,20 +700,21 @@ export function createVideoJobHandlers({
         workflowOption: project.workflowChoice ?? null,
         tierId: tier.id,
         shot,
-        refCount: refUrl ? 1 : 0,
+        refCount: shotIpUrl ? productUrls.filter((u) => u && u !== shotIpUrl).length : (refUrl ? 1 : 0),
         useFirstLast: false,
-        hasIpAvatar: false,
+        hasIpAvatar: Boolean(shotIpUrl),
         hasVoiceSample: false,
       });
+      const submitMode = tier.id === 'flagship_h3' && effectiveRefs.length ? 'collection' : 'keyframe';
       const submitted = await matrix.submitVideo({
         model: tier.model,
         prompt,
         duration: shotSubmitDuration(shot.seconds, tier),
         resolution: tier.defaultResolution,
         ratio: project.ratio || '9:16',
-        mode: 'keyframe',
-        firstFrameUrl: refUrl,
-        referenceImageUrls: refUrl ? [refUrl] : [],
+        mode: submitMode,
+        firstFrameUrl: effectiveFirstFrame,
+        referenceImageUrls: effectiveRefs,
       });
 
       await updateJobProgress(jobId, 68, '单镜重抽渲染排队中...', {

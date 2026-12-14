@@ -1745,7 +1745,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       ok: true,
       style,
       generatePosePack,
-      posePack,
+      posePack: asset?.payload?.posePack ?? posePack,
       candidates,
       sourcePhotos,
       voiceSampleMedia,
@@ -1769,6 +1769,19 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       }
       if (targetAsset.type !== 'model') {
         throw Object.assign(new Error('仅支持绑定数字人/出镜人设（model）类型资产'), { code: 'INVALID_ARGUMENTS', status: 400 });
+      }
+      const tp = targetAsset.payload || {};
+      const hasDigitalMedia = Boolean(
+        tp.avatarMedia?.id
+        || tp.posePack?.talking_head?.id
+        || tp.posePack?.holding_product?.id
+        || tp.posePack?.side_interact?.id,
+      );
+      if (tp.isDigitalHuman === false || !hasDigitalMedia) {
+        throw Object.assign(new Error('该出镜人设资产缺少数字人定妆照，请先生成数字人 IP 定妆照后再绑定'), {
+          code: 'INVALID_ARGUMENTS',
+          status: 400,
+        });
       }
       const res = await assetHandlers.applyAssetToProject(projectId, input.assetId);
       boundAsset = res.asset;
