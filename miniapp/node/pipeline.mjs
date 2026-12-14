@@ -41,7 +41,7 @@ import {
 import { createAssetHandlers } from './pipeline/assets.mjs';
 import { createDeliveryHandlers } from './pipeline/delivery.mjs';
 import { createVideoJobHandlers } from './pipeline/video-jobs.mjs';
-import { buildWinnerClonePayload, normalizeMetrics } from './metrics.mjs';
+import { buildWinnerClonePayload, normalizeMetrics, summarizeAnalytics } from './metrics.mjs';
 
 export { isJobPollExpired };
 
@@ -1817,6 +1817,11 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     return { ok: true, project: latest, asset: boundAsset, ipAvatar: latest?.ipAvatar ?? ipAvatar };
   }
 
+  async function getAnalyticsSummary() {
+    const [projects, scenes] = await Promise.all([store.listProjects(), loadScenes()]);
+    return { ok: true, summary: summarizeAnalytics(projects, scenes) };
+  }
+
   async function updateProjectMetrics(projectId, input = {}) {
     const project = await store.getProject(projectId);
     if (!project) {
@@ -1899,6 +1904,9 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     exportDeliveryBundle: deliveryHandlers.exportDeliveryBundle,
     extractCustomCoverFrame: deliveryHandlers.extractCustomCoverFrame,
     localizeProject: deliveryHandlers.localizeProject,
+    getPlatformCopyPack: deliveryHandlers.getPlatformCopyPack,
+    generateCarouselCards: deliveryHandlers.generateCarouselCards,
+    getAnalyticsSummary,
     updateProjectMetrics,
     cloneWinnerProject,
     runProjectQc: deliveryHandlers.runProjectQc,

@@ -173,3 +173,189 @@ export function buildWinnerClonePayload(project, { variantTag = '' } = {}) {
     clonedWinningVariant: desiredTag || null,
   };
 }
+
+
+/**
+ * v2.9 聚合全作品库的投流复盘数据、爆款排行榜、场景/平台转化拆解与行动洞察。
+ */
+export function summarizeAnalytics(projects = [], scenes = []) {
+  const list = Array.isArray(projects) ? projects : [];
+  const sceneNameMap = new Map((Array.isArray(scenes) ? scenes : []).map((s) => [s.id, s.name || s.id]));
+  const safeNum = (val, max = 1e9) => clampNum(val, 0, max, 0);
+
+  const tracked = list.filter((p) => {
+    const m = p?.metrics;
+    if (!m) return false;
+    return safeNum(m.impressions) > 0 || safeNum(m.retention3s, 100) > 0 || safeNum(m.ctr, 100) > 0 || safeNum(m.orders) > 0 || safeNum(m.score, 100) > 0;
+  });
+
+  const totalProjects = list.length;
+  const trackedCount = tracked.length;
+  let totalImpressions = 0;
+  let totalOrders = 0;
+  let sumRet = 0;
+  let retCount = 0;
+  let sumCtr = 0;
+  let ctrCount = 0;
+  let sumScore = 0;
+
+  const sceneMap = new Map();
+  const platformMap = new Map();
+
+  for (const p of list) {
+    const sid = p?.sceneId || 'template';
+    if (!sceneMap.has(sid)) {
+      sceneMap.set(sid, {
+        sceneId: sid,
+        sceneName: sceneNameMap.get(sid) || sid,
+        projectCount: 0,
+        trackedCount: 0,
+        totalOrders: 0,
+        sumScore: 0,
+        sumRet: 0,
+        retCount: 0,
+        sumCtr: 0,
+        ctrCount: 0,
+      });
+    }
+    sceneMap.get(sid).projectCount += 1;
+
+    const plat = p?.targetPlatform || 'douyin';
+    if (!platformMap.has(plat)) {
+      platformMap.set(plat, {
+        platform: plat,
+        projectCount: 0,
+        trackedCount: 0,
+        totalOrders: 0,
+        sumScore: 0,
+      });
+    }
+    platformMap.get(plat).projectCount += 1;
+  }
+
+  for (const p of tracked) {
+    const m = p.metrics;
+    const imp = safeNum(m.impressions);
+    const ord = safeNum(m.orders);
+    const ret = safeNum(m.retention3s, 100);
+    const ctr = safeNum(m.ctr, 100);
+    const sc = safeNum(m.score, 100);
+    const hasTopFunnel = imp > 0 || ret > 0 || ctr > 0;
+    totalImpressions += imp;
+    totalOrders += ord;
+    if (hasTopFunnel) {
+      sumRet += ret;
+      retCount += 1;
+      sumCtr += ctr;
+      ctrCount += 1;
+    }
+    sumScore += sc;
+
+    const sRec = sceneMap.get(p.sceneId || 'template');
+    if (sRec) {
+      sRec.trackedCount += 1;
+      sRec.totalOrders += ord;
+      sRec.sumScore += sc;
+      if (hasTopFunnel) {
+        sRec.sumRet += ret;
+        sRec.retCount += 1;
+        sRec.sumCtr += ctr;
+        sRec.ctrCount += 1;
+      }
+    }
+    const pRec = platformMap.get(p.targetPlatform || 'douyin');
+    if (pRec) {
+      pRec.trackedCount += 1;
+      pRec.totalOrders += ord;
+      pRec.sumScore += sc;
+    }
+  }
+
+  const avgRetention3s = retCount ? Number((sumRet / retCount).toFixed(2)) : 0;
+  const avgCtr = ctrCount ? Number((sumCtr / ctrCount).toFixed(2)) : 0;
+  const avgScore = trackedCount ? Math.round(sumScore / trackedCount) : 0;
+
+  const leaderboard = tracked
+    .map((p) => ({
+      projectId: p.id,
+      title: p.title || p.productName || '未命名项目',
+      productName: p.productName || '',
+      sceneId: p.sceneId || 'template',
+      sceneName: sceneNameMap.get(p.sceneId || 'template') || p.sceneId || 'template',
+      targetPlatform: p.targetPlatform || 'douyin',
+      score: safeNum(p.metrics?.score, 100),
+      impressions: safeNum(p.metrics?.impressions),
+      retention3s: safeNum(p.metrics?.retention3s, 100),
+      ctr: safeNum(p.metrics?.ctr, 100),
+      orders: safeNum(p.metrics?.orders),
+      winningVariantTag: p.metrics?.winningVariantTag || null,
+      updatedAt: p.metrics?.updatedAt || p.updatedAt || '',
+    }))
+    .sort((a, b) => (b.score - a.score) || (b.orders - a.orders) || (b.impressions - a.impressions))
+    .slice(0, 8);
+
+  const sortBreakdown = (a, b) => (
+    ((b.trackedCount > 0 ? 1 : 0) - (a.trackedCount > 0 ? 1 : 0))
+    || (b.avgScore - a.avgScore)
+    || (b.totalOrders - a.totalOrders)
+    || (b.trackedCount - a.trackedCount)
+    || (b.projectCount - a.projectCount)
+  );
+
+  const sceneBreakdown = [...sceneMap.values()]
+    .map((s) => ({
+      sceneId: s.sceneId,
+      sceneName: s.sceneName,
+      projectCount: s.projectCount,
+      trackedCount: s.trackedCount,
+      avgScore: s.trackedCount ? Math.round(s.sumScore / s.trackedCount) : 0,
+      avgRetention3s: s.retCount ? Number((s.sumRet / s.retCount).toFixed(2)) : 0,
+      avgCtr: s.ctrCount ? Number((s.sumCtr / s.ctrCount).toFixed(2)) : 0,
+      totalOrders: s.totalOrders,
+    }))
+    .sort(sortBreakdown);
+
+  const platformBreakdown = [...platformMap.values()]
+    .map((x) => ({
+      platform: x.platform,
+      projectCount: x.projectCount,
+      trackedCount: x.trackedCount,
+      avgScore: x.trackedCount ? Math.round(x.sumScore / x.trackedCount) : 0,
+      totalOrders: x.totalOrders,
+    }))
+    .sort(sortBreakdown);
+
+  const insights = [];
+  if (!trackedCount) {
+    insights.push('尚无已回填投流数据的作品，在任意成片第 3 步录入曝光/3秒留存/CTR/成交即可自动生成爆款排行榜。');
+  } else {
+    const top = leaderboard[0];
+    if (top) {
+      insights.push(`当前榜首「${top.title}」综合分 ${top.score}（3秒留存 ${top.retention3s}% / CTR ${top.ctr}% / 成交 ${top.orders}），建议一键复刻爆款基因或做多语种出海。`);
+    }
+    const bestScene = sceneBreakdown.find((s) => s.trackedCount > 0);
+    if (bestScene) {
+      insights.push(`表现最优场景为「${bestScene.sceneName}」（均分 ${bestScene.avgScore}，累计成交 ${bestScene.totalOrders} 单），可优先围绕该场景批量扩量。`);
+    }
+    if (avgRetention3s > 0 && avgRetention3s < 32) {
+      insights.push(`整体平均 3 秒留存偏低（${avgRetention3s}%），建议开启多版 Hook A/B 测款并用更强反差画面替代平铺直叙开头。`);
+    } else if (avgCtr >= 4.5) {
+      insights.push(`整体平均点击转化表现优秀（CTR ${avgCtr}%），适合同步生成小红书 3:4 图文轮播卡与多平台文案包放大自然流量。`);
+    }
+  }
+
+  return {
+    totalProjects,
+    trackedCount,
+    totalImpressions,
+    totalOrders,
+    avgRetention3s,
+    avgCtr,
+    avgScore,
+    leaderboard,
+    sceneBreakdown,
+    platformBreakdown,
+    insights,
+    generatedAt: new Date().toISOString(),
+  };
+}

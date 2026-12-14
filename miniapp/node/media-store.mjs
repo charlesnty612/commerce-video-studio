@@ -24,7 +24,7 @@ const EXT_BY_KIND = {
   audio: '.mp3',
 };
 
-const TEMP_FILE_PREFIXES = ['mux_', 'multi_', 'thumb_', 'cover_', 'realcut_', 'ab_', 'ratio_', 'loc_', 'post_', 'understand_', 'preview_'];
+const TEMP_FILE_PREFIXES = ['mux_', 'multi_', 'thumb_', 'cover_', 'realcut_', 'ab_', 'ratio_', 'loc_', 'post_', 'understand_', 'preview_', 'carousel_'];
 
 function isTempMediaFile(filename) {
   const name = String(filename || '');

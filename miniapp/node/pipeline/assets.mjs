@@ -65,6 +65,10 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
         addId(loc?.video?.id);
         addId(loc?.thumbnail?.id);
       }
+      // v2.9 小红书 3:4 图文轮播卡保护
+      for (const card of (p.carouselCards || [])) {
+        addId(card?.media?.id);
+      }
     }
 
     for (const a of assets) {

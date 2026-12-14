@@ -8,7 +8,9 @@ import {
   generateSrtDocument,
   normalizePostProduction,
 } from '../post-production.mjs';
+import { generateCarouselCardsForProject } from '../carousel-cards.mjs';
 import { localizeProjectContent, wrapLocalizedCaption } from '../localization.mjs';
+import { buildMultiPlatformCopyPack, formatMultiPlatformCopyText } from '../platform-copy.mjs';
 import { runVideoQc } from '../qc.mjs';
 import { buildPublishCopyText, createZipBuffer } from '../zip-bundle.mjs';
 import { buildVoiceoverText } from './helpers.mjs';
@@ -674,6 +676,18 @@ export function createDeliveryHandlers({
     const copyText = buildPublishCopyText(project);
     entries.push({ name: 'publish-copy.txt', data: copyText, compress: true });
 
+    const platformPack = buildMultiPlatformCopyPack(project);
+    entries.push({ name: 'platform-copy/publish-copy-pack.txt', data: formatMultiPlatformCopyText(platformPack), compress: true });
+    entries.push({ name: 'platform-copy/platform-copy.json', data: JSON.stringify(platformPack, null, 2), compress: true });
+
+    const cards = Array.isArray(project.carouselCards) ? project.carouselCards : [];
+    for (let i = 0; i < cards.length; i += 1) {
+      const card = cards[i];
+      const idx = String(Math.max(1, Math.floor(Number(card?.index) || (i + 1)))).padStart(2, '0');
+      const role = String(card?.role || 'card').replace(/[^A-Za-z0-9_-]/g, '');
+      await appendMedia(card?.media?.id, `carousel_cards/${idx}_${role}_${safeBase}.jpg`);
+    }
+
     const manifest = {
       schemaVersion: 1,
       exportedAt: new Date().toISOString(),
@@ -956,6 +970,44 @@ export function createDeliveryHandlers({
     return { ok: true, localizedExport: exportItem, project: updated };
   }
 
+  /** v2.9：生成四平台差异化发布文案包（抖音/小红书/视频号/TikTok） */
+  async function getPlatformCopyPack(projectId) {
+    const project = await store.getProject(projectId);
+    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
+    const pack = buildMultiPlatformCopyPack(project);
+    return {
+      ok: true,
+      projectId,
+      pack,
+      formattedText: formatMultiPlatformCopyText(pack),
+    };
+  }
+
+  /** v2.9：零积分本地 FFmpeg 生成小红书 3:4 图文轮播卡 */
+  async function generateCarouselCards(projectId, { count = 4, theme = 'warm' } = {}) {
+    const project = await store.getProject(projectId);
+    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
+    const result = await generateCarouselCardsForProject({
+      project,
+      mediaStore,
+      ffmpeg,
+      count,
+      theme,
+    });
+    const updated = await store.updateProject(projectId, (cur) => ({
+      ...cur,
+      carouselCards: result.cards,
+    }));
+    emit('project.updated', { project: updated });
+    return {
+      ok: true,
+      project: updated,
+      theme: result.theme,
+      themeLabel: result.themeLabel,
+      carouselCards: result.cards,
+    };
+  }
+
   return {
     generateAbHookVariants,
     previewVoiceover,
@@ -964,6 +1016,8 @@ export function createDeliveryHandlers({
     exportDeliveryBundle,
     extractCustomCoverFrame,
     localizeProject,
+    getPlatformCopyPack,
+    generateCarouselCards,
     runProjectQc,
   };
 }

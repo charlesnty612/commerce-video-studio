@@ -788,6 +788,60 @@ export function createFfmpeg(context = {}) {
     }
   }
 
+  async function renderImageCard({
+    backgroundImagePath = null,
+    outputPath,
+    assPath = null,
+    width = 900,
+    height = 1200,
+    bgColor = '0x221612',
+    darken = true,
+  } = {}) {
+    const caps = await checkCapabilities();
+    if (assPath && !caps.ass) {
+      throw Object.assign(new Error('当前 ffmpeg 缺少 libass 字幕滤镜，无法渲染图文卡片文字层'), {
+        code: 'FFMPEG_NO_ASS',
+        status: 400,
+      });
+    }
+    const safeBgColor = /^(?:0x[0-9a-fA-F]{6}|#[0-9a-fA-F]{6}|[a-zA-Z]{3,20})$/.test(String(bgColor || '').trim())
+      ? String(bgColor).trim()
+      : '0x1a1625';
+    const w = Math.max(320, Math.min(2400, Number(width) || 900));
+    const h = Math.max(320, Math.min(2400, Number(height) || 1200));
+    const args = ['-y'];
+    const filters = [];
+    if (backgroundImagePath) {
+      args.push('-i', String(backgroundImagePath));
+      filters.push(`scale=${w}:${h}:force_original_aspect_ratio=increase`, `crop=${w}:${h}`, 'setsar=1');
+      if (darken) filters.push('eq=brightness=-0.16:saturation=1.06');
+    } else {
+      args.push('-f', 'lavfi', '-i', `color=c=${safeBgColor}:s=${w}x${h}:d=1`);
+    }
+    if (assPath && caps.ass) {
+      filters.push(`ass='${escapeFilterPath(assPath)}'`);
+    }
+    if (filters.length) {
+      args.push('-vf', filters.join(','));
+    }
+    args.push('-frames:v', '1', '-q:v', '2', String(outputPath));
+    try {
+      await runBinary('ffmpeg', args, 25_000);
+      return outputPath;
+    } catch (err) {
+      if (backgroundImagePath) {
+        const fallbackArgs = ['-y', '-f', 'lavfi', '-i', `color=c=${safeBgColor}:s=${w}x${h}:d=1`];
+        if (assPath && caps.ass) {
+          fallbackArgs.push('-vf', `ass='${escapeFilterPath(assPath)}'`);
+        }
+        fallbackArgs.push('-frames:v', '1', '-q:v', '2', String(outputPath));
+        await runBinary('ffmpeg', fallbackArgs, 20_000);
+        return outputPath;
+      }
+      throw err;
+    }
+  }
+
   async function transcodeAspectRatio({ videoPath, outputPath, ratio = '1:1', fitMode = 'blur_pad' } = {}) {
     const dims = RATIO_DIMENSIONS[ratio] ?? RATIO_DIMENSIONS['1:1'];
     const info = await probe(videoPath).catch(() => ({ hasAudio: false }));
@@ -894,6 +948,7 @@ export function createFfmpeg(context = {}) {
     assembleMultiShotVideo,
     extractThumbnail,
     renderCoverCard,
+    renderImageCard,
     transcodeAspectRatio,
     applyAudioSpeed,
     detectQualityMetrics,
