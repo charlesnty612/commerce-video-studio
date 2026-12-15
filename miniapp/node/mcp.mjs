@@ -1,4 +1,4 @@
-import { checkComplianceText, loadComplianceRules, normalizePlatform } from './compliance.mjs';
+import { checkComplianceText, loadComplianceRules, normalizeComplianceConfig, normalizePlatform } from './compliance.mjs';
 import { sendWebhookNotification } from './webhook.mjs';
 
 export const MCP_PATH = '/mcp/commerce';
@@ -115,6 +115,10 @@ export const MCP_TOOLS = [
         postProduction: {
           type: 'object',
           description: '可选：商业后期包装配置（subtitlesEnabled/subtitleStyle/badgeEnabled/badgeText/priceTag/transition/bgmDucking/coverCardEnabled/coverTitle）',
+        },
+        useViralDna: {
+          type: 'boolean',
+          description: '可选：是否自动注入账号自学习的高转化爆款基因配方（v3.2）',
         },
       },
       additionalProperties: false,
@@ -639,6 +643,7 @@ export const MCP_TOOLS = [
         bundle: { type: 'object', description: 'import_assets 时的资产/模板 JSON 包' },
       },
       required: ['action'],
+      additionalProperties: false,
     },
   },
   {
@@ -649,7 +654,9 @@ export const MCP_TOOLS = [
       properties: {
         projectId: { type: 'string', description: '可选：指定项目 ID 以返回该项目的独立成本与 ROI 建议' },
       },
+      additionalProperties: false,
     },
+    annotations: { readOnlyHint: true },
   },
   {
     name: 'commerce_schedule_and_notify',
@@ -667,6 +674,7 @@ export const MCP_TOOLS = [
         webhook: { type: 'object', description: 'Webhook 配置：{ url, channel: feishu|wecom|dingtalk|generic, dryRun }' },
       },
       required: ['action'],
+      additionalProperties: false,
     },
   },
 ];
@@ -776,7 +784,9 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
       }
 
       if (toolName === 'commerce_create_project') {
-        const project = await pipeline.createProject(args);
+        const project = args?.useViralDna
+          ? await pipeline.createProjectWithViralDna(args)
+          : await pipeline.createProject(args);
         return jsonRpcResult(res, id, toolSuccess({ project }));
       }
 
@@ -818,17 +828,19 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
         const rules = await loadComplianceRules(context.pluginRoot);
         let textToScan = String(args.text ?? '');
         let platform = args.platform ? normalizePlatform(args.platform) : 'all';
+        let customLists = {};
         if (args.projectId) {
           const project = await store.getProject(args.projectId);
           if (!project) return jsonRpcResult(res, id, toolFailure(`项目 ${args.projectId} 不存在`));
           if (!args.platform && project.targetPlatform) platform = normalizePlatform(project.targetPlatform);
+          customLists = normalizeComplianceConfig(project.complianceConfig);
           textToScan = [
             ...(project.hooks || []),
             ...(project.shots || []).map((s) => `${s.voiceover || ''}\n${s.onScreenText || ''}`),
             project.publishCopy?.title || '',
           ].join('\n');
         }
-        const report = checkComplianceText(textToScan, rules, { platform });
+        const report = checkComplianceText(textToScan, rules, { platform, ...customLists });
         return jsonRpcResult(res, id, toolSuccess(report));
       }
 

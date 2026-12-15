@@ -687,10 +687,29 @@ export function renderWorks(root) {
       render();
     }
   });
-  document.getElementById('worksSearchInput')?.addEventListener('input', (e) => {
-    state.worksFilter.q = e.target.value;
-    render();
-  });
+  const searchInputEl = document.getElementById('worksSearchInput');
+  if (searchInputEl) {
+    let composing = false;
+    const applySearchFilter = (el) => {
+      const caret = el.selectionStart ?? el.value.length;
+      state.worksFilter.q = el.value;
+      render();
+      const fresh = document.getElementById('worksSearchInput');
+      if (fresh) {
+        fresh.focus();
+        try { fresh.setSelectionRange(caret, caret); } catch {}
+      }
+    };
+    searchInputEl.addEventListener('compositionstart', () => { composing = true; });
+    searchInputEl.addEventListener('compositionend', (e) => {
+      composing = false;
+      applySearchFilter(e.target);
+    });
+    searchInputEl.addEventListener('input', (e) => {
+      if (composing || e.isComposing) return;
+      applySearchFilter(e.target);
+    });
+  }
   document.getElementById('worksSceneFilter')?.addEventListener('change', (e) => {
     state.worksFilter.scene = e.target.value;
     render();
@@ -776,8 +795,12 @@ export function renderWorks(root) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(parsed),
       });
-      const freshAssets = await apiFetch('/api/assets');
+      const [freshAssets, freshTemplates] = await Promise.all([
+        apiFetch('/api/assets'),
+        apiFetch('/api/templates'),
+      ]);
       state.assets = freshAssets.assets || state.assets;
+      state.customTemplates = freshTemplates.templates || state.customTemplates;
       toast(`已导入 ${res.importedAssetCount || 0} 个资产与 ${res.importedTemplateCount || 0} 个模板`);
       render();
     } catch (err) {

@@ -263,6 +263,14 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     const jobMode = tier.id === 'real_cut' ? 'real_cut' : productionMode;
 
     const jobId = `job_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`;
+    void ledger.record({
+      projectId,
+      type: 'video_gen',
+      tier: tier.id,
+      shotCount: jobMode === 'multi_shot' ? Math.max(1, (project.shots || []).filter((s) => s.clipSource !== 'real').length) : 1,
+      note: `视频生成任务 (${jobMode}/${tier.id})`,
+    }).catch(() => {});
+
     const job = await store.saveJob({
       id: jobId,
       projectId,
@@ -1312,7 +1320,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       deletedCount: deletedIds.length,
       deletedIds,
       skippedIds,
-      prunedFiles: pruneResult?.deletedFiles ?? 0,
+      prunedFiles: pruneResult?.removedFiles ?? 0,
       freedBytes: pruneResult?.freedBytes ?? 0,
     };
   }
