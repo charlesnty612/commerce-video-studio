@@ -158,7 +158,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'commerce_update_script',
-    description: '直接修改带货项目的黄金3秒开头、分镜画面描述/口播台词/屏幕花字或发布标题，修改后自动重算违禁词合规结果并实时同步到工作台页面。',
+    description: '修改带货项目的黄金3秒开头、分镜文案/运镜或发布文案：shots 按分镜 id 增量更新（只更新传入字段）；删除分镜用 deletedShotIds；新增/删除分镜也可用 commerce_manage_workbench 的 add_shot/remove_shot，重排/裁剪用 commerce_edit_shots。修改后自动重算口播节奏与违禁词合规结果并实时同步到工作台页面。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -167,8 +167,24 @@ export const MCP_TOOLS = [
         selectedHookIndex: { type: 'number', description: '选中的开头索引（0-2）' },
         shots: {
           type: 'array',
-          description: '分镜列表，每条包含 role, seconds, visualCn, voiceover, onScreenText',
-          items: { type: 'object' },
+          description: '增量编辑分镜列表：每条应带 id（来自 commerce_get_project）定位已有分镜；只更新 role/seconds/visualCn/cameraHint/voiceover/onScreenText 六个字段，未传字段保留原值；未知 id 忽略，不会新增/删除/重排分镜；缺 id 时按位置对应现有分镜（不推荐，建议始终传 id）。',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', description: '已有分镜 ID（如 shot_1），建议始终传入' },
+              role: { type: 'string', description: '镜头角色' },
+              seconds: { type: 'number', description: '该镜秒数' },
+              visualCn: { type: 'string', description: '画面描述' },
+              cameraHint: { type: 'string', description: '运镜方式' },
+              voiceover: { type: 'string', description: '口播台词' },
+              onScreenText: { type: 'string', description: '屏幕花字' },
+            },
+          },
+        },
+        deletedShotIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '可选：要删除的分镜 ID 列表（至少保留 1 个分镜）；按 id 删除后自动重排 order 并重算总时长',
         },
         publishCopy: {
           type: 'object',
@@ -387,7 +403,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'commerce_create_batch',
-    description: '创建批量矩阵生产任务：支持“单商品多场景裂变”（single_product_multi_scene）或“多 SKU 套模板量产”（multi_sku_template），内置并发限流与配额预估。',
+    description: '创建批量矩阵生产任务：支持“单商品多场景裂变”（single_product_multi_scene）或“多 SKU 套模板量产”（multi_sku_template），内置并发限流与配额预估。警告：autoGenerate 默认为 true，会为批次内每个子项目发起视频成片生成并消耗用户的 MiniMax 视频额度；请务必在用户明确确认后再调用，若只需先创建子项目可传 autoGenerate:false。',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -419,7 +435,7 @@ export const MCP_TOOLS = [
         ipAvatarAssetId: { type: 'string', description: '可选：整批自动绑定的数字人 IP（model）资产 ID' },
         brandAssetId: { type: 'string', description: '可选：整批自动绑定的品牌视觉规范（brand）资产 ID' },
         concurrency: { type: 'number' },
-        autoGenerate: { type: 'boolean' },
+        autoGenerate: { type: 'boolean', description: '可选：创建后是否自动发起视频生成（默认 true，会消耗 MiniMax 视频额度；传 false 仅创建子项目不生成）' },
       },
       required: ['mode'],
     },
@@ -624,7 +640,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'commerce_manage_workbench',
-    description: 'v3.1 工作台管理：支持克隆任意项目(clone)、批量删除旧草稿(bulk_delete)、增删分镜(add_shot/remove_shot)、设置项目级自定义违禁词白/黑名单(update_compliance_lists)以及导入导出资产与模板 JSON(export_assets/import_assets)。',
+    description: 'v3.1 工作台管理：支持克隆任意项目(clone)、批量删除旧草稿(bulk_delete)、增删分镜(add_shot/remove_shot)、设置项目级自定义违禁词白/黑名单(update_compliance_lists，只更新传入的一侧)以及导入导出资产与模板 JSON(export_assets/import_assets)。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -638,8 +654,8 @@ export const MCP_TOOLS = [
         title: { type: 'string', description: '克隆后的新项目标题（可选）' },
         shotId: { type: 'string', description: 'remove_shot 时必填的分镜 ID' },
         shot: { type: 'object', description: 'add_shot 时的分镜配置（role/seconds/visualCn/voiceover/onScreenText）' },
-        allowlist: { type: 'array', items: { type: 'string' }, description: '项目级自定义合规白名单' },
-        blocklist: { type: 'array', items: { type: 'string' }, description: '项目级自定义合规黑名单' },
+        allowlist: { type: 'array', items: { type: 'string' }, description: '项目级自定义合规白名单（不传则保留项目当前白名单）' },
+        blocklist: { type: 'array', items: { type: 'string' }, description: '项目级自定义合规黑名单（不传则保留项目当前黑名单）' },
         bundle: { type: 'object', description: 'import_assets 时的资产/模板 JSON 包' },
       },
       required: ['action'],
@@ -660,13 +676,13 @@ export const MCP_TOOLS = [
   },
   {
     name: 'commerce_schedule_and_notify',
-    description: 'v3.3 后台定时排队与 Webhook 通知（飞书/企微/钉钉）：创建定时任务(create)、查看队列(list)、取消任务(cancel)、立即触发到期任务(tick)或测试 Webhook 通知(test_webhook)。',
+    description: 'v3.3 后台定时排队与 Webhook 通知（飞书/企微/钉钉）：创建定时任务(create)、查看队列(list)、取消任务(cancel)、立即触发到期任务(tick)或测试 Webhook 通知(test_webhook)。警告：type 为 video / batch 的定时任务（以及 tick 触发它们执行时）会调用视频生成并消耗用户的 MiniMax 视频额度，请务必在用户明确确认后再创建或 tick 执行。',
     inputSchema: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['create', 'list', 'cancel', 'tick', 'test_webhook'], description: '调度/通知操作' },
         scheduleId: { type: 'string', description: 'cancel 时必填的定时任务 ID' },
-        type: { type: 'string', enum: ['autopilot', 'batch', 'video'], description: 'create 时的任务类型' },
+        type: { type: 'string', enum: ['autopilot', 'batch', 'video'], description: 'create 时的任务类型（video 与 batch 执行时会消耗视频生成额度）' },
         title: { type: 'string', description: '任务名称' },
         runAt: { type: 'string', description: '计划执行时间（ISO 时间戳，默认立即到期）' },
         maxRetries: { type: 'number', description: '失败最大指数退避重试次数（0-5）' },
@@ -674,6 +690,25 @@ export const MCP_TOOLS = [
         webhook: { type: 'object', description: 'Webhook 配置：{ url, channel: feishu|wecom|dingtalk|generic, dryRun }' },
       },
       required: ['action'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'commerce_update_project_metrics',
+    description: '录入或更新指定带货项目的投放复盘指标（曝光量、3秒留存、CTR、成交订单、GMV、胜出变体与备注），自动重算综合得分与 ROI 建议；未传字段保留项目旧值。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: '项目 ID' },
+        impressions: { type: 'number', description: '曝光量' },
+        retention3s: { type: 'number', description: '3 秒留存率（%）' },
+        ctr: { type: 'number', description: '点击率 CTR（%）' },
+        orders: { type: 'number', description: '成交订单数' },
+        gmv: { type: 'number', description: '成交金额 GMV（元）' },
+        winningVariantTag: { type: 'string', description: '可选：胜出 A/B Hook 变体标签（如 A/B/C；传空字符串可清除）' },
+        notes: { type: 'string', description: '可选：投放复盘备注（最多 400 字）' },
+      },
+      required: ['projectId'],
       additionalProperties: false,
     },
   },
@@ -817,6 +852,7 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
         if (args.hooks !== undefined) patch.hooks = args.hooks;
         if (args.selectedHookIndex !== undefined) patch.selectedHookIndex = args.selectedHookIndex;
         if (args.shots !== undefined) patch.shots = args.shots;
+        if (args.deletedShotIds !== undefined) patch.deletedShotIds = args.deletedShotIds;
         if (args.publishCopy !== undefined) patch.publishCopy = args.publishCopy;
         if (args.targetPlatform !== undefined) patch.targetPlatform = args.targetPlatform;
         if (args.postProduction !== undefined) patch.postProduction = args.postProduction;
@@ -1119,8 +1155,17 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
           return jsonRpcResult(res, id, toolSuccess({ ok: true, project, shotCount: project.shots.length }));
         }
         if (action === 'update_compliance_lists') {
+          const current = await store.getProject(args.projectId);
+          if (!current) {
+            throw Object.assign(new Error(`项目 ${args.projectId} 不存在`), { code: 'NOT_FOUND', status: 404 });
+          }
+          // 只更新传入的一侧，另一侧沿用项目当前值，避免只传 allowlist 时清空 blocklist。
+          const currentConfig = normalizeComplianceConfig(current.complianceConfig);
           const project = await pipeline.updateScript(args.projectId, {
-            complianceConfig: { allowlist: args.allowlist ?? [], blocklist: args.blocklist ?? [] },
+            complianceConfig: {
+              allowlist: args.allowlist !== undefined ? args.allowlist : currentConfig.allowlist,
+              blocklist: args.blocklist !== undefined ? args.blocklist : currentConfig.blocklist,
+            },
           });
           return jsonRpcResult(res, id, toolSuccess({ ok: true, project, compliance: project.compliance }));
         }
@@ -1173,6 +1218,20 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
           return jsonRpcResult(res, id, toolSuccess(resWh));
         }
         throw Object.assign(new Error(`不支持的 action: ${action}`), { code: 'INVALID_ARGUMENTS' });
+      }
+      if (toolName === 'commerce_update_project_metrics') {
+        // 仅透传实际传入的字段，未传字段由 normalizeMetrics 沿用项目旧值（含 winningVariantTag 的 hasOwnProperty 判断）。
+        const input = {};
+        for (const key of ['impressions', 'retention3s', 'ctr', 'orders', 'gmv', 'winningVariantTag', 'notes']) {
+          if (args[key] !== undefined) input[key] = args[key];
+        }
+        const result = await pipeline.updateProjectMetrics(args.projectId, input);
+        return jsonRpcResult(res, id, toolSuccess({
+          ok: result.ok,
+          metrics: result.metrics,
+          project: result.project,
+          note: '已更新项目投放指标（未传字段保留旧值）；可通过 commerce_get_viral_dna_and_roi 查看最新 ROI 与爆款基因。',
+        }));
       }
       if (toolName === 'commerce_autopilot_campaign') {
         const result = await pipeline.runAutopilotCampaign(args ?? {});

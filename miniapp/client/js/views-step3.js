@@ -183,6 +183,10 @@ function metricsCardHtml(proj) {
           <label>成交订单数</label>
           <input class="input" id="metricsOrders" type="number" min="0" value="${esc(m.orders ?? '')}" placeholder="如 35" />
         </div>
+        <div class="field" style="margin:0;grid-column:1 / -1;">
+          <label>GMV（元）</label>
+          <input class="input" id="metricsGmv" type="number" min="0" step="0.01" value="${esc(m.gmv ?? '')}" placeholder="如 2999.5" />
+        </div>
       </div>
       ${variants.length ? `
         <div class="field" style="margin-bottom:10px;">
@@ -719,6 +723,7 @@ export function renderStep3(container, proj) {
 
   document.getElementById('saveMetricsBtn')?.addEventListener('click', async () => {
     if (state.busyAction) return;
+    const gmvRaw = String(document.getElementById('metricsGmv')?.value ?? '').trim();
     const body = {
       impressions: Number(document.getElementById('metricsImpressions')?.value || 0),
       retention3s: Number(document.getElementById('metricsRetention3s')?.value || 0),
@@ -726,6 +731,10 @@ export function renderStep3(container, proj) {
       orders: Number(document.getElementById('metricsOrders')?.value || 0),
       winningVariantTag: document.getElementById('metricsWinnerVariant')?.value || '',
     };
+    if (gmvRaw !== '') {
+      const gmvVal = Number(gmvRaw);
+      if (Number.isFinite(gmvVal)) body.gmv = gmvVal;
+    }
     state.busyAction = 'metrics';
     render();
     try {

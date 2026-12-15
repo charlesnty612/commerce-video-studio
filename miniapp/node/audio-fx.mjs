@@ -1,3 +1,7 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+
 /**
  * v3.2 零依赖本地音效库与 BGM 淡入淡出滤镜模块。
  *
@@ -117,16 +121,34 @@ export function generateSfxWavBuffer(preset = 'ding', sampleRate = 24000) {
  * 构建 BGM 节拍淡入淡出 FFmpeg 音频滤镜片段。
  */
 export function buildBgmFadeFilter({ durationSec = 10, fadeInSec = 0.8, fadeOutSec = 1.2 } = {}) {
-  const dur = Math.max(1, Number(durationSec) || 10);
+  const rawDur = Number(durationSec);
+  // 显式传入的正时长按真实成片时长计算（下限 0.05 秒），避免 <1 秒成片淡出锚点被钳制到 1 秒而失效
+  const dur = Number.isFinite(rawDur) && rawDur > 0 ? Math.max(0.05, rawDur) : 10;
   const fin = Math.max(0, Math.min(dur * 0.35, Number(fadeInSec) || 0));
   const fout = Math.max(0, Math.min(dur * 0.4, Number(fadeOutSec) || 0));
   const parts = [];
-  if (fin > 0.05) {
+  if (fin >= 0.01) {
     parts.push(`afade=t=in:st=0:d=${fin.toFixed(2)}`);
   }
-  if (fout > 0.05) {
+  if (fout >= 0.01) {
     const st = Math.max(0, dur - fout);
     parts.push(`afade=t=out:st=${st.toFixed(2)}:d=${fout.toFixed(2)}`);
   }
   return parts.join(',');
+}
+
+/**
+ * 将指定音效预设合成为临时 WAV 文件写入目标目录并返回路径；preset 为 none 时返回 null。
+ */
+export async function writeSfxWavFile(preset = 'ding', dir) {
+  const type = normalizeSfxPreset(preset);
+  if (type === 'none') return null;
+  if (!dir) throw new Error('writeSfxWavFile 需要指定输出目录');
+  const wav = generateSfxWavBuffer(type);
+  if (!wav) return null;
+  const targetDir = String(dir);
+  await mkdir(targetDir, { recursive: true });
+  const filePath = join(targetDir, `sfx-${type}-${randomUUID().slice(0, 8)}.wav`);
+  await writeFile(filePath, wav);
+  return filePath;
 }

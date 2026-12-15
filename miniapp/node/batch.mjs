@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { buildBatchZipEntries, parseSkuCsvText } from './batch-csv.mjs';
+import { getJobPollAgeLimitMs } from './pipeline/helpers.mjs';
 import { createZipBuffer } from './zip-bundle.mjs';
 
 const BATCH_MODES = new Set(['single_product_multi_scene', 'multi_sku_template']);
@@ -12,6 +13,8 @@ const TIER_CREDIT_WEIGHT = {
 const ITEM_POLL_MS = 250;
 const SINGLE_ITEM_TIMEOUT_MS = 30 * 60 * 1000;
 const MULTI_ITEM_TIMEOUT_MS = 60 * 60 * 1000;
+/** 作业自身轮询上限之外的余量：多镜任务上限更长时，等待时间跟着放宽。 */
+const JOB_TIMEOUT_MARGIN_MS = 5 * 60 * 1000;
 
 function normalizeSellingPoints(value) {
   if (Array.isArray(value)) {
@@ -54,30 +57,64 @@ function summarizeBatchStatus(items) {
 export function createBatchManager({ store, pipeline, emit }) {
   let disposed = false;
   const activeTimers = new Set();
+  const activeWaiters = new Set();
   const activeItemKeys = new Set();
 
   function sleepInterruptible(ms) {
     return new Promise((resolve) => {
       if (disposed) return resolve();
-      const t = setTimeout(() => {
-        activeTimers.delete(t);
+      let timer = null;
+      const finish = () => {
+        if (timer) activeTimers.delete(timer);
+        activeWaiters.delete(finish);
         resolve();
-      }, ms);
-      t.unref?.();
-      activeTimers.add(t);
+      };
+      timer = setTimeout(finish, ms);
+      timer.unref?.();
+      activeTimers.add(timer);
+      activeWaiters.add(finish);
     });
   }
 
-  async function waitForJobTerminal(jobId, productionMode = 'single') {
-    const timeoutMs = productionMode === 'multi_shot' ? MULTI_ITEM_TIMEOUT_MS : SINGLE_ITEM_TIMEOUT_MS;
+  async function waitForJobTerminal(jobId, optionsOrMode = 'single') {
+    const options = typeof optionsOrMode === 'function'
+      ? { shouldCancel: optionsOrMode }
+      : (typeof optionsOrMode === 'string' ? { productionMode: optionsOrMode } : (optionsOrMode || {}));
+    const productionMode = options.productionMode === 'multi_shot' ? 'multi_shot' : 'single';
+    const defaultTimeoutMs = productionMode === 'multi_shot' ? MULTI_ITEM_TIMEOUT_MS : SINGLE_ITEM_TIMEOUT_MS;
+    const customTimeoutMs = Number(options.timeoutMs);
+    const hasCustomTimeout = Number.isFinite(customTimeoutMs) && customTimeoutMs > 0;
+    const timeoutMs = hasCustomTimeout ? customTimeoutMs : defaultTimeoutMs;
+    const customPollMs = Number(options.pollMs);
+    const pollMs = Number.isFinite(customPollMs) && customPollMs > 0 ? Math.max(10, customPollMs) : ITEM_POLL_MS;
+    const shouldCancel = typeof options.shouldCancel === 'function' ? options.shouldCancel : null;
+    const timeoutMessage = String(options.timeoutMessage || '批量子任务等待超时');
     const start = Date.now();
-    while (!disposed && Date.now() - start < timeoutMs) {
+    while (!disposed) {
+      if (shouldCancel) {
+        const cancelled = await shouldCancel();
+        if (cancelled) return { status: 'cancelled', cancelled: true, error: '任务已取消' };
+        if (disposed) break;
+      }
       const job = await store.getJob(jobId);
       if (!job) return { status: 'failed', error: '找不到生成任务' };
       if (job.status === 'completed' || job.status === 'failed') return job;
-      await sleepInterruptible(ITEM_POLL_MS);
+      // 8 镜等多镜作业的轮询上限更长（见 getJobPollAgeLimitMs），默认等待时间要跟着放宽，避免作业还在跑就判超时；
+      // 调用方显式传入的 timeoutMs 优先，不被覆盖。
+      const jobLimitMs = Number(getJobPollAgeLimitMs(job));
+      const effectiveTimeoutMs = !hasCustomTimeout && Number.isFinite(jobLimitMs) && jobLimitMs > 0
+        ? Math.max(timeoutMs, jobLimitMs + JOB_TIMEOUT_MARGIN_MS)
+        : timeoutMs;
+      if (Date.now() - start >= effectiveTimeoutMs) {
+        return { status: 'failed', timedOut: true, error: timeoutMessage };
+      }
+      await sleepInterruptible(pollMs);
     }
-    return { status: 'failed', error: disposed ? '服务已关闭' : '批量子任务等待超时' };
+    return {
+      status: 'failed',
+      disposed,
+      error: disposed ? '服务已关闭' : timeoutMessage,
+    };
   }
 
   async function updateBatchItem(batchId, itemId, patch) {
@@ -131,7 +168,7 @@ export function createBatchManager({ store, pipeline, emit }) {
       });
       await updateBatchItem(batch.id, item.itemId, { jobId: job.id });
 
-      const terminal = await waitForJobTerminal(job.id, batch.productionMode);
+      const terminal = await waitForJobTerminal(job.id, { productionMode: batch.productionMode });
       if (disposed) return;
       if (terminal.status === 'completed') {
         const proj = await store.getProject(projectId);
@@ -418,6 +455,8 @@ export function createBatchManager({ store, pipeline, emit }) {
     disposed = true;
     for (const t of activeTimers) clearTimeout(t);
     activeTimers.clear();
+    for (const finish of activeWaiters) finish();
+    activeWaiters.clear();
   }
 
   async function importBatchFromCsv(input = {}) {
@@ -466,6 +505,7 @@ export function createBatchManager({ store, pipeline, emit }) {
     restore,
     listBatches: () => store.listBatches(),
     getBatch: (id) => store.getBatch(id),
+    waitForJobTerminal,
     estimateBatchQuota,
     dispose,
   };

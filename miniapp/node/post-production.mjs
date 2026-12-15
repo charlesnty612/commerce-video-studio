@@ -60,12 +60,13 @@ export const TRANSITION_TYPES = Object.freeze([
 
 const VALID_TRANSITIONS = new Set(TRANSITION_TYPES.map((t) => t.id));
 
-export const SAFE_ZONE_PRESETS = Object.freeze({
+// 使用无原型对象，避免 constructor / __proto__ 等原型链键被当作合法预设。
+export const SAFE_ZONE_PRESETS = Object.freeze(Object.assign(Object.create(null), {
   default: { id: 'default', label: '通用居中安全区', marginL: 48, marginR: 48, marginV: 140 },
   douyin: { id: 'douyin', label: '抖音安全区（避让右侧点赞与底部文案）', marginL: 48, marginR: 136, marginV: 240 },
   xiaohongshu: { id: 'xiaohongshu', label: '小红书安全区（避让底部互动栏）', marginL: 52, marginR: 112, marginV: 210 },
   channels: { id: 'channels', label: '微信视频号安全区（避让底部评论区）', marginL: 48, marginR: 120, marginV: 225 },
-});
+}));
 
 export const SUBTITLE_FONTS = Object.freeze([
   { id: 'auto', label: '系统默认中文字体（推荐）' },
@@ -115,9 +116,21 @@ function normalizeMediaRef(m) {
   };
 }
 
+/**
+ * 清洗 ASS Style 行中的字体名：移除换行、逗号、花括号、反斜杠与其他控制字符，
+ * 合并空白并截断到 48 字符；清洗结果为空时返回空字符串，由调用方回退到自动字体检测。
+ */
+function sanitizeAssFontName(name) {
+  return String(name ?? '')
+    .replace(/[\r\n,{}\\\u0000-\u001f\u007f-\u009f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 48);
+}
+
 export function normalizePostProduction(input = null) {
   const raw = input && typeof input === 'object' ? input : {};
-  const styleId = typeof raw.subtitleStyle === 'string' && SUBTITLE_STYLES[raw.subtitleStyle]
+  const styleId = typeof raw.subtitleStyle === 'string' && Object.hasOwn(SUBTITLE_STYLES, raw.subtitleStyle)
     ? raw.subtitleStyle
     : DEFAULT_POST_PRODUCTION.subtitleStyle;
   const transition = typeof raw.transition === 'string' && VALID_TRANSITIONS.has(raw.transition)
@@ -163,10 +176,10 @@ export function normalizePostProduction(input = null) {
     watermarkMedia: normalizeMediaRef(raw.watermarkMedia),
     watermarkPosition: wmPos,
     watermarkOpacity,
-    safeZonePreset: typeof raw.safeZonePreset === 'string' && SAFE_ZONE_PRESETS[raw.safeZonePreset]
+    safeZonePreset: typeof raw.safeZonePreset === 'string' && Object.hasOwn(SAFE_ZONE_PRESETS, raw.safeZonePreset)
       ? raw.safeZonePreset
       : DEFAULT_POST_PRODUCTION.safeZonePreset,
-    subtitleFont: String(raw.subtitleFont ?? 'auto').trim().slice(0, 48) || 'auto',
+    subtitleFont: sanitizeAssFontName(raw.subtitleFont) || 'auto',
     karaokeHighlight: raw.karaokeHighlight !== undefined ? Boolean(raw.karaokeHighlight) : DEFAULT_POST_PRODUCTION.karaokeHighlight,
     sfxPreset: ['none', 'whoosh', 'ding', 'countdown'].includes(String(raw.sfxPreset || '').toLowerCase())
       ? String(raw.sfxPreset).toLowerCase()
@@ -445,7 +458,10 @@ export function generateAssDocument({
 } = {}) {
   const cfg = normalizePostProduction(postProduction);
   const styleDef = SUBTITLE_STYLES[cfg.subtitleStyle] ?? SUBTITLE_STYLES.commerce_pop;
-  const resolvedFont = fontName || (cfg.subtitleFont && cfg.subtitleFont !== 'auto' ? cfg.subtitleFont : '') || detectFontForLocale(targetLang).name || 'Sans';
+  const resolvedFont = sanitizeAssFontName(fontName)
+    || sanitizeAssFontName(cfg.subtitleFont && cfg.subtitleFont !== 'auto' ? cfg.subtitleFont : '')
+    || sanitizeAssFontName(detectFontForLocale(targetLang).name)
+    || 'Sans';
   const highlights = extractCommerceHighlights(project);
 
   const isPortrait = height >= width;
@@ -520,7 +536,10 @@ export function generateCoverCardAss({
   targetLang = '',
 } = {}) {
   const cfg = normalizePostProduction(postProduction);
-  const resolvedFont = fontName || (cfg.subtitleFont && cfg.subtitleFont !== 'auto' ? cfg.subtitleFont : '') || detectFontForLocale(targetLang).name || 'Sans';
+  const resolvedFont = sanitizeAssFontName(fontName)
+    || sanitizeAssFontName(cfg.subtitleFont && cfg.subtitleFont !== 'auto' ? cfg.subtitleFont : '')
+    || sanitizeAssFontName(detectFontForLocale(targetLang).name)
+    || 'Sans';
   const highlights = extractCommerceHighlights(project);
 
   const selectedHook = Array.isArray(project.hooks)

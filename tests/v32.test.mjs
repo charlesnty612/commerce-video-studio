@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import { SFX_PRESETS, buildBgmFadeFilter, generateSfxWavBuffer } from '../miniapp/node/audio-fx.mjs';
 import { estimateEventCredits } from '../miniapp/node/ledger.mjs';
@@ -11,7 +12,7 @@ import { SAFE_ZONE_PRESETS, generateAssDocument, normalizePostProduction } from 
 import { start } from '../miniapp/node/server.mjs';
 import { extractViralDna } from '../miniapp/node/viral-dna.mjs';
 
-const PLUGIN_ROOT = resolve(new URL('..', import.meta.url).pathname);
+const PLUGIN_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
 async function httpJson(base, path, options = {}) {
   const res = await fetch(`${base}${path}`, {

@@ -380,6 +380,15 @@ test('v2.8 3 机位定妆包生成、媒体保护、PUT /api/assets/:id、MCP #2
   } finally {
     cdnServer.closeAllConnections?.();
     await new Promise((r) => cdnServer.close(r));
-    await rm(dir, { recursive: true, force: true });
+    // 后台任务可能在清理期间才落盘（高负载下时序会变），目录被重新写入时短暂重试再删除。
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await rm(dir, { recursive: true, force: true });
+        break;
+      } catch (err) {
+        if (!['ENOTEMPTY', 'EPERM', 'EBUSY'].includes(err?.code) || attempt >= 5) throw err;
+        await new Promise((r) => setTimeout(r, 50 * (attempt + 1)));
+      }
+    }
   }
 });

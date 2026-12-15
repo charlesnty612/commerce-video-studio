@@ -9,6 +9,7 @@ import {
 import { isUnderstandTimeout } from '../ffmpeg.mjs';
 import { normalizePostProduction } from '../post-production.mjs';
 import {
+  MAX_PROJECT_SHOTS,
   applyPacing,
   buildCombinedScriptText,
   describeMatrixText,
@@ -16,6 +17,61 @@ import {
   normalizeShot,
   pickWorkflowOption,
 } from './helpers.mjs';
+import { buildViralDnaPromptLines } from '../viral-dna.mjs';
+
+/** 把卖点输入规范化为字符串数组：支持数组，或按换行 / 顿号 / 逗号拆分的字符串；其余返回 null 表示忽略。 */
+function parseSellingPointsInput(value) {
+  if (Array.isArray(value)) {
+    return value.map((item) => String(item ?? '').trim()).filter(Boolean);
+  }
+  if (typeof value === 'string') {
+    return value.split(/[\r\n,，、]+/).map((item) => item.trim()).filter(Boolean);
+  }
+  return null;
+}
+
+/** 把卖点安全拼成文本：数组用分隔符连接，字符串原样返回，其余返回空串（兼容存量非数组数据）。 */
+function sellingPointsText(value, sep = '、') {
+  if (Array.isArray(value)) return value.map((item) => String(item ?? '').trim()).filter(Boolean).join(sep);
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/** 基于最终写入的最新项目状态同步重算合规，保证 compliance 与落库文案始终一致。 */
+function withCompliance(next, rules) {
+  next.compliance = checkComplianceText(buildCombinedScriptText(next), rules, {
+    platform: normalizePlatform(next.targetPlatform || 'douyin'),
+    ...normalizeComplianceConfig(next.complianceConfig),
+  });
+  return next;
+}
+
+/**
+ * 投影会被 generateScript 结果整组覆盖的分镜字段，用于保存前并发修改签名比对。
+ * 先经 normalizeShot 补齐默认字段，避免测试 / 旧数据缺少 clip* 字段与并发 updateScript 归一化后的形状不一致而误报冲突。
+ */
+function signatureShots(base) {
+  const shots = Array.isArray(base?.shots) ? base.shots : [];
+  return shots.map((shot, idx) => {
+    const normalized = normalizeShot(shot, idx);
+    return {
+      id: normalized.id,
+      order: normalized.order,
+      role: normalized.role,
+      seconds: normalized.seconds,
+      trimStart: normalized.trimStart,
+      trimEnd: normalized.trimEnd,
+      visualCn: normalized.visualCn,
+      cameraHint: normalized.cameraHint,
+      voiceover: normalized.voiceover,
+      onScreenText: normalized.onScreenText,
+      clipMedia: normalized.clipMedia,
+      clipSource: normalized.clipSource,
+      clipStatus: normalized.clipStatus,
+      clipTaskId: normalized.clipTaskId,
+      clipError: normalized.clipError,
+    };
+  });
+}
 
 /**
  * 项目创建、商品多图视觉解读、创意企划套用、爆款参考拉片复刻、脚本生成与合规修复处理器（v3.0 拆分）。
@@ -46,9 +102,11 @@ export function createScriptHandlers({
     const mode = input.mode === 'remix' ? 'remix' : 'product';
     const id = `proj_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`;
     const productName = String(input.productName ?? '').trim() || preset?.sampleProduct || '';
-    const sellingPoints = Array.isArray(input.sellingPoints) && input.sellingPoints.length
-      ? input.sellingPoints
-      : (preset?.sampleSellingPoints ?? []);
+    const inputSellingPoints = parseSellingPointsInput(input.sellingPoints);
+    const presetSellingPoints = parseSellingPointsInput(preset?.sampleSellingPoints) ?? [];
+    const sellingPoints = inputSellingPoints && inputSellingPoints.length
+      ? inputSellingPoints
+      : presetSellingPoints;
     const targetAudience = String(input.targetAudience ?? '').trim() || preset?.sampleAudience || '';
 
     const workflowChoice = pickWorkflowOption(scene, input.workflowOptionId ?? preset?.workflowOptionId);
@@ -159,7 +217,7 @@ export function createScriptHandlers({
       .join('\n');
     const prompt = [
       `你是抖音带货口播编剧，请润色下面这套「${scene.name}」场景分镜（${productionMode === 'multi_shot' ? '多镜逐镜生成' : '单镜成片'}）。`,
-      `商品：${project.productName || '精选好物'}；卖点：${(project.sellingPoints || []).join('、') || '实用高性价比'}；人群：${project.targetAudience || '普通消费者'}`,
+      `商品：${project.productName || '精选好物'}；卖点：${sellingPointsText(project.sellingPoints) || '实用高性价比'}；人群：${project.targetAudience || '普通消费者'}`,
       shotLines,
       '硬性要求：1) 每镜秒数与运镜一律不许改；2) 口播按 4.2 字/秒控制，不要超字数；3) 严禁极限词、医疗功效与站外导流词；4) 全程大白话。',
       '严格返回 JSON：{"shots":[{"order":1,"voiceover":"润色后的口播","onScreenText":"屏幕花字"}]}',
@@ -318,13 +376,7 @@ export function createScriptHandlers({
           ? `已通过内置视觉模型解读 ${visionNotes.length} 张商品图并同步动态脚本`
           : '已根据商品线索推断 Product DNA（可随时手动修改）',
       };
-      const customLists = normalizeComplianceConfig(cur.complianceConfig);
-      next.compliance = checkComplianceText(
-        buildCombinedScriptText(next),
-        complianceRules,
-        { platform: normalizePlatform(cur.targetPlatform || 'douyin'), ...customLists },
-      );
-      return next;
+      return withCompliance(next, complianceRules);
     });
     if (!updated) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
 
@@ -393,16 +445,20 @@ export function createScriptHandlers({
     if (polished) shots = mergeShotCopy(shots, polished);
 
     const paced = applyPacing(shots);
-    draft.hooks = script.hooks;
-    draft.shots = paced.shots;
-    draft.pacing = paced.pacing;
-    draft.publishCopy = script.publishCopy;
-    draft.duration = mode === 'multi_shot'
-      ? Math.max(1, Math.round(paced.pacing.totalSeconds))
-      : draft.duration;
-    draft.compliance = await evaluateCompliance(draft);
-
-    const saved = await store.saveProject(draft);
+    const patchFields = {
+      sceneId: scene.id,
+      workflowChoice,
+      productionMode: mode,
+      selectedPitchId: draft.selectedPitchId,
+      hooks: script.hooks,
+      shots: paced.shots,
+      pacing: paced.pacing,
+      publishCopy: script.publishCopy,
+      ...(mode === 'multi_shot' ? { duration: Math.max(1, Math.round(paced.pacing.totalSeconds)) } : {}),
+    };
+    const rules = await loadComplianceRules(context.pluginRoot);
+    const saved = await store.updateProject(projectId, (cur) => withCompliance({ ...cur, ...patchFields }, rules));
+    if (!saved) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
     emit('project.updated', { project: saved });
     return saved;
   }
@@ -456,11 +512,11 @@ export function createScriptHandlers({
     }
 
     const product = project.productName || '自家商品';
-    const point1 = project.sellingPoints?.[0] || '核心卖点';
+    const point1 = parseSellingPointsInput(project.sellingPoints)?.[0] || '核心卖点';
     const agentPrompt = [
       '请把下面这条爆款参考视频的节奏结构，改写成适合用户自家商品的「爆款复刻分镜方案」（纯中文大白话 JSON）：',
       `自家商品：${product}`,
-      `核心卖点：${(project.sellingPoints || []).join('、') || point1}`,
+      `核心卖点：${sellingPointsText(project.sellingPoints) || point1}`,
       breakdownText ? `参考视频拉片分析：\n${breakdownText}` : '参考结构：黄金3秒强吸睛 -> 产品实证展示 -> 痛点反差 -> 行动召唤',
       '严格返回 JSON：{"summary":"一句话说明参考视频为什么火及如何换品复刻","hooks":["钩子1","钩子2","钩子3"],"shots":[{"role":"镜头角色","seconds":3,"visualCn":"大白话画面描述","cameraHint":"运镜方式","voiceover":"中文口播台词","onScreenText":"屏幕大字"}]}',
     ].join('\n');
@@ -474,9 +530,15 @@ export function createScriptHandlers({
           `实测对比之后才明白，为什么大家最后都选${product}！`,
           `看完这几秒展示，你肯定会直接把${product}加入购物车！`,
         ];
-    const previousShots = Array.isArray(project.shots) ? project.shots : [];
-    const rawShots = Array.isArray(parsed?.shots) && parsed.shots.length >= 2
-      ? parsed.shots.map((s, idx) => ({
+    const parsedShots = Array.isArray(parsed?.shots) ? parsed.shots : [];
+    const warnings = [];
+    let agentShots = parsedShots;
+    if (parsedShots.length > MAX_PROJECT_SHOTS) {
+      agentShots = parsedShots.slice(0, MAX_PROJECT_SHOTS);
+      warnings.push(`参考视频拆解返回了 ${parsedShots.length} 个分镜，已按项目上限截断为 ${MAX_PROJECT_SHOTS} 个`);
+    }
+    const rawShots = agentShots.length >= 2
+      ? agentShots.map((s, idx) => ({
           role: String(s.role || `第 ${idx + 1} 镜`),
           seconds: Math.max(2, Number(s.seconds) || 3),
           visualCn: String(s.visualCn || `展示${product}`),
@@ -511,29 +573,32 @@ export function createScriptHandlers({
           },
         ];
 
-    const shots = rawShots.map((shot, idx) => normalizeShot({
-      ...shot,
-      id: previousShots[idx]?.id || `shot_${idx + 1}`,
-      clipMedia: previousShots[idx]?.clipMedia ?? null,
-      clipStatus: previousShots[idx]?.clipStatus ?? 'idle',
-      clipTaskId: previousShots[idx]?.clipTaskId ?? null,
-      clipError: previousShots[idx]?.clipError ?? null,
-    }, idx));
-    const paced = applyPacing(shots);
-
-    const draft = {
-      ...project,
-      mode: 'remix',
-      referenceBreakdown: { summary, rawVision: breakdownText },
-      hooks,
-      selectedHookIndex: 0,
-      shots: paced.shots,
-      pacing: paced.pacing,
+    const buildRemixProject = (cur) => {
+      const previousShots = Array.isArray(cur.shots) ? cur.shots : [];
+      const shots = rawShots.map((shot, idx) => normalizeShot({
+        ...shot,
+        id: previousShots[idx]?.id || `shot_${idx + 1}`,
+        clipMedia: previousShots[idx]?.clipMedia ?? null,
+        clipStatus: previousShots[idx]?.clipStatus ?? 'idle',
+        clipTaskId: previousShots[idx]?.clipTaskId ?? null,
+        clipError: previousShots[idx]?.clipError ?? null,
+      }, idx));
+      const paced = applyPacing(shots);
+      return {
+        ...cur,
+        mode: 'remix',
+        referenceBreakdown: { summary, rawVision: breakdownText },
+        hooks,
+        selectedHookIndex: 0,
+        shots: paced.shots,
+        pacing: paced.pacing,
+      };
     };
-    draft.compliance = await evaluateCompliance(draft);
-    const updated = await store.saveProject(draft);
+    const rules = await loadComplianceRules(context.pluginRoot);
+    const updated = await store.updateProject(projectId, (cur) => withCompliance(buildRemixProject(cur), rules));
+    if (!updated) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
     emit('project.updated', { project: updated });
-    return updated;
+    return { ...updated, warnings };
   }
 
   async function generateScript(projectId, overrides = {}) {
@@ -541,44 +606,72 @@ export function createScriptHandlers({
     if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
 
     const scenes = await loadScenes();
-    const sceneId = overrides.sceneId || project.sceneId;
-    const scene = scenes.find((s) => s.id === sceneId) ?? scenes[0];
-
-    const workflowChoice = pickWorkflowOption(scene, overrides.workflowOptionId || project.workflowChoice?.optionId);
-    const productionMode = normalizeProductionMode(overrides.productionMode)
-      || normalizeProductionMode(project.productionMode)
-      || normalizeProductionMode(scene.recommendedProductionMode)
-      || 'single';
-
-    const merged = {
-      ...project,
-      sceneId: scene.id,
-      productName: overrides.productName ?? project.productName,
-      sellingPoints: overrides.sellingPoints ?? project.sellingPoints,
-      targetAudience: overrides.targetAudience ?? project.targetAudience,
-      duration: Number(overrides.duration ?? project.duration) || scene.defaultDuration || 6,
-      style: overrides.style ?? project.style,
-      selectedHookIndex: Number(overrides.hookIndex ?? project.selectedHookIndex ?? 0),
-      workflowChoice,
-      productionMode,
+    /** 基于项目快照与本次 overrides 计算脚本生成上下文及输入签名，用于保存前检测并发修改。 */
+    const buildGenerationContext = (base) => {
+      const sceneId = overrides.sceneId || base.sceneId;
+      const scene = scenes.find((s) => s.id === sceneId) ?? scenes[0];
+      const workflowChoice = pickWorkflowOption(scene, overrides.workflowOptionId || base.workflowChoice?.optionId);
+      const productionMode = normalizeProductionMode(overrides.productionMode)
+        || normalizeProductionMode(base.productionMode)
+        || normalizeProductionMode(scene.recommendedProductionMode)
+        || 'single';
+      // 卖点统一规范化为字符串数组：overrides 优先，回退项目值，再回退空数组。
+      const sellingPoints = parseSellingPointsInput(overrides.sellingPoints)
+        ?? parseSellingPointsInput(base.sellingPoints)
+        ?? [];
+      const merged = {
+        ...base,
+        sceneId: scene.id,
+        productName: overrides.productName ?? base.productName,
+        sellingPoints,
+        targetAudience: overrides.targetAudience ?? base.targetAudience,
+        duration: Number(overrides.duration ?? base.duration) || scene.defaultDuration || 6,
+        style: overrides.style ?? base.style,
+        selectedHookIndex: Number(overrides.hookIndex ?? base.selectedHookIndex ?? 0),
+        workflowChoice,
+        productionMode,
+      };
+      const signature = JSON.stringify({
+        sceneId: scene.id,
+        productName: merged.productName ?? null,
+        sellingPoints,
+        targetAudience: merged.targetAudience ?? null,
+        duration: merged.duration,
+        style: merged.style ?? null,
+        selectedHookIndex: merged.selectedHookIndex,
+        workflowOptionId: workflowChoice?.optionId ?? workflowChoice?.id ?? null,
+        productionMode,
+        productDna: merged.productDna ?? null,
+        viralDnaApplied: merged.viralDnaApplied ?? null,
+        // 以下字段会被 patchFields 整组覆盖，必须纳入签名，避免并发修改被生成结果静默覆盖。
+        // hooks / publishCopy 直接来自 ...base（与 merged 相同）；pacing 由并发 updateScript 重算，不纳入签名。
+        hooks: Array.isArray(base?.hooks) ? base.hooks : [],
+        publishCopy: base?.publishCopy ?? null,
+        shots: signatureShots(base),
+      });
+      return { scene, workflowChoice, productionMode, sellingPoints, merged, signature };
     };
+    const initial = buildGenerationContext(project);
+    const { scene, workflowChoice, productionMode, sellingPoints, merged } = initial;
 
     // 引擎底盘：保证不同场景 / 玩法出来的是真正差异化的分镜，并自动按 4.2 字/秒控字数。
     const script = buildSceneWorkflowScript({
       project: merged,
       scene,
-      productDna: project.productDna ?? null,
+      productDna: merged.productDna ?? null,
       workflowOption: workflowChoice,
       productionMode,
       hookIndex: merged.selectedHookIndex,
     });
 
+    const viralDnaLines = buildViralDnaPromptLines(merged.viralDnaApplied);
     const agentPrompt = [
       `请为抖音/小红书/视频号带货新手策划一个「${scene.name}」场景短视频方案（${merged.duration}秒，风格：${merged.style}）。`,
       `商品名称：${merged.productName || '精选好物'}`,
-      `核心卖点：${(merged.sellingPoints || []).join('、') || '实用高性价比'}`,
+      `核心卖点：${sellingPointsText(merged.sellingPoints) || '实用高性价比'}`,
       `目标人群：${merged.targetAudience || '普通消费者'}`,
       `玩法参考：${workflowChoice?.label || scene.name}（${workflowChoice?.toneHint || '自然口语'}，${workflowChoice?.cameraStyle || '常规运镜'}）`,
+      ...viralDnaLines,
       `现有分镜数：${script.shots.length}，每镜秒数依次为 ${script.shots.map((s) => s.seconds).join('/')} 秒，秒数与运镜不允许改动。`,
       '要求：1) 全程用接地气的大白话；2) 严禁使用“最、第一、根治、100%、加微信”等违禁词；3) 给出3版差异化的“黄金3秒开头”；4) 逐镜润色口播与花字，口播按 4.2 字/秒控制字数。',
       '严格返回 JSON：{"hooks":["开头1","开头2","开头3"],"shots":[{"order":1,"role":"镜头角色","visualCn":"画面描述","voiceover":"口播台词","onScreenText":"花字"}],"publishCopy":{"title":"发布标题","hashtags":["#标签1","#标签2","#标签3"],"cta":"引导语"}}',
@@ -615,43 +708,102 @@ export function createScriptHandlers({
         }
       : script.publishCopy;
 
-    const next = {
-      ...merged,
+    const patchFields = {
+      sceneId: scene.id,
+      productName: merged.productName,
+      sellingPoints: parseSellingPointsInput(merged.sellingPoints) ?? [],
+      targetAudience: merged.targetAudience,
+      duration: productionMode === 'multi_shot'
+        ? Math.max(1, Math.round(paced.pacing.totalSeconds))
+        : merged.duration,
+      style: merged.style,
+      selectedHookIndex: merged.selectedHookIndex,
+      workflowChoice,
+      productionMode,
       hooks,
       shots: paced.shots,
       publishCopy,
       pacing: paced.pacing,
     };
-    if (productionMode === 'multi_shot') {
-      next.duration = Math.max(1, Math.round(paced.pacing.totalSeconds));
-    }
-    next.compliance = await evaluateCompliance(next);
-    const saved = await store.saveProject(next);
+    const rules = await loadComplianceRules(context.pluginRoot);
+    const saved = await store.updateProject(projectId, (cur) => {
+      if (buildGenerationContext(cur).signature !== initial.signature) {
+        throw Object.assign(new Error('生成脚本期间项目内容已被修改，请重新生成'), { code: 'CONFLICT', status: 409 });
+      }
+      return withCompliance({ ...cur, ...patchFields }, rules);
+    });
+    if (!saved) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
     emit('project.updated', { project: saved });
     return saved;
   }
 
-  async function updateScript(projectId, patch = {}) {
-    const project = await store.getProject(projectId);
-    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
+  /**
+   * 基于最新项目记录构造脚本更新结果：只覆盖本次 patch 涉及的字段。
+   * - `shots` 默认按 id 增量编辑已有分镜（缺 id 的项按位置对应扣除 `deletedShotIds` 后剩余分镜的同下标）；未知 id 一律忽略，
+   *   不新增也不复活分镜。删除分镜须传 `deletedShotIds`，新增走 `addShot`，排序走 `reorderShots`。
+   * - 分镜编辑只接受 role / seconds / visualCn / cameraHint / voiceover / onScreenText 六个字段；
+   *   trimStart / trimEnd / order / clip* 等并发维护字段一律保留 cur 的最新值。
+   * - `replaceShots: true` 仅供内部整体替换场景使用（cloneWinnerProject 克隆爆款分镜、addShot 追加最新分镜列表）：
+   *   按补丁列表整体替换分镜并保留已有 clip 状态。
+   */
+  function buildScriptUpdate(cur, patch = {}, { enforceShotLimit = false, replaceShots = false } = {}) {
+    const currentShots = Array.isArray(cur.shots) ? cur.shots : [];
+    // 只限制把分镜数增加后超过上限的提交，允许把历史超限项目逐步删减到 8 镜以内。
+    if (enforceShotLimit && Array.isArray(patch.shots)
+      && patch.shots.length > MAX_PROJECT_SHOTS
+      && patch.shots.length > currentShots.length) {
+      throw Object.assign(new Error('单个项目最多支持 8 个分镜'), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
 
+    // deletedShotIds 是分镜删除指令，不写进项目对象。
+    const { deletedShotIds: _deletedShotIds, ...patchRest } = patch || {};
+    // 写入侧统一规范卖点：字符串按换行 / 顿号 / 逗号拆分，非字符串非数组的补丁值直接忽略。
+    const patchSellingPoints = parseSellingPointsInput(patchRest.sellingPoints);
     const next = {
-      ...project,
-      ...patch,
-      id: projectId,
-      targetPlatform: normalizePlatform(patch.targetPlatform || project.targetPlatform || 'douyin'),
-      complianceConfig: patch.complianceConfig !== undefined
-        ? normalizeComplianceConfig(patch.complianceConfig)
-        : normalizeComplianceConfig(project.complianceConfig),
+      ...cur,
+      ...patchRest,
+      id: cur.id,
+      targetPlatform: normalizePlatform(patchRest.targetPlatform || cur.targetPlatform || 'douyin'),
+      complianceConfig: patchRest.complianceConfig !== undefined
+        ? normalizeComplianceConfig(patchRest.complianceConfig)
+        : normalizeComplianceConfig(cur.complianceConfig),
       postProduction: normalizePostProduction({
-        ...(project.postProduction || {}),
-        ...(patch.postProduction && typeof patch.postProduction === 'object' ? patch.postProduction : {}),
+        ...(cur.postProduction || {}),
+        ...(patchRest.postProduction && typeof patchRest.postProduction === 'object' ? patchRest.postProduction : {}),
       }),
+      sellingPoints: patchSellingPoints
+        ?? parseSellingPointsInput(cur.sellingPoints)
+        ?? [],
     };
-    if (Array.isArray(patch.shots)) {
-      const previousById = new Map((project.shots ?? []).map((s) => [s.id, s]));
+    const touchesShots = Array.isArray(patch?.shots) || Array.isArray(patch?.deletedShotIds);
+    // 只有分镜内容真的发生删除 / 编辑 / 替换时才重算 duration；空删除或仅未知 id 的补丁属于无操作。
+    let shotsChanged = false;
+
+    if (replaceShots && Array.isArray(patch?.shots)) {
+      // 内部整体替换（cloneWinnerProject）：新建项目的分镜 id 与源项目不同，按 id/位置回填已生成素材状态。
+      shotsChanged = true;
+      const previousById = new Map(currentShots.map((s) => [s.id, s]));
       next.shots = patch.shots.map((s, idx) => {
-        const previous = (s.id && previousById.get(s.id)) || project.shots?.[idx] || {};
+        const previous = (s.id && previousById.get(s.id)) || currentShots[idx] || {};
+        // 已生成素材与轮询状态属于并发写入字段，最新记录里已有素材状态时优先保留，避免旧快照回退。
+        const hasPreviousClipState = Boolean(previous && (
+          'clipMedia' in previous || 'clipStatus' in previous || 'clipTaskId' in previous
+        ));
+        const clipFields = hasPreviousClipState
+          ? {
+              clipMedia: previous.clipMedia ?? null,
+              clipSource: previous.clipSource ?? null,
+              clipStatus: previous.clipStatus ?? 'idle',
+              clipTaskId: previous.clipTaskId ?? null,
+              clipError: previous.clipError ?? null,
+            }
+          : {
+              clipMedia: s.clipMedia ?? null,
+              clipSource: s.clipSource ?? null,
+              clipStatus: s.clipStatus ?? 'idle',
+              clipTaskId: s.clipTaskId ?? null,
+              clipError: s.clipError ?? null,
+            };
         return normalizeShot({
           id: s.id || previous.id,
           role: s.role || previous.role,
@@ -663,67 +815,81 @@ export function createScriptHandlers({
           cameraHint: s.cameraHint ?? s.camera ?? previous.cameraHint ?? '',
           voiceover: s.voiceover ?? previous.voiceover ?? '',
           onScreenText: s.onScreenText ?? previous.onScreenText ?? '',
-          clipMedia: s.clipMedia ?? previous.clipMedia ?? null,
-          clipSource: s.clipSource ?? previous.clipSource ?? null,
-          clipStatus: s.clipStatus ?? previous.clipStatus ?? 'idle',
-          clipTaskId: s.clipTaskId ?? previous.clipTaskId ?? null,
-          clipError: s.clipError ?? previous.clipError ?? null,
+          clipMedia: clipFields.clipMedia,
+          clipSource: clipFields.clipSource,
+          clipStatus: clipFields.clipStatus,
+          clipTaskId: clipFields.clipTaskId,
+          clipError: clipFields.clipError,
         }, idx);
       });
+    } else if (touchesShots) {
+      // 增量合并：只对 cur 中仍存在的分镜生效，删除仅由 deletedShotIds 显式声明。
+      const deletedIds = new Set(
+        (Array.isArray(patch.deletedShotIds) ? patch.deletedShotIds : [])
+          .map((x) => String(x ?? ''))
+          .filter(Boolean),
+      );
+      const remaining = currentShots.filter((s) => !deletedIds.has(s.id));
+      if (currentShots.length > 0 && remaining.length === 0) {
+        throw Object.assign(new Error('至少保留 1 个分镜，无法继续删除'), { code: 'INVALID_ARGUMENTS', status: 400 });
+      }
+      const removedAny = remaining.length !== currentShots.length;
+
+      const patchShots = Array.isArray(patch.shots) ? patch.shots : [];
+      const editById = new Map();
+      // 显式 id 优先。
+      for (const item of patchShots) {
+        const id = String(item?.id ?? '').trim();
+        if (id) editById.set(id, item);
+      }
+      // 无 id 项按位置对应扣除 deletedShotIds 后剩余分镜列表 remaining[idx] 的同下标分镜，
+      // 避免删除靠前分镜时把编辑映射到已删除分镜而导致编辑丢失 / 错位。
+      patchShots.forEach((item, idx) => {
+        const id = String(item?.id ?? '').trim();
+        if (id) return;
+        const positional = remaining[idx];
+        if (positional && !editById.has(positional.id)) editById.set(positional.id, item);
+      });
+
+      let editedAny = false;
+      const mergedShots = remaining.map((s, idx) => {
+        const edit = editById.get(s.id);
+        if (!edit) return s;
+        // 仅更新 6 个可编辑字段；裁剪、顺序、素材等字段一律保留 cur 的最新值。
+        const updated = normalizeShot({
+          ...s,
+          role: edit.role || s.role,
+          seconds: Number(edit.seconds) || Number(s.seconds) || 3,
+          visualCn: edit.visualCn ?? s.visualCn ?? '',
+          cameraHint: edit.cameraHint ?? edit.camera ?? s.cameraHint ?? '',
+          voiceover: edit.voiceover ?? s.voiceover ?? '',
+          onScreenText: edit.onScreenText ?? s.onScreenText ?? '',
+        }, idx);
+        // 仅当可编辑字段实际发生变化时才算编辑：id-only、空对象、仅含被忽略字段或同值补丁都属无操作。
+        const before = normalizeShot(s, idx);
+        if (['role', 'seconds', 'visualCn', 'cameraHint', 'voiceover', 'onScreenText']
+          .some((key) => updated[key] !== before[key])) {
+          editedAny = true;
+        }
+        return updated;
+      });
+      next.shots = mergedShots.map((s, idx) => (s.order === idx + 1 ? s : { ...s, order: idx + 1 }));
+      shotsChanged = removedAny || editedAny;
     }
 
     const paced = applyPacing(next.shots ?? []);
     next.shots = paced.shots;
     next.pacing = paced.pacing;
-    if (Array.isArray(patch.shots) && paced.pacing.totalSeconds > 0) {
+    if (shotsChanged && paced.pacing.totalSeconds > 0) {
       next.duration = Math.max(1, Math.round(paced.pacing.totalSeconds));
     }
-    next.compliance = await evaluateCompliance(next);
-    const saved = await store.saveProject(next);
-    emit('project.updated', { project: saved });
-    return saved;
+    return next;
   }
 
-  async function fixProjectCompliance(projectId) {
-    const project = await store.getProject(projectId);
-    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
-    const rules = await loadComplianceRules(context.pluginRoot);
-    const platform = normalizePlatform(project.targetPlatform || 'douyin');
-    const compOpts = { platform, ...normalizeComplianceConfig(project.complianceConfig) };
-
-    const cleanedSellingPoints = Array.isArray(project.sellingPoints)
-      ? project.sellingPoints.map((pt) => autoFixComplianceText(pt, rules, compOpts))
-      : autoFixComplianceText(project.sellingPoints || '', rules, compOpts);
-
-    const next = {
-      ...project,
-      sellingPoints: cleanedSellingPoints,
-      hooks: (project.hooks || []).map((h) => autoFixComplianceText(h, rules, compOpts)),
-      shots: (project.shots || []).map((s) => ({
-        ...s,
-        voiceover: autoFixComplianceText(s.voiceover, rules, compOpts),
-        onScreenText: autoFixComplianceText(s.onScreenText, rules, compOpts),
-      })),
-      publishCopy: {
-        ...project.publishCopy,
-        title: autoFixComplianceText(project.publishCopy?.title || '', rules, compOpts),
-        cta: autoFixComplianceText(project.publishCopy?.cta || '', rules, compOpts),
-      },
-    };
-    const paced = applyPacing(next.shots);
-    next.shots = paced.shots;
-    next.pacing = paced.pacing;
-    next.compliance = await evaluateCompliance(next);
-    const saved = await store.saveProject(next);
-    emit('project.updated', { project: saved });
-    return saved;
-  }
-
-  async function addShot(projectId, shotInput = {}) {
-    const project = await store.getProject(projectId);
-    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
-    const currentShots = Array.isArray(project.shots) ? project.shots : [];
-    if (currentShots.length >= 8) {
+  /** 在最新分镜列表上追加一镜；上限与默认文案均基于当前记录计算。 */
+  function appendShot(cur, shotInput = {}) {
+    const currentShots = Array.isArray(cur.shots) ? cur.shots : [];
+    if (currentShots.length >= MAX_PROJECT_SHOTS) {
       throw Object.assign(new Error('单个项目最多支持 8 个分镜'), { code: 'INVALID_ARGUMENTS', status: 400 });
     }
     const seconds = Math.max(1, Math.min(15, Math.round(Number(shotInput.seconds) || 4)));
@@ -732,19 +898,17 @@ export function createScriptHandlers({
       id: `shot_${Date.now().toString(36)}_${randomUUID().slice(0, 4)}`,
       role: String(shotInput.role ?? '').trim() || `新增分镜 ${idx + 1}`,
       seconds,
-      visualCn: String(shotInput.visualCn ?? '').trim() || `特写展示${project.productName || '商品'}核心使用细节`,
+      visualCn: String(shotInput.visualCn ?? '').trim() || `特写展示${cur.productName || '商品'}核心使用细节`,
       cameraHint: String(shotInput.cameraHint ?? '').trim() || '中近景稳定推进',
-      voiceover: String(shotInput.voiceover ?? '').trim() || `再看下${project.productName || '这款好物'}的细节表现，真的超省心！`,
+      voiceover: String(shotInput.voiceover ?? '').trim() || `再看下${cur.productName || '这款好物'}的细节表现，真的超省心！`,
       onScreenText: String(shotInput.onScreenText ?? '').trim() || '细节实拍',
     }, idx);
-    const nextShots = [...currentShots, newShot];
-    return updateScript(projectId, { shots: nextShots });
+    return [...currentShots, newShot];
   }
 
-  async function removeShot(projectId, shotId) {
-    const project = await store.getProject(projectId);
-    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
-    const currentShots = Array.isArray(project.shots) ? project.shots : [];
+  /** 在最新分镜列表上删除目标分镜；基于当前记录校验数量下限与目标存在性。 */
+  function removeShotFrom(cur, shotId) {
+    const currentShots = Array.isArray(cur.shots) ? cur.shots : [];
     if (currentShots.length <= 1) {
       throw Object.assign(new Error('至少保留 1 个分镜，无法继续删除'), { code: 'INVALID_ARGUMENTS', status: 400 });
     }
@@ -752,7 +916,83 @@ export function createScriptHandlers({
     if (nextShots.length === currentShots.length) {
       throw Object.assign(new Error(`分镜 ${shotId} 不存在`), { code: 'NOT_FOUND', status: 404 });
     }
-    return updateScript(projectId, { shots: nextShots });
+    return nextShots;
+  }
+
+  async function updateScript(projectId, patch = {}, options = {}) {
+    const project = await store.getProject(projectId);
+    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
+    const replaceShots = options?.replaceShots === true;
+    const rules = await loadComplianceRules(context.pluginRoot);
+    const saved = await store.updateProject(projectId, (cur) => withCompliance(
+      buildScriptUpdate(cur, patch, { enforceShotLimit: true, replaceShots }),
+      rules,
+    ));
+    if (!saved) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
+    emit('project.updated', { project: saved });
+    return saved;
+  }
+
+  async function fixProjectCompliance(projectId) {
+    const project = await store.getProject(projectId);
+    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
+    const rules = await loadComplianceRules(context.pluginRoot);
+    const buildFixed = (cur) => {
+      const platform = normalizePlatform(cur.targetPlatform || 'douyin');
+      const compOpts = { platform, ...normalizeComplianceConfig(cur.complianceConfig) };
+      const fixed = {
+        ...cur,
+        sellingPoints: (parseSellingPointsInput(cur.sellingPoints) ?? [])
+          .map((pt) => autoFixComplianceText(pt, rules, compOpts)),
+        hooks: (cur.hooks || []).map((h) => autoFixComplianceText(h, rules, compOpts)),
+        shots: (cur.shots || []).map((s) => ({
+          ...s,
+          voiceover: autoFixComplianceText(s.voiceover, rules, compOpts),
+          onScreenText: autoFixComplianceText(s.onScreenText, rules, compOpts),
+        })),
+        publishCopy: {
+          ...(cur.publishCopy || {}),
+          title: autoFixComplianceText(cur.publishCopy?.title || '', rules, compOpts),
+          cta: autoFixComplianceText(cur.publishCopy?.cta || '', rules, compOpts),
+        },
+      };
+      const paced = applyPacing(fixed.shots);
+      fixed.shots = paced.shots;
+      fixed.pacing = paced.pacing;
+      return fixed;
+    };
+    const saved = await store.updateProject(projectId, (cur) => withCompliance(buildFixed(cur), rules));
+    if (!saved) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
+    emit('project.updated', { project: saved });
+    return saved;
+  }
+
+  async function addShot(projectId, shotInput = {}) {
+    const project = await store.getProject(projectId);
+    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
+    const rules = await loadComplianceRules(context.pluginRoot);
+    const saved = await store.updateProject(projectId, (cur) => withCompliance(
+      // appendShot 返回基于最新 cur 的完整分镜列表（含新增镜），走整体替换语义才能保留新增项。
+      buildScriptUpdate(cur, { shots: appendShot(cur, shotInput) }, { replaceShots: true }),
+      rules,
+    ));
+    if (!saved) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
+    emit('project.updated', { project: saved });
+    return saved;
+  }
+
+  async function removeShot(projectId, shotId) {
+    const project = await store.getProject(projectId);
+    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
+    const rules = await loadComplianceRules(context.pluginRoot);
+    const saved = await store.updateProject(projectId, (cur) => {
+      // 基于最新 cur 校验数量下限与目标存在性（400/404），删除通过显式 deletedShotIds 声明。
+      removeShotFrom(cur, shotId);
+      return withCompliance(buildScriptUpdate(cur, { deletedShotIds: [shotId] }), rules);
+    });
+    if (!saved) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
+    emit('project.updated', { project: saved });
+    return saved;
   }
 
   return {

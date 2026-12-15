@@ -8,6 +8,7 @@ import {
   prunePrefs,
   rememberPref,
   sceneOf,
+  sellingPointsText,
   toast,
   upsertProject,
   workflowOptionsOf,
@@ -229,7 +230,7 @@ export function renderStep1(container, proj) {
           </div>
           <div class="field">
             <label>核心卖点（用逗号或换行隔开，最多 3-4 条）</label>
-            <textarea id="inpSellingPoints" class="textarea" placeholder="例如：果园现摘不打蜡，皮薄肉脆汁水足">${esc((proj.sellingPoints || []).join('，'))}</textarea>
+            <textarea id="inpSellingPoints" class="textarea" placeholder="例如：果园现摘不打蜡，皮薄肉脆汁水足">${esc(sellingPointsText(proj.sellingPoints, '，'))}</textarea>
           </div>
           <div class="field">
             <label>主要卖给谁（目标人群）</label>
@@ -761,9 +762,10 @@ export function renderStep1(container, proj) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ mediaId: proj.referenceVideo?.id }),
       });
+      const warnings = Array.isArray(data?.warnings) ? data.warnings : [];
       upsertProject(data.project);
       state.step = 2;
-      toast('已完成爆款拆解并换品复刻！');
+      toast(`已完成爆款拆解并换品复刻！${warnings.length ? `（${warnings.join('；')}）` : ''}`);
     } catch (err) {
       toast(err.message, 'error');
     } finally {

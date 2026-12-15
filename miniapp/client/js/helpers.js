@@ -28,9 +28,72 @@ export function sceneOf(sceneId) {
   return state.scenes.find((s) => s.id === sceneId) ?? state.scenes[0] ?? { id: 'template', name: '带货模板', accent: '#ff5a36' };
 }
 
-export function jobOf(project) {
+export function jobOf(project, jobs = state.jobs) {
   if (!project?.latestJobId) return null;
-  return state.jobs.find((j) => j.id === project.latestJobId) ?? null;
+  return (jobs || []).find((j) => j.id === project.latestJobId) ?? null;
+}
+
+const TERMINAL_JOB_STATUSES = new Set(['completed', 'failed', 'cancelled', 'canceled', 'done', 'error', 'succeeded', 'success']);
+
+export function isInFlightJob(job) {
+  if (!job) return false;
+  const status = String(job.status ?? '').trim().toLowerCase();
+  if (!status) return false;
+  return !TERMINAL_JOB_STATUSES.has(status);
+}
+
+export function activeJobOf(project, jobs = state.jobs) {
+  if (!project) return null;
+  const latest = jobOf(project, jobs);
+  if (isInFlightJob(latest)) return latest;
+  return (jobs || []).find((j) => j?.projectId === project.id && isInFlightJob(j)) ?? null;
+}
+
+function projectJobState(project, jobs = state.jobs) {
+  const job = activeJobOf(project, jobs) || jobOf(project, jobs);
+  if (isInFlightJob(job)) return { status: 'running', job };
+  const status = String(job?.status ?? '').trim().toLowerCase();
+  if (status === 'failed') return { status: 'failed', job };
+  // latestJobId 对应作业不在本地缓存（如被 120 条上限截断）时状态未知
+  if (!job && project?.latestJobId) return { status: 'unknown', job: null };
+  return { status: 'draft', job: job || null };
+}
+
+export function isDraftProject(project, jobs = state.jobs) {
+  if (!project) return false;
+  if (project.outputVideo) return false;
+  const { status } = projectJobState(project, jobs);
+  return status === 'draft' || status === 'failed';
+}
+
+/** 与后端 round1 对齐：保留 1 位小数，避免浮点尾差。 */
+export function round1(value) {
+  return Math.round((Number(value) || 0) * 10) / 10;
+}
+
+/** 合计分镜秒数：与后端 evaluateProjectPacing 一致，结果保留 1 位小数。 */
+export function sumShotSeconds(values = []) {
+  const total = (Array.isArray(values) ? values : []).reduce(
+    (acc, value) => acc + normalizeShotSeconds(value),
+    0,
+  );
+  return round1(total);
+}
+
+export function deriveProjectStatus(project, jobs = state.jobs) {
+  if (!project) return 'draft';
+  if (project.outputVideo) return 'done';
+  return projectJobState(project, jobs).status;
+}
+
+export function projectStatusText(project, jobs = state.jobs) {
+  if (!project) return '草稿';
+  if (project.outputVideo) return '已完成';
+  const { status, job } = projectJobState(project, jobs);
+  if (status === 'running') return `生成中 ${Number(job.progress) || 0}%`;
+  if (status === 'failed') return '需处理';
+  if (status === 'unknown') return '状态未知';
+  return '草稿';
 }
 
 export function upsertProject(proj) {
@@ -173,9 +236,20 @@ export function speakableChars(text) {
   return Array.from(String(text ?? '').replace(/[\s\p{P}\p{S}]/gu, '')).length;
 }
 
+/** 解析镜头秒数：与后端 normalizeShot 一致，只做范围校验，不取整也不封顶。 */
+export function normalizeShotSeconds(value, fallback) {
+  const n = Number(value);
+  if (value === '' || value === null || value === undefined || !Number.isFinite(n) || n < 1) {
+    if (fallback !== undefined && fallback !== null && fallback !== '') {
+      return normalizeShotSeconds(fallback);
+    }
+  }
+  return Math.max(1, n || 3);
+}
+
 export function estimatePacing(voiceover, seconds) {
   const charCount = speakableChars(voiceover);
-  const sec = Math.max(1, Number(seconds) || 3);
+  const sec = normalizeShotSeconds(seconds);
   const recommendedMin = Math.max(4, Math.round(sec * 3.0));
   const recommendedMax = Math.max(8, Math.round(sec * SPEAKING_CHARS_PER_SEC));
   const estimatedSeconds = Number((charCount / SPEAKING_CHARS_PER_SEC).toFixed(1));
@@ -197,7 +271,7 @@ export function estimatePacing(voiceover, seconds) {
 export function pacingOf(shot) {
   const saved = shot?.pacing;
   if (saved && typeof saved === 'object' && saved.status) return saved;
-  return estimatePacing(shot?.voiceover, shot?.seconds);
+  return estimatePacing(shot?.voiceover, normalizeShotSeconds(shot?.seconds));
 }
 
 export function pacingBadgeHtml(pacing) {
@@ -242,4 +316,90 @@ export function formatBytes(bytes) {
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
   return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export const MAX_AUTOPILOT_SCENES = 4;
+
+export function autopilotSceneError(sceneIds) {
+  const list = Array.isArray(sceneIds) ? sceneIds.filter(Boolean) : [];
+  if (list.length > MAX_AUTOPILOT_SCENES) return '最多选择 4 个场景';
+  if (!list.length) return '请至少勾选 1 个带货场景';
+  return '';
+}
+
+export function sellingPointsText(sellingPoints, sep = ' ') {
+  if (Array.isArray(sellingPoints)) return sellingPoints.join(sep);
+  if (typeof sellingPoints === 'string') return sellingPoints;
+  return '';
+}
+
+export function campaignOptionsOf(projects = []) {
+  const list = Array.isArray(projects) ? projects : [];
+  return [...new Map(
+    list
+      .filter((p) => p?.campaignId)
+      .map((p) => [p.campaignId, p.campaignName || p.campaignId]),
+  ).entries()];
+}
+
+export function pruneLastCampaign(campaign, deletedIds) {
+  if (!campaign) return null;
+  if (!Array.isArray(campaign.items) || !campaign.items.length) return campaign;
+  const deleted = deletedIds instanceof Set ? deletedIds : new Set(deletedIds || []);
+  if (!deleted.size) return campaign;
+  const remaining = campaign.items.filter((it) => !deleted.has(it?.projectId));
+  if (remaining.length === campaign.items.length) return campaign;
+  if (!remaining.length) return null;
+  return { ...campaign, items: remaining, createdCount: remaining.length };
+}
+
+/* ------------------------------------------------------------------ */
+/* 纯函数：合规词库 / 预保存补丁 / 投流请求体                            */
+/* ------------------------------------------------------------------ */
+
+/** 解析自定义违禁词输入框内容：支持顿号、中英文逗号与换行分隔。 */
+export function parseComplianceList(text) {
+  return String(text ?? '').split(/[、，,\n]+/).map((s) => s.trim()).filter(Boolean);
+}
+
+/** 收集 Step2 合规词库配置；对应输入框缺失时回退到项目已保存配置。 */
+export function resolveComplianceConfig(inputs = {}, project = null) {
+  const fallback = project?.complianceConfig || {};
+  const fallbackList = (key) => (Array.isArray(fallback[key]) ? [...fallback[key]] : []);
+  const allowlistText = inputs?.allowlistText;
+  const blocklistText = inputs?.blocklistText;
+  return {
+    allowlist: allowlistText === undefined || allowlistText === null ? fallbackList('allowlist') : parseComplianceList(allowlistText),
+    blocklist: blocklistText === undefined || blocklistText === null ? fallbackList('blocklist') : parseComplianceList(blocklistText),
+  };
+}
+
+/** 组装 Step2 预保存补丁：固定携带 shots / postProduction / complianceConfig，extraPatch 可覆盖。 */
+export function collectPendingPatch(pending = {}, extraPatch = {}) {
+  const { shots, postProduction, complianceConfig } = pending || {};
+  return {
+    shots,
+    postProduction,
+    complianceConfig,
+    ...(extraPatch || {}),
+  };
+}
+
+/** 组装投流数据保存请求体：GMV 留空时不下发，字符串 "0" 按数字 0 下发。 */
+export function buildMetricsPayload(values = {}) {
+  const src = values || {};
+  const num = (v) => Number(v || 0);
+  const body = {
+    impressions: num(src.impressions),
+    retention3s: num(src.retention3s),
+    ctr: num(src.ctr),
+    orders: num(src.orders),
+    winningVariantTag: src.winningVariantTag ?? '',
+  };
+  const gmvRaw = String(src.gmv ?? '').trim();
+  if (gmvRaw !== '') {
+    const gmvVal = Number(gmvRaw);
+    if (Number.isFinite(gmvVal)) body.gmv = gmvVal;
+  }
+  return body;
 }

@@ -5,7 +5,7 @@
       "type": "streamable-http",
       "url": "http://127.0.0.1:9/mcp/commerce",
       "headers": {},
-      "description": "带货快拍（commerce-video-studio）托管 MCP，共 10 个工具：commerce_list_scenes（读取 8 大场景与爆款模板）、commerce_list_projects（读取项目与任务列表）、commerce_get_project（读取项目详情、分镜与成片状态）、commerce_create_project（新建带货项目，支持玩法与单/多镜模式）、commerce_analyze_product（商品视觉解读，产出 Product DNA 与 4 张创意企划卡）、commerce_apply_pitch（一键套用创意企划卡或切换玩法/单多镜模式）、commerce_update_script（更新黄金3秒开头、分镜台词与发布文案）、commerce_check_compliance（违禁词合规预检）、commerce_start_generation（生成锁品首/尾帧图或单/多镜成片）、commerce_regenerate_shot（多镜模式下重抽单个分镜）。注意：commerce_start_generation 与 commerce_regenerate_shot 都会真实调用内置图像/视频模型并消耗用户的 MiniMax 额度（视频生成可能耗时数分钟，视频任务先返回 jobId 由后台排队），请务必在用户明确确认后再调用；其余 8 个工具不消耗视频额度。",
+      "description": "带货快拍（commerce-video-studio）托管 MCP，共 33 个工具（含 10 个核心工具与 23 个扩展工具）：commerce_list_scenes（读取 8 大场景与爆款模板）、commerce_list_projects（读取项目与任务列表）、commerce_get_project（读取项目详情、分镜与成片状态）、commerce_create_project（新建带货项目，支持玩法与单/多镜模式）、commerce_analyze_product（商品视觉解读，产出 Product DNA 与 4 张创意企划卡）、commerce_apply_pitch（一键套用创意企划卡或切换玩法/单多镜模式）、commerce_update_script（按分镜 id 增量更新黄金3秒开头、分镜台词/运镜与发布文案，或用 deletedShotIds 删除分镜）、commerce_check_compliance（违禁词合规预检）、commerce_start_generation（生成锁品首/尾帧图或单/多镜成片）、commerce_regenerate_shot（多镜模式下重抽单个分镜）。注意：commerce_start_generation、commerce_regenerate_shot 以及 commerce_create_batch（默认 autoGenerate=true 会自动生成视频）和 commerce_schedule_and_notify 的 video/batch 定时任务（含 tick 触发执行）在真正生成成片时都会调用内置图像/视频模型并消耗用户的 MiniMax 额度（视频生成可能耗时数分钟，视频任务先返回 jobId 由后台排队），请务必在用户明确确认后再调用；其余只读/本地处理/导出类工具不消耗视频额度。",
       "timeout": 60000
     }
   }

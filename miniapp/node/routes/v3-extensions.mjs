@@ -82,7 +82,21 @@ export async function handleV3ExtensionRoutes({
 
   if (path === '/api/schedules/tick' && req.method === 'POST') {
     const body = await readJsonBody(req).catch(() => ({}));
-    const result = await scheduler.runDueOnce({ nowMs: body?.nowMs ? Number(body.nowMs) : Date.now() });
+    const realNow = Date.now();
+    let nowMs = realNow;
+    const rawNowMs = body?.nowMs;
+    if (rawNowMs !== undefined && rawNowMs !== null && rawNowMs !== '') {
+      const parsedNow = typeof rawNowMs === 'number'
+        ? rawNowMs
+        : (typeof rawNowMs === 'string' ? Number(rawNowMs) : NaN);
+      if (!Number.isFinite(parsedNow)) {
+        sendJson(res, 400, { error: 'nowMs 必须为有限数字', code: 'INVALID_ARGUMENTS' });
+        return true;
+      }
+      // 允许测试/补跑时注入 nowMs，但最多只能超前真实时间 5 分钟，避免提前触发全部未来任务
+      nowMs = Math.min(parsedNow, realNow + 5 * 60 * 1000);
+    }
+    const result = await scheduler.runDueOnce({ nowMs });
     sendJson(res, 200, { ok: true, ...result });
     return true;
   }

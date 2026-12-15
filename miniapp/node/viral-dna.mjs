@@ -140,3 +140,22 @@ export function extractViralDna(projects = [], scenes = []) {
     insights,
   };
 }
+
+/**
+ * 把项目上沉淀的 viralDnaApplied 推荐配方转成脚本生成提示词里的简短指导行。
+ * viralDnaApplied 为空、非对象或字段缺失时返回空数组，保证提示词与未接入前完全一致。
+ */
+export function buildViralDnaPromptLines(viralDna) {
+  if (!viralDna || typeof viralDna !== 'object' || Array.isArray(viralDna)) return [];
+  const lines = [];
+  const promptHint = String(viralDna.promptHint ?? '').trim();
+  if (promptHint) lines.push(`爆款结构参考：${promptHint}`);
+  const hookPatterns = (Array.isArray(viralDna.hookPatterns) ? viralDna.hookPatterns : [])
+    .map((item) => String(item ?? '').trim())
+    .filter(Boolean)
+    .slice(0, 3);
+  if (hookPatterns.length) {
+    lines.push(`开场分镜钩子必须采用以下爆款句式之一：${hookPatterns.join('；')}`);
+  }
+  return lines;
+}

@@ -6,6 +6,102 @@ import { normalizePostProduction } from '../post-production.mjs';
 
 const ASSET_TYPES = new Set(['product', 'model', 'brand']);
 
+const asArray = (value) => (Array.isArray(value) ? value : []);
+const asObject = (value) => (value && typeof value === 'object' && !Array.isArray(value) ? value : {});
+
+/** 卖点字段统一规范化为字符串数组：数组逐项转字符串，字符串按换行 / 顿号 / 逗号拆分，其余视为空。 */
+function normalizeSellingPointList(value) {
+  if (Array.isArray(value)) {
+    return value.map((item) => String(item ?? '').trim()).filter(Boolean);
+  }
+  if (typeof value === 'string') {
+    return value.split(/[\r\n,，、]+/).map((item) => item.trim()).filter(Boolean);
+  }
+  return [];
+}
+
+/** 媒体引用必须是带非空字符串 id 的对象，避免畸形 payload 把非对象写入引用字段。 */
+function normalizeMediaReference(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const id = String(value.id ?? '').trim();
+  if (!id) return null;
+  return { ...value, id };
+}
+
+function normalizeMediaReferenceList(value) {
+  return asArray(value).map((item) => normalizeMediaReference(item)).filter(Boolean);
+}
+
+function normalizeMediaPosePack(value) {
+  const out = {};
+  for (const [poseKey, media] of Object.entries(asObject(value))) {
+    const ref = normalizeMediaReference(media);
+    if (ref) out[poseKey] = ref;
+  }
+  return out;
+}
+
+/**
+ * 把导入包中的单个资产条目规范化成可安全落库的结构（纯函数，不读写磁盘、不修改入参）。
+ * 非对象条目返回 null；未知类型按历史导入约定回落为 brand；关键字段按类型清洗，未知扩展字段原样保留。
+ */
+export function normalizeImportedAsset(raw, { fallbackId = '' } = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rawType = String(raw.type ?? '').trim().toLowerCase();
+  const type = ASSET_TYPES.has(rawType) ? rawType : 'brand';
+  const id = String(raw.id ?? '').trim()
+    || String(fallbackId ?? '').trim()
+    || `asset_${type}_${Date.now().toString(36)}_${randomUUID().slice(0, 5)}`;
+  const name = String(raw.name ?? '').trim() || '导入资产';
+  const rawPayload = asObject(raw.payload);
+  let payload;
+  if (type === 'product') {
+    payload = {
+      ...rawPayload,
+      productName: String(rawPayload.productName ?? '').trim(),
+      sellingPoints: normalizeSellingPointList(rawPayload.sellingPoints),
+      targetAudience: String(rawPayload.targetAudience ?? '').trim(),
+      productMedia: normalizeMediaReferenceList(rawPayload.productMedia),
+      productDna: asObject(rawPayload.productDna) && Object.keys(asObject(rawPayload.productDna)).length
+        ? rawPayload.productDna
+        : null,
+      lockFrame: normalizeMediaReference(rawPayload.lockFrame),
+    };
+  } else if (type === 'model') {
+    const avatarMedia = normalizeMediaReference(rawPayload.avatarMedia) ?? normalizeMediaReference(rawPayload.lockFrame);
+    const normalized = normalizeIpAvatar({
+      ...rawPayload,
+      assetId: rawPayload.assetId || id,
+      name: rawPayload.name || raw.name || '我的数字人 IP',
+      avatarMedia,
+      lockFrame: avatarMedia,
+      secondaryPoseMedia: normalizeMediaReference(rawPayload.secondaryPoseMedia),
+      voiceSampleMedia: normalizeMediaReference(rawPayload.voiceSampleMedia),
+      posePack: normalizeMediaPosePack(rawPayload.posePack),
+      sourcePhotos: normalizeMediaReferenceList(rawPayload.sourcePhotos),
+    });
+    payload = {
+      ...rawPayload,
+      ...normalized,
+      style: String(rawPayload.style || normalized.styleLabel || '真实种草').trim(),
+      lockFrame: normalized.avatarMedia,
+      isDigitalHuman: rawPayload.isDigitalHuman !== undefined
+        ? Boolean(rawPayload.isDigitalHuman)
+        : Boolean(normalized.avatarMedia || normalized.sourcePhotos.length || Object.keys(normalized.posePack).length > 0),
+    };
+  } else {
+    payload = {
+      ...rawPayload,
+      targetPlatform: normalizePlatform(rawPayload.targetPlatform || 'douyin'),
+      postProduction: normalizePostProduction(rawPayload.postProduction),
+      hashtags: Array.isArray(rawPayload.hashtags)
+        ? rawPayload.hashtags.map((tag) => String(tag ?? '').trim()).filter(Boolean)
+        : [],
+    };
+  }
+  return { ...raw, id, type, name, payload };
+}
+
 /**
  * 可复用资产库与项目删除媒体引用保护逻辑。
  */
@@ -20,7 +116,9 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
     const protectedIds = new Set();
     const activeLatestJobIds = new Set();
     const addId = (id) => {
-      const clean = String(id || '').trim();
+      // 只接受字符串 / 数字 ID，避免畸形数据里的对象被 String() 成 "[object Object]" 或触发异常。
+      if (typeof id !== 'string' && typeof id !== 'number') return;
+      const clean = String(id).trim();
       if (clean) protectedIds.add(clean);
     };
     const addPosePackIds = (posePack) => {
@@ -28,88 +126,91 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
       for (const media of Object.values(posePack)) addId(media?.id);
     };
 
-    for (const p of projects) {
-      if (!p || p.id === excludeProjectId) continue;
+    for (const p of asArray(projects)) {
+      if (!p || typeof p !== 'object' || Array.isArray(p) || p.id === excludeProjectId) continue;
       if (p.latestJobId) activeLatestJobIds.add(p.latestJobId);
-      for (const m of (p.productMedia || [])) addId(m?.id);
+      for (const m of asArray(p.productMedia)) addId(m?.id);
       addId(p.lockFrame?.id);
       addId(p.endLockFrame?.id);
       addId(p.referenceVideo?.id);
-      for (const c of (p.realClips || [])) addId(c?.id);
-      for (const s of (p.shots || [])) addId(s?.clipMedia?.id);
+      for (const c of asArray(p.realClips)) addId(c?.id);
+      for (const s of asArray(p.shots)) addId(s?.clipMedia?.id);
       addId(p.outputVideo?.id);
       addId(p.rawOutputVideo?.id);
       addId(p.outputThumbnail?.id);
-      for (const v of (p.abVariants || [])) {
+      for (const v of asArray(p.abVariants)) {
         addId(v?.video?.id);
         addId(v?.thumbnail?.id);
       }
-      for (const r of (p.ratioExports || [])) {
+      for (const r of asArray(p.ratioExports)) {
         addId(r?.video?.id);
       }
       // v2.4 / v2.8 数字人 IP 媒体保护（含多机位定妆包）
-      if (p.ipAvatar) {
+      if (p.ipAvatar && typeof p.ipAvatar === 'object' && !Array.isArray(p.ipAvatar)) {
         addId(p.ipAvatar.avatarMedia?.id);
         addId(p.ipAvatar.secondaryPoseMedia?.id);
         addId(p.ipAvatar.voiceSampleMedia?.id);
         addPosePackIds(p.ipAvatar.posePack);
-        for (const sp of (p.ipAvatar.sourcePhotos || [])) addId(sp?.id);
+        for (const sp of asArray(p.ipAvatar.sourcePhotos)) addId(sp?.id);
       }
       // v2.5 品牌自定义 BGM 与 PNG 水印媒体保护
-      if (p.postProduction) {
+      if (p.postProduction && typeof p.postProduction === 'object' && !Array.isArray(p.postProduction)) {
         addId(p.postProduction.customBgmMedia?.id);
         addId(p.postProduction.watermarkMedia?.id);
       }
       // v2.6 多语种出海本地化成片与封面保护
-      for (const loc of (p.localizedExports || [])) {
+      for (const loc of asArray(p.localizedExports)) {
         addId(loc?.video?.id);
         addId(loc?.thumbnail?.id);
       }
       // v2.9 小红书 3:4 图文轮播卡保护
-      for (const card of (p.carouselCards || [])) {
+      for (const card of asArray(p.carouselCards)) {
         addId(card?.media?.id);
       }
     }
 
-    for (const a of assets) {
-      if (!a || a.id === excludeAssetId) continue;
-      const pl = a.payload || {};
-      for (const m of (pl.productMedia || [])) addId(m?.id);
+    for (const a of asArray(assets)) {
+      if (!a || typeof a !== 'object' || Array.isArray(a) || a.id === excludeAssetId) continue;
+      const pl = asObject(a.payload);
+      for (const m of asArray(pl.productMedia)) addId(m?.id);
       addId(pl.lockFrame?.id);
       addId(pl.avatarMedia?.id);
       addId(pl.secondaryPoseMedia?.id);
       addId(pl.voiceSampleMedia?.id);
       addPosePackIds(pl.posePack);
-      for (const sp of (pl.sourcePhotos || [])) addId(sp?.id);
-      if (pl.postProduction) {
+      for (const sp of asArray(pl.sourcePhotos)) addId(sp?.id);
+      if (pl.postProduction && typeof pl.postProduction === 'object' && !Array.isArray(pl.postProduction)) {
         addId(pl.postProduction.customBgmMedia?.id);
         addId(pl.postProduction.watermarkMedia?.id);
       }
     }
-    for (const j of jobs) {
-      if (!j || (j.status !== 'running' && j.status !== 'polling' && !activeLatestJobIds.has(j.id))) continue;
+    for (const j of asArray(jobs)) {
+      if (!j || typeof j !== 'object' || Array.isArray(j)) continue;
+      if (j.status !== 'running' && j.status !== 'polling' && !activeLatestJobIds.has(j.id)) continue;
       if (excludeProjectId && j.projectId === excludeProjectId) continue;
       addId(j.voiceMediaId);
       addId(j.bgmMediaId);
       addId(j.outputVideo?.id);
       addId(j.outputThumbnail?.id);
-      for (const st of (j.shotTasks || [])) addId(st?.mediaId);
+      for (const st of asArray(j.shotTasks)) addId(st?.mediaId);
     }
-    for (const b of batches) {
-      for (const item of (b?.items || [])) {
-        if (!item) continue;
+    for (const b of asArray(batches)) {
+      if (!b || typeof b !== 'object' || Array.isArray(b)) continue;
+      for (const item of asArray(b.items)) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
         if (excludeProjectId && item.projectId === excludeProjectId) continue;
         addId(item.outputVideo?.id);
-        const inp = item.projectInput || {};
-        for (const m of (inp.productMedia || [])) addId(m?.id);
-        for (const c of (inp.realClips || [])) addId(c?.id);
-        addId(inp.postProduction?.customBgmMedia?.id);
-        addId(inp.postProduction?.watermarkMedia?.id);
-        if (inp.ipAvatar) {
+        const inp = asObject(item.projectInput);
+        for (const m of asArray(inp.productMedia)) addId(m?.id);
+        for (const c of asArray(inp.realClips)) addId(c?.id);
+        const inpPost = asObject(inp.postProduction);
+        addId(inpPost.customBgmMedia?.id);
+        addId(inpPost.watermarkMedia?.id);
+        if (inp.ipAvatar && typeof inp.ipAvatar === 'object' && !Array.isArray(inp.ipAvatar)) {
           addId(inp.ipAvatar.avatarMedia?.id);
           addId(inp.ipAvatar.secondaryPoseMedia?.id);
           addId(inp.ipAvatar.voiceSampleMedia?.id);
-          for (const sp of (inp.ipAvatar.sourcePhotos || [])) addId(sp?.id);
+          for (const sp of asArray(inp.ipAvatar.sourcePhotos)) addId(sp?.id);
           addPosePackIds(inp.ipAvatar.posePack);
         }
       }
@@ -386,11 +487,56 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
     return updated;
   }
 
+  /** 汇总仍直接引用该资产 ID 的项目 / 批量任务，避免删除资产后留下悬空 assetId。 */
+  async function collectAssetIdReferences(assetId) {
+    const [projects, batches] = await Promise.all([
+      store.listProjects(),
+      typeof store.listBatches === 'function' ? store.listBatches() : [],
+    ]);
+    const references = [];
+    for (const p of asArray(projects)) {
+      if (!p || typeof p !== 'object' || Array.isArray(p)) continue;
+      if (asObject(p.ipAvatar).assetId === assetId) {
+        references.push(`项目「${p.title || p.productName || p.id || ''}」`);
+      }
+    }
+    for (const b of asArray(batches)) {
+      if (!b || typeof b !== 'object' || Array.isArray(b)) continue;
+      if (b.ipAvatarAssetId === assetId || b.brandAssetId === assetId) {
+        references.push(`批量任务「${b.name || b.id || ''}」`);
+      }
+    }
+    return references;
+  }
+
   async function deleteAsset(assetId) {
-    const ok = await store.deleteAsset(assetId);
+    const targetId = String(assetId ?? '').trim();
+    if (!targetId) return false;
+    if (typeof store.getAsset === 'function') {
+      const existing = await store.getAsset(targetId);
+      if (!existing) return false;
+    }
+    // 先收集受保护引用并确认资产未被直接引用，任何一步失败都不删除 store 记录。
+    let protectedIds;
+    let references;
+    try {
+      protectedIds = await collectProtectedMediaIds({ excludeAssetId: targetId });
+      references = await collectAssetIdReferences(targetId);
+    } catch (err) {
+      throw Object.assign(new Error(`无法确认资产引用关系，已取消删除：${err?.message ?? err}`), {
+        code: 'INTERNAL_ERROR',
+        status: 500,
+      });
+    }
+    if (references.length) {
+      throw Object.assign(new Error(`该资产仍被${references[0]}引用，无法删除`), {
+        code: 'CONFLICT',
+        status: 409,
+      });
+    }
+    const ok = await store.deleteAsset(targetId);
     if (ok) {
-      const protectedIds = await collectProtectedMediaIds({ excludeAssetId: assetId });
-      await mediaStore.deleteByProject(`asset:${assetId}`, protectedIds).catch(() => {});
+      await mediaStore.deleteByProject(`asset:${targetId}`, protectedIds).catch(() => {});
       emit('assets.updated', { assets: await store.listAssets() });
     }
     return ok;

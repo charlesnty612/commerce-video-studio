@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import {
   autoFixComplianceText,
@@ -12,7 +13,7 @@ import {
 import { MCP_PATH } from '../miniapp/node/mcp.mjs';
 import { start } from '../miniapp/node/server.mjs';
 
-const PLUGIN_ROOT = resolve(new URL('..', import.meta.url).pathname);
+const PLUGIN_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
 async function httpJson(base, path, options = {}) {
   const res = await fetch(`${base}${path}`, {

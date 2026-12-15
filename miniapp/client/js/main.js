@@ -16,7 +16,7 @@ import {
 import { renderHome, renderTemplates } from './views-home.js';
 import { renderWorks } from './views-works.js';
 import { renderStep1 } from './views-step1.js';
-import { renderStep2 } from './views-step2.js';
+import { renderStep2, shouldBlockStepSwitch } from './views-step2.js';
 import { renderStep3 } from './views-step3.js';
 
 function renderWorkspace(root) {
@@ -59,7 +59,9 @@ function renderWorkspace(root) {
   document.getElementById('backHomeBtn')?.addEventListener('click', () => setActiveTab('home'));
   root.querySelectorAll('[data-step]').forEach((el) => {
     el.addEventListener('click', () => {
-      state.step = Number(el.dataset.step);
+      const nextStep = Number(el.dataset.step);
+      if (shouldBlockStepSwitch(state.step, nextStep, state.currentProject?.id)) return;
+      state.step = nextStep;
       render();
     });
   });

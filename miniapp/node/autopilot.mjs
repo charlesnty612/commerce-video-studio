@@ -113,7 +113,13 @@ export async function runAutopilotCampaign({ pipeline, store, input = {} } = {})
       status: 400,
     });
   }
-  const sceneIds = normalizedInputScenes.slice(0, MAX_CAMPAIGN_SCENES);
+  if (normalizedInputScenes.length > MAX_CAMPAIGN_SCENES) {
+    throw Object.assign(new Error(`单个营销战役最多支持 ${MAX_CAMPAIGN_SCENES} 个场景`), {
+      code: 'INVALID_ARGUMENTS',
+      status: 400,
+    });
+  }
+  const sceneIds = normalizedInputScenes;
 
   const brandAssetId = String(input.brandAssetId ?? '').trim();
   if (brandAssetId && store?.getAsset) {

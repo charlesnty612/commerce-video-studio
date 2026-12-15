@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { isIP } from 'node:net';
 import { join } from 'node:path';
 
 import { COMPLIANCE_PLATFORMS } from './compliance.mjs';
@@ -22,6 +23,195 @@ import { handleV3ExtensionRoutes } from './routes/v3-extensions.mjs';
 const SURFACE_PATH = '/studio';
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_UPLOAD_BYTES = 256 * 1024 * 1024;
+const RAW_BODY_PATHS = new Set(['/api/media/upload']);
+const BODY_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+function normalizeIpHost(rawHost) {
+  const host = String(rawHost ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return '';
+  if (isIP(host) !== 6) return host;
+  try {
+    return new URL(`http://[${host}]/`).hostname.replace(/^\[|\]$/g, '');
+  } catch {
+    return host;
+  }
+}
+
+function isLoopbackIpv4Address(host) {
+  if (isIP(host) !== 4) return false;
+  return host.split('.')[0] === '127';
+}
+
+function isLoopbackIpv6Address(host) {
+  if (host === '::1') return true;
+  // IPv4 映射回环：::ffff:127.0.0.0/104（规范化后形如 ::ffff:7f00:1）。
+  const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+  if (!mapped) return false;
+  return (Number.parseInt(mapped[1], 16) >> 8) === 0x7f;
+}
+
+function isLoopbackHostValue(host) {
+  const normalized = normalizeIpHost(host);
+  if (!normalized) return false;
+  if (normalized === 'localhost') return true;
+  if (isLoopbackIpv4Address(normalized)) return true;
+  return isIP(normalized) === 6 && isLoopbackIpv6Address(normalized);
+}
+
+/** 仅接受实际绑定的 IP 地址（server.address().address），主机名别名一律返回 false。 */
+export function isLoopbackListenHost(host) {
+  const normalized = normalizeIpHost(host);
+  if (!normalized) return false;
+  if (isLoopbackIpv4Address(normalized)) return true;
+  return isIP(normalized) === 6 && isLoopbackIpv6Address(normalized);
+}
+
+function extractHostHeaderName(hostHeader) {
+  const raw = String(hostHeader || '').trim().toLowerCase();
+  if (!raw) return '';
+  if (isIP(raw) === 6) return raw;
+  if (raw.startsWith('[')) {
+    const end = raw.indexOf(']');
+    if (end < 0) return '';
+    const rest = raw.slice(end + 1);
+    if (rest && !/^:\d*$/.test(rest)) return '';
+    return raw.slice(1, end);
+  }
+  const match = /^([^:]+)(?::\d*)?$/.exec(raw);
+  if (!match) return '';
+  return match[1].replace(/\.+$/, '');
+}
+
+/** 规范化同源比较用的主机名：小写、去尾点、IPv6 经 URL 压缩为规范写法。 */
+function normalizeHostnameForCompare(rawHostname) {
+  const value = normalizeIpHost(rawHostname);
+  if (!value) return '';
+  if (isIP(value) === 6) return value;
+  const hostname = value.replace(/\.+$/, '');
+  if (!hostname || hostname.includes(':')) return '';
+  return hostname;
+}
+
+/** 规范化端口：缺省端口按协议补 80 / 443。 */
+function normalizeComparePort(rawPort, protocol) {
+  const text = String(rawPort ?? '').trim();
+  if (!text) return protocol === 'https:' ? '443' : '80';
+  if (!/^\d+$/.test(text)) return '';
+  const port = Number(text);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) return '';
+  return String(port);
+}
+
+/** 把 Host 头（或 URL.host）拆成 { hostname, port }，处理 IPv6 方括号与缺省端口。 */
+function splitHostAndPort(rawHost, protocol) {
+  const value = String(rawHost ?? '').trim().toLowerCase();
+  if (!value) return null;
+  let hostnamePart = '';
+  let portPart = '';
+  if (value.startsWith('[')) {
+    const end = value.indexOf(']');
+    if (end < 0) return null;
+    hostnamePart = value.slice(1, end);
+    const rest = value.slice(end + 1);
+    if (rest && !/^:\d*$/.test(rest)) return null;
+    portPart = rest.slice(1);
+  } else if (isIP(value) === 6) {
+    hostnamePart = value;
+  } else {
+    const match = /^([^:]+)(?::(\d*))?$/.exec(value);
+    if (!match) return null;
+    hostnamePart = match[1];
+    portPart = match[2] ?? '';
+  }
+  const hostname = normalizeHostnameForCompare(hostnamePart);
+  const port = normalizeComparePort(portPart, protocol);
+  if (!hostname || !port) return null;
+  return { hostname, port };
+}
+
+/** Origin 与 Host 走同一套 hostname/port 规范化后比较；无 Origin 头不拦截。 */
+function originMatchesHost(originHeader, hostHeader) {
+  if (originHeader === undefined) return true;
+  if (!hostHeader) return false;
+  let originUrl;
+  try {
+    originUrl = new URL(String(originHeader).trim());
+  } catch {
+    return false;
+  }
+  if (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') return false;
+  const originHost = {
+    hostname: normalizeHostnameForCompare(originUrl.hostname),
+    port: normalizeComparePort(originUrl.port, originUrl.protocol),
+  };
+  const requestHost = splitHostAndPort(hostHeader, originUrl.protocol);
+  if (!originHost.hostname || !originHost.port || !requestHost) return false;
+  return originHost.hostname === requestHost.hostname && originHost.port === requestHost.port;
+}
+
+function requestHasBody(req) {
+  const te = req.headers['transfer-encoding'];
+  if (te !== undefined && String(te).trim() !== '') return true;
+  const cl = req.headers['content-length'];
+  if (cl === undefined || cl === null || String(cl).trim() === '') return false;
+  const n = Number(cl);
+  if (!Number.isFinite(n)) return true;
+  return n > 0;
+}
+
+/** 集中的请求入口守卫：防跨站 Origin、防 DNS 重绑定 Host 与跨站表单式非 JSON 写请求。 */
+function checkRequestGuard(req, listenHost) {
+  const hostHeader = req.headers.host;
+  if (req.headers.origin !== undefined && !originMatchesHost(req.headers.origin, hostHeader)) {
+    return { status: 403, code: 'FORBIDDEN_ORIGIN', error: '跨站请求已拒绝（Origin 与 Host 不一致）' };
+  }
+  if (isLoopbackListenHost(listenHost)) {
+    const hostName = extractHostHeaderName(hostHeader);
+    if (!isLoopbackHostValue(hostName)) {
+      return { status: 403, code: 'FORBIDDEN_HOST', error: 'Host 校验失败，已拒绝非本机 Host 请求' };
+    }
+  }
+  const method = String(req.method || '').toUpperCase();
+  if (BODY_METHODS.has(method) && requestHasBody(req)) {
+    let pathname = '';
+    try {
+      pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    } catch {
+      pathname = '';
+    }
+    if (!RAW_BODY_PATHS.has(pathname)) {
+      const contentType = String(req.headers['content-type'] || '').trim().toLowerCase();
+      if (!contentType.startsWith('application/json')) {
+        return { status: 415, code: 'UNSUPPORTED_MEDIA_TYPE', error: '请求 Content-Type 必须为 application/json' };
+      }
+    }
+  }
+  return null;
+}
+
+
+const TERMINAL_JOB_STATUSES = new Set(['completed', 'failed', 'cancelled', 'canceled', 'done', 'error', 'succeeded', 'success']);
+
+function isInFlightJobStatus(job) {
+  if (!job) return false;
+  const status = String(job.status ?? '').trim().toLowerCase();
+  if (!status) return false;
+  return !TERMINAL_JOB_STATUSES.has(status);
+}
+
+/** 与前端 helpers.js 的 deriveProjectStatus/activeJobOf 保持一致：done > running（含同项目其它在飞作业）> failed > unknown > draft。 */
+function deriveProjectStatusForFilter(project, jobById, jobs) {
+  if (!project) return 'draft';
+  if (project.outputVideo) return 'done';
+  const job = project.latestJobId ? (jobById.get(project.latestJobId) ?? null) : null;
+  const inFlight = isInFlightJobStatus(job)
+    ? job
+    : (Array.isArray(jobs) ? jobs.find((item) => item?.projectId === project.id && isInFlightJobStatus(item)) : null);
+  if (inFlight) return 'running';
+  if (String(job?.status ?? '').trim().toLowerCase() === 'failed') return 'failed';
+  if (!job && project.latestJobId) return 'unknown';
+  return 'draft';
+}
 
 export const CLIENT_FILES = new Map([
   ['/styles.css', { file: 'styles.css', type: 'text/css; charset=utf-8' }],
@@ -385,21 +575,17 @@ export async function start(context) {
       const jobById = new Map(jobs.map((j) => [j.id, j]));
       const filtered = allProjects.filter((proj) => {
         if (q) {
-          const hay = `${proj.title || ''} ${proj.productName || ''} ${(proj.sellingPoints || []).join(' ')} ${proj.campaignName || ''}`.toLowerCase();
+          const sellingPointsText = Array.isArray(proj.sellingPoints)
+            ? proj.sellingPoints.join(' ')
+            : (typeof proj.sellingPoints === 'string' ? proj.sellingPoints : '');
+          const hay = `${proj.title || ''} ${proj.productName || ''} ${sellingPointsText} ${proj.campaignName || ''}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         if (sceneFilter && proj.sceneId !== sceneFilter) return false;
         if (platformFilter && (proj.targetPlatform || 'douyin').toLowerCase() !== platformFilter) return false;
         if (campaignFilter && (proj.campaignId || '') !== campaignFilter) return false;
         if (statusFilter) {
-          const job = proj.latestJobId ? jobById.get(proj.latestJobId) : null;
-          const derived = proj.outputVideo
-            ? 'done'
-            : (job?.status === 'running' || job?.status === 'polling')
-              ? 'running'
-              : job?.status === 'failed'
-                ? 'failed'
-                : 'draft';
+          const derived = deriveProjectStatusForFilter(proj, jobById, jobs);
           if (derived !== statusFilter) return false;
         }
         return true;
@@ -451,8 +637,8 @@ export async function start(context) {
         return sendJson(res, 200, result);
       }
       if (action === 'analyze-reference') {
-        const project = await pipeline.analyzeReferenceVideo(projectId, body.mediaId);
-        return sendJson(res, 200, { project });
+        const { warnings, ...project } = (await pipeline.analyzeReferenceVideo(projectId, body.mediaId)) || {};
+        return sendJson(res, 200, { project, warnings: Array.isArray(warnings) ? warnings : [] });
       }
       if (action === 'generate-script') {
         const project = await pipeline.generateScript(projectId, body);
@@ -716,8 +902,17 @@ export async function start(context) {
     return sendJson(res, 404, { error: 'not_found' });
   }
 
+  const listenOpts = context.listen ?? { host: '127.0.0.1', port: 0 };
+  // 是否回环监听按 server 实际绑定地址（listening 后的 server.address().address）判定，不再从配置字符串推断。
+  let boundHost = '';
+
   const server = createServer(async (req, res) => {
     try {
+      const guardError = checkRequestGuard(req, boundHost);
+      if (guardError) {
+        if (!res.headersSent) sendJson(res, guardError.status, { error: guardError.error, code: guardError.code });
+        return;
+      }
       await handleRoute(req, res);
     } catch (error) {
       context.logger?.error?.('http_route_error', {
@@ -736,11 +931,12 @@ export async function start(context) {
     }
   });
 
-  const listenOpts = context.listen ?? { host: '127.0.0.1', port: 0 };
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(listenOpts.port, listenOpts.host, () => {
       server.removeListener('error', reject);
+      const boundAddr = server.address();
+      boundHost = typeof boundAddr === 'object' && boundAddr ? String(boundAddr.address || '') : '';
       resolve();
     });
   });
