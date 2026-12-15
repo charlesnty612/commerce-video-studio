@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -17,17 +17,40 @@ async function safeReadJson(filePath, fallback) {
   }
 }
 
+function safeProjectFilename(id) {
+  return `${String(id).replace(/[^A-Za-z0-9_-]/g, '_')}.json`;
+}
+
+function toIndexEntry(p) {
+  return {
+    id: p.id,
+    title: p.title || '',
+    sceneId: p.sceneId || '',
+    targetPlatform: p.targetPlatform || 'douyin',
+    campaignId: p.campaignId || null,
+    createdAt: p.createdAt || null,
+    updatedAt: p.updatedAt || null,
+  };
+}
+
 /**
- * Persistent JSON store for projects, jobs, batches, and custom templates inside `context.dataDir`.
+ * v3.3 持久化存储：
+ * - 项目升级为「分片索引 + 单项目独立 JSON 文件」（projects-index.json + projects/<id>.json），
+ *   单项目读写 O(1)，支撑千级项目平滑扩展，同时自动向后兼容并迁移旧版 projects.json。
+ * - 任务、批次、自定义模板、资产继续原子写入，零外部依赖。
  */
 export function createStore(dataDir) {
-  const projectsPath = join(dataDir, 'projects.json');
+  const legacyProjectsPath = join(dataDir, 'projects.json');
+  const projectsIndexPath = join(dataDir, 'projects-index.json');
+  const projectsDir = join(dataDir, 'projects');
   const jobsPath = join(dataDir, 'jobs.json');
   const templatesPath = join(dataDir, 'custom-templates.json');
   const assetsPath = join(dataDir, 'assets.json');
   const batchesPath = join(dataDir, 'batches.json');
 
   let writeLock = Promise.resolve();
+  let migrated = false;
+
   function serialized(fn) {
     const next = writeLock.then(fn, fn);
     writeLock = next.then(() => {}, () => {});
@@ -36,32 +59,66 @@ export function createStore(dataDir) {
 
   async function ensureDir() {
     await mkdir(dataDir, { recursive: true });
+    await mkdir(projectsDir, { recursive: true });
+  }
+
+  async function ensureShardedProjectsMigrated() {
+    if (migrated) return;
+    const existingIndex = await safeReadJson(projectsIndexPath, null);
+    if (Array.isArray(existingIndex)) {
+      migrated = true;
+      return;
+    }
+    const legacyList = await safeReadJson(legacyProjectsPath, null);
+    if (Array.isArray(legacyList) && legacyList.length) {
+      await ensureDir();
+      const index = [];
+      for (const proj of legacyList) {
+        if (!proj?.id) continue;
+        await atomicWriteJson(join(projectsDir, safeProjectFilename(proj.id)), proj);
+        index.push(toIndexEntry(proj));
+      }
+      await atomicWriteJson(projectsIndexPath, index);
+    }
+    migrated = true;
+  }
+
+  async function readProjectIndex() {
+    await ensureShardedProjectsMigrated();
+    const index = await safeReadJson(projectsIndexPath, []);
+    return Array.isArray(index) ? index : [];
   }
 
   async function listProjects() {
-    const list = await safeReadJson(projectsPath, []);
-    return Array.isArray(list) ? list : [];
+    const index = await readProjectIndex();
+    if (!index.length) return [];
+    const loaded = await Promise.all(
+      index.map((entry) => safeReadJson(join(projectsDir, safeProjectFilename(entry.id)), null)),
+    );
+    return loaded.filter(Boolean);
   }
 
   async function getProject(id) {
-    const list = await listProjects();
-    return list.find((p) => p.id === id) ?? null;
+    await ensureShardedProjectsMigrated();
+    if (!id) return null;
+    return safeReadJson(join(projectsDir, safeProjectFilename(id)), null);
   }
 
   async function saveProject(project) {
     return serialized(async () => {
       await ensureDir();
-      const list = await listProjects();
+      await ensureShardedProjectsMigrated();
       const now = new Date().toISOString();
       const next = { ...project, updatedAt: now };
       if (!next.createdAt) next.createdAt = now;
-      const idx = list.findIndex((p) => p.id === next.id);
-      if (idx >= 0) {
-        list[idx] = next;
-      } else {
-        list.unshift(next);
-      }
-      await atomicWriteJson(projectsPath, list);
+      await atomicWriteJson(join(projectsDir, safeProjectFilename(next.id)), next);
+
+      const index = await readProjectIndex();
+      const entry = toIndexEntry(next);
+      const idx = index.findIndex((p) => p.id === next.id);
+      if (idx >= 0) index[idx] = entry;
+      else index.unshift(entry);
+      await atomicWriteJson(projectsIndexPath, index);
       return next;
     });
   }
@@ -69,16 +126,22 @@ export function createStore(dataDir) {
   async function updateProject(id, updater) {
     return serialized(async () => {
       await ensureDir();
-      const list = await listProjects();
-      const idx = list.findIndex((p) => p.id === id);
-      if (idx < 0) return null;
+      await ensureShardedProjectsMigrated();
+      const cur = await safeReadJson(join(projectsDir, safeProjectFilename(id)), null);
+      if (!cur) return null;
       const updated = {
-        ...updater(list[idx]),
+        ...updater(cur),
         id,
         updatedAt: new Date().toISOString(),
       };
-      list[idx] = updated;
-      await atomicWriteJson(projectsPath, list);
+      await atomicWriteJson(join(projectsDir, safeProjectFilename(id)), updated);
+
+      const index = await readProjectIndex();
+      const entry = toIndexEntry(updated);
+      const idx = index.findIndex((p) => p.id === id);
+      if (idx >= 0) index[idx] = entry;
+      else index.unshift(entry);
+      await atomicWriteJson(projectsIndexPath, index);
       return updated;
     });
   }
@@ -86,11 +149,24 @@ export function createStore(dataDir) {
   async function deleteProject(id) {
     return serialized(async () => {
       await ensureDir();
-      const list = await listProjects();
-      const next = list.filter((p) => p.id !== id);
-      await atomicWriteJson(projectsPath, next);
-      return next.length !== list.length;
+      await ensureShardedProjectsMigrated();
+      const index = await readProjectIndex();
+      const next = index.filter((p) => p.id !== id);
+      const existed = next.length !== index.length;
+      if (existed) {
+        await atomicWriteJson(projectsIndexPath, next);
+      }
+      await unlink(join(projectsDir, safeProjectFilename(id))).catch(() => {});
+      return existed;
     });
+  }
+
+  function getStorageInfo() {
+    return {
+      mode: 'sharded_json',
+      projectsDir,
+      projectsIndexPath,
+    };
   }
 
   async function listJobs() {
@@ -241,6 +317,7 @@ export function createStore(dataDir) {
   }
 
   return {
+    getStorageInfo,
     listProjects,
     getProject,
     saveProject,

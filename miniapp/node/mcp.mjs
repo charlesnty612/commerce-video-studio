@@ -1,4 +1,5 @@
 import { checkComplianceText, loadComplianceRules, normalizePlatform } from './compliance.mjs';
+import { sendWebhookNotification } from './webhook.mjs';
 
 export const MCP_PATH = '/mcp/commerce';
 const PROTOCOL_VERSION = '2025-03-26';
@@ -617,6 +618,57 @@ export const MCP_TOOLS = [
       required: ['productName'],
     },
   },
+  {
+    name: 'commerce_manage_workbench',
+    description: 'v3.1 工作台管理：支持克隆任意项目(clone)、批量删除旧草稿(bulk_delete)、增删分镜(add_shot/remove_shot)、设置项目级自定义违禁词白/黑名单(update_compliance_lists)以及导入导出资产与模板 JSON(export_assets/import_assets)。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['clone', 'bulk_delete', 'add_shot', 'remove_shot', 'update_compliance_lists', 'export_assets', 'import_assets'],
+          description: '管理动作类型',
+        },
+        projectId: { type: 'string', description: '目标项目 ID（clone/add_shot/remove_shot/update_compliance_lists 时必填）' },
+        projectIds: { type: 'array', items: { type: 'string' }, description: '批量删除时的项目 ID 数组' },
+        title: { type: 'string', description: '克隆后的新项目标题（可选）' },
+        shotId: { type: 'string', description: 'remove_shot 时必填的分镜 ID' },
+        shot: { type: 'object', description: 'add_shot 时的分镜配置（role/seconds/visualCn/voiceover/onScreenText）' },
+        allowlist: { type: 'array', items: { type: 'string' }, description: '项目级自定义合规白名单' },
+        blocklist: { type: 'array', items: { type: 'string' }, description: '项目级自定义合规黑名单' },
+        bundle: { type: 'object', description: 'import_assets 时的资产/模板 JSON 包' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'commerce_get_viral_dna_and_roi',
+    description: 'v3.2 获取账号自学习爆款基因（高转化场景/Hook/字幕/时长推荐配方）与全库额度账本及单条素材 ROI 成本核算。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: '可选：指定项目 ID 以返回该项目的独立成本与 ROI 建议' },
+      },
+    },
+  },
+  {
+    name: 'commerce_schedule_and_notify',
+    description: 'v3.3 后台定时排队与 Webhook 通知（飞书/企微/钉钉）：创建定时任务(create)、查看队列(list)、取消任务(cancel)、立即触发到期任务(tick)或测试 Webhook 通知(test_webhook)。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['create', 'list', 'cancel', 'tick', 'test_webhook'], description: '调度/通知操作' },
+        scheduleId: { type: 'string', description: 'cancel 时必填的定时任务 ID' },
+        type: { type: 'string', enum: ['autopilot', 'batch', 'video'], description: 'create 时的任务类型' },
+        title: { type: 'string', description: '任务名称' },
+        runAt: { type: 'string', description: '计划执行时间（ISO 时间戳，默认立即到期）' },
+        maxRetries: { type: 'number', description: '失败最大指数退避重试次数（0-5）' },
+        payload: { type: 'object', description: '任务载荷（如 productName / sceneIds）' },
+        webhook: { type: 'object', description: 'Webhook 配置：{ url, channel: feishu|wecom|dingtalk|generic, dryRun }' },
+      },
+      required: ['action'],
+    },
+  },
 ];
 
 function jsonRpcResult(res, id, result) {
@@ -643,7 +695,7 @@ function toolFailure(message) {
   };
 }
 
-export async function handleMcpRequest(req, res, body, { context, store, pipeline, batchManager }) {
+export async function handleMcpRequest(req, res, body, { context, store, pipeline, batchManager, scheduler }) {
   if (req.method === 'DELETE') {
     res.writeHead(204);
     return res.end();
@@ -1037,6 +1089,78 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
           project: result.project,
           note: `已零积分生成 ${result.carouselCards.length} 张 3:4 小红书图文轮播卡（${result.themeLabel}），并已纳入一键投放 ZIP 交付包。`,
         }));
+      }
+      if (toolName === 'commerce_manage_workbench') {
+        const action = String(args.action ?? '').trim();
+        if (action === 'clone') {
+          return jsonRpcResult(res, id, toolSuccess(await pipeline.cloneProject(args.projectId, { title: args.title || '' })));
+        }
+        if (action === 'bulk_delete') {
+          return jsonRpcResult(res, id, toolSuccess(await pipeline.bulkDeleteProjects(args.projectIds)));
+        }
+        if (action === 'add_shot') {
+          const project = await pipeline.addShot(args.projectId, args.shot ?? {});
+          return jsonRpcResult(res, id, toolSuccess({ ok: true, project, shotCount: project.shots.length }));
+        }
+        if (action === 'remove_shot') {
+          const project = await pipeline.removeShot(args.projectId, args.shotId);
+          return jsonRpcResult(res, id, toolSuccess({ ok: true, project, shotCount: project.shots.length }));
+        }
+        if (action === 'update_compliance_lists') {
+          const project = await pipeline.updateScript(args.projectId, {
+            complianceConfig: { allowlist: args.allowlist ?? [], blocklist: args.blocklist ?? [] },
+          });
+          return jsonRpcResult(res, id, toolSuccess({ ok: true, project, compliance: project.compliance }));
+        }
+        if (action === 'export_assets') {
+          return jsonRpcResult(res, id, toolSuccess(await pipeline.exportAssetsBundle()));
+        }
+        if (action === 'import_assets') {
+          return jsonRpcResult(res, id, toolSuccess(await pipeline.importAssetsBundle(args.bundle ?? {})));
+        }
+        throw Object.assign(new Error(`不支持的 action: ${action}`), { code: 'INVALID_ARGUMENTS' });
+      }
+      if (toolName === 'commerce_get_viral_dna_and_roi') {
+        const [dnaRes, ledgerSummary] = await Promise.all([
+          pipeline.getViralDna(),
+          pipeline.getLedgerSummary(),
+        ]);
+        const projectCost = args?.projectId ? await pipeline.getProjectCost(args.projectId) : null;
+        return jsonRpcResult(res, id, toolSuccess({
+          ok: true,
+          viralDna: dnaRes.viralDna,
+          ledgerSummary,
+          ...(projectCost ? { projectCost: projectCost.cost } : {}),
+        }));
+      }
+      if (toolName === 'commerce_schedule_and_notify') {
+        const action = String(args.action ?? '').trim();
+        if (action === 'list') {
+          return jsonRpcResult(res, id, toolSuccess({ ok: true, schedules: await scheduler.listSchedules() }));
+        }
+        if (action === 'create') {
+          const schedule = await scheduler.createSchedule(args);
+          return jsonRpcResult(res, id, toolSuccess({ ok: true, schedule }));
+        }
+        if (action === 'cancel') {
+          const schedule = await scheduler.cancelSchedule(args.scheduleId);
+          return jsonRpcResult(res, id, toolSuccess({ ok: true, schedule }));
+        }
+        if (action === 'tick') {
+          const resTick = await scheduler.runDueOnce();
+          return jsonRpcResult(res, id, toolSuccess({ ok: true, ...resTick }));
+        }
+        if (action === 'test_webhook') {
+          const wh = args.webhook || {};
+          const resWh = await sendWebhookNotification({
+            url: wh.url,
+            channel: wh.channel || 'generic',
+            dryRun: wh.dryRun !== false,
+            event: { title: args.title || 'Webhook 连通性测试', status: 'test_ok', summary: 'MCP 测试通知' },
+          });
+          return jsonRpcResult(res, id, toolSuccess(resWh));
+        }
+        throw Object.assign(new Error(`不支持的 action: ${action}`), { code: 'INVALID_ARGUMENTS' });
       }
       if (toolName === 'commerce_autopilot_campaign') {
         const result = await pipeline.runAutopilotCampaign(args ?? {});

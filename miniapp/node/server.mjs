@@ -7,7 +7,8 @@ import { COMPLIANCE_PLATFORMS } from './compliance.mjs';
 import { IP_AVATAR_POSES, IP_AVATAR_STYLES } from './ip-avatar.mjs';
 import { SUPPORTED_LOCALES } from './localization.mjs';
 import { createFfmpeg } from './ffmpeg.mjs';
-import { DEFAULT_POST_PRODUCTION, SUBTITLE_STYLES, TRANSITION_TYPES } from './post-production.mjs';
+import { DEFAULT_POST_PRODUCTION, SAFE_ZONE_PRESETS, SUBTITLE_FONTS, SUBTITLE_STYLES, TRANSITION_TYPES } from './post-production.mjs';
+import { SFX_PRESETS } from './audio-fx.mjs';
 import { createMatrixClient, VIDEO_TIERS } from './matrix-client.mjs';
 import { createMediaStore, parseByteRange } from './media-store.mjs';
 import { handleMcpRequest, MCP_PATH } from './mcp.mjs';
@@ -15,13 +16,14 @@ import { createPipeline } from './pipeline.mjs';
 import { createBatchManager } from './batch.mjs';
 import { createProviderUploader } from './provider-upload.mjs';
 import { createStore } from './store.mjs';
+import { createScheduler } from './scheduler.mjs';
+import { handleV3ExtensionRoutes } from './routes/v3-extensions.mjs';
 
 const SURFACE_PATH = '/studio';
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_UPLOAD_BYTES = 256 * 1024 * 1024;
 
 export const CLIENT_FILES = new Map([
-  ['/app.js', { file: 'app.js', type: 'text/javascript; charset=utf-8' }],
   ['/styles.css', { file: 'styles.css', type: 'text/css; charset=utf-8' }],
   ['/js/main.js', { file: 'js/main.js', type: 'text/javascript; charset=utf-8' }],
   ['/js/state.js', { file: 'js/state.js', type: 'text/javascript; charset=utf-8' }],
@@ -128,6 +130,7 @@ export async function start(context) {
   const uploader = createProviderUploader(context);
   const pipeline = createPipeline({ context, store, mediaStore, matrix, uploader, ffmpeg });
   const batchManager = createBatchManager({ store, pipeline, emit: pipeline.emit });
+  const scheduler = createScheduler({ dataDir: context.dataDir, pipeline, batchManager, emit: pipeline.emit });
 
   const assetCache = new Map();
 
@@ -162,7 +165,7 @@ export async function start(context) {
     return html
       .replace('./styles.css', `./styles.css?v=${build}`)
       .replace('./js/main.js', `./js/main.js?v=${build}`)
-      .replace('./app.js', `./app.js?v=${build}`);
+      ;
   }
 
   async function handleRoute(req, res) {
@@ -185,7 +188,7 @@ export async function start(context) {
     // 2. Managed MCP endpoint
     if (path === MCP_PATH) {
       const body = req.method === 'POST' ? await readJsonBody(req) : null;
-      return handleMcpRequest(req, res, body, { context, store, pipeline, batchManager });
+      return handleMcpRequest(req, res, body, { context, store, pipeline, batchManager, scheduler });
     }
 
     // 3. Server-Sent Events stream for real-time job/project sync
@@ -231,6 +234,9 @@ export async function start(context) {
         postProductionOptions: {
           defaults: DEFAULT_POST_PRODUCTION,
           subtitleStyles: Object.values(SUBTITLE_STYLES).map(({ id, label }) => ({ id, label })),
+          safeZonePresets: Object.values(SAFE_ZONE_PRESETS).map(({ id, label }) => ({ id, label })),
+          subtitleFonts: SUBTITLE_FONTS,
+          sfxPresets: SFX_PRESETS,
           transitions: TRANSITION_TYPES,
         },
         capabilities: {
@@ -256,6 +262,15 @@ export async function start(context) {
 
     // 5. Custom templates CRUD
     // 5.5 Reusable asset library (product / model / brand)
+    if (path === '/api/assets/export' && req.method === 'GET') {
+      const bundle = await pipeline.exportAssetsBundle();
+      return sendJson(res, 200, { ok: true, ...bundle });
+    }
+    if (path === '/api/assets/import' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = await pipeline.importAssetsBundle(body ?? {});
+      return sendJson(res, 200, result);
+    }
     if (path === '/api/assets' && req.method === 'GET') {
       const type = url.searchParams.get('type') || '';
       return sendJson(res, 200, { assets: await pipeline.listAssets(type) });
@@ -361,12 +376,48 @@ export async function start(context) {
 
     // 7. Projects CRUD & pipeline actions
     if (path === '/api/projects' && req.method === 'GET') {
-      return sendJson(res, 200, { projects: await store.listProjects(), jobs: await store.listJobs() });
+      const [allProjects, jobs] = await Promise.all([store.listProjects(), store.listJobs()]);
+      const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+      const sceneFilter = (url.searchParams.get('scene') || '').trim();
+      const platformFilter = (url.searchParams.get('platform') || '').trim().toLowerCase();
+      const statusFilter = (url.searchParams.get('status') || '').trim().toLowerCase();
+      const campaignFilter = (url.searchParams.get('campaignId') || '').trim();
+      const jobById = new Map(jobs.map((j) => [j.id, j]));
+      const filtered = allProjects.filter((proj) => {
+        if (q) {
+          const hay = `${proj.title || ''} ${proj.productName || ''} ${(proj.sellingPoints || []).join(' ')} ${proj.campaignName || ''}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        if (sceneFilter && proj.sceneId !== sceneFilter) return false;
+        if (platformFilter && (proj.targetPlatform || 'douyin').toLowerCase() !== platformFilter) return false;
+        if (campaignFilter && (proj.campaignId || '') !== campaignFilter) return false;
+        if (statusFilter) {
+          const job = proj.latestJobId ? jobById.get(proj.latestJobId) : null;
+          const derived = proj.outputVideo
+            ? 'done'
+            : (job?.status === 'running' || job?.status === 'polling')
+              ? 'running'
+              : job?.status === 'failed'
+                ? 'failed'
+                : 'draft';
+          if (derived !== statusFilter) return false;
+        }
+        return true;
+      });
+      return sendJson(res, 200, { projects: filtered, totalCount: allProjects.length, jobs });
+    }
+
+    if (path === '/api/projects/bulk-delete' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = await pipeline.bulkDeleteProjects(body?.projectIds, {
+        pruneOrphanMedia: body?.pruneOrphanMedia !== false,
+      });
+      return sendJson(res, 200, result);
     }
 
     if (path === '/api/projects' && req.method === 'POST') {
       const body = await readJsonBody(req);
-      const project = await pipeline.createProject(body);
+      const project = body?.useViralDna ? await pipeline.createProjectWithViralDna(body) : await pipeline.createProject(body);
       return sendJson(res, 200, { project });
     }
 
@@ -474,6 +525,14 @@ export async function start(context) {
         });
         return sendJson(res, 200, result);
       }
+      if (action === 'shots') {
+        const project = await pipeline.addShot(projectId, body ?? {});
+        return sendJson(res, 200, { project });
+      }
+      if (action === 'clone') {
+        const result = await pipeline.cloneProject(projectId, { title: body.title || '' });
+        return sendJson(res, 200, result);
+      }
       if (action === 'clone-winner') {
         const result = await pipeline.cloneWinnerProject(projectId, {
           variantTag: body.variantTag || '',
@@ -505,6 +564,13 @@ export async function start(context) {
       const body = await readJsonBody(req);
       const result = await pipeline.updateProjectMetrics(projectId, body);
       return sendJson(res, 200, result);
+    }
+
+    const shotDelMatch = /^\/api\/projects\/([A-Za-z0-9_-]+)\/shots\/([A-Za-z0-9_-]+)$/.exec(path);
+    if (shotDelMatch && req.method === 'DELETE') {
+      const [, projectId, shotId] = shotDelMatch;
+      const project = await pipeline.removeShot(projectId, shotId);
+      return sendJson(res, 200, { project });
     }
 
     const shotReorderMatch = /^\/api\/projects\/([A-Za-z0-9_-]+)\/shots\/reorder$/.exec(path);
@@ -557,6 +623,9 @@ export async function start(context) {
     if (path === '/api/analytics/summary' && req.method === 'GET') {
       const result = await pipeline.getAnalyticsSummary();
       return sendJson(res, 200, result);
+    }
+    if (await handleV3ExtensionRoutes({ req, res, path, readJsonBody, sendJson, pipeline, mediaStore, scheduler })) {
+      return;
     }
 
     const bundleMatch = /^\/api\/projects\/([A-Za-z0-9_-]+)\/export-bundle$/.exec(path);
@@ -678,6 +747,7 @@ export async function start(context) {
 
   await pipeline.restore();
   await batchManager.restore();
+  scheduler.start();
 
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : listenOpts.port;
@@ -686,6 +756,7 @@ export async function start(context) {
   async function dispose() {
     if (disposed) return;
     disposed = true;
+    scheduler.dispose();
     batchManager.dispose();
     pipeline.dispose();
     ffmpeg.dispose();
