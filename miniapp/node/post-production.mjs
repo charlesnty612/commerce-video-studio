@@ -60,6 +60,22 @@ export const TRANSITION_TYPES = Object.freeze([
 
 const VALID_TRANSITIONS = new Set(TRANSITION_TYPES.map((t) => t.id));
 
+// 使用无原型对象，避免 constructor / __proto__ 等原型链键被当作合法预设。
+export const SAFE_ZONE_PRESETS = Object.freeze(Object.assign(Object.create(null), {
+  default: { id: 'default', label: '通用居中安全区', marginL: 48, marginR: 48, marginV: 140 },
+  douyin: { id: 'douyin', label: '抖音安全区（避让右侧点赞与底部文案）', marginL: 48, marginR: 136, marginV: 240 },
+  xiaohongshu: { id: 'xiaohongshu', label: '小红书安全区（避让底部互动栏）', marginL: 52, marginR: 112, marginV: 210 },
+  channels: { id: 'channels', label: '微信视频号安全区（避让底部评论区）', marginL: 48, marginR: 120, marginV: 225 },
+}));
+
+export const SUBTITLE_FONTS = Object.freeze([
+  { id: 'auto', label: '系统默认中文字体（推荐）' },
+  { id: 'Noto Sans CJK SC', label: '思源黑体 Noto Sans CJK' },
+  { id: 'PingFang SC', label: '苹方 PingFang SC' },
+  { id: 'Microsoft YaHei', label: '微软雅黑' },
+  { id: 'WenQuanYi Zen Hei', label: '文泉驿正黑' },
+]);
+
 export const WATERMARK_POSITIONS = Object.freeze(['top_right', 'top_left', 'bottom_right', 'bottom_left']);
 const VALID_WM_POSITIONS = new Set(WATERMARK_POSITIONS);
 
@@ -81,6 +97,12 @@ export const DEFAULT_POST_PRODUCTION = Object.freeze({
   watermarkMedia: null,
   watermarkPosition: 'top_right',
   watermarkOpacity: 0.85,
+  safeZonePreset: 'douyin',
+  subtitleFont: 'auto',
+  karaokeHighlight: true,
+  sfxPreset: 'none',
+  bgmFadeInSec: 0.8,
+  bgmFadeOutSec: 1.2,
 });
 
 function normalizeMediaRef(m) {
@@ -94,9 +116,21 @@ function normalizeMediaRef(m) {
   };
 }
 
+/**
+ * 清洗 ASS Style 行中的字体名：移除换行、逗号、花括号、反斜杠与其他控制字符，
+ * 合并空白并截断到 48 字符；清洗结果为空时返回空字符串，由调用方回退到自动字体检测。
+ */
+function sanitizeAssFontName(name) {
+  return String(name ?? '')
+    .replace(/[\r\n,{}\\\u0000-\u001f\u007f-\u009f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 48);
+}
+
 export function normalizePostProduction(input = null) {
   const raw = input && typeof input === 'object' ? input : {};
-  const styleId = typeof raw.subtitleStyle === 'string' && SUBTITLE_STYLES[raw.subtitleStyle]
+  const styleId = typeof raw.subtitleStyle === 'string' && Object.hasOwn(SUBTITLE_STYLES, raw.subtitleStyle)
     ? raw.subtitleStyle
     : DEFAULT_POST_PRODUCTION.subtitleStyle;
   const transition = typeof raw.transition === 'string' && VALID_TRANSITIONS.has(raw.transition)
@@ -142,6 +176,16 @@ export function normalizePostProduction(input = null) {
     watermarkMedia: normalizeMediaRef(raw.watermarkMedia),
     watermarkPosition: wmPos,
     watermarkOpacity,
+    safeZonePreset: typeof raw.safeZonePreset === 'string' && Object.hasOwn(SAFE_ZONE_PRESETS, raw.safeZonePreset)
+      ? raw.safeZonePreset
+      : DEFAULT_POST_PRODUCTION.safeZonePreset,
+    subtitleFont: sanitizeAssFontName(raw.subtitleFont) || 'auto',
+    karaokeHighlight: raw.karaokeHighlight !== undefined ? Boolean(raw.karaokeHighlight) : DEFAULT_POST_PRODUCTION.karaokeHighlight,
+    sfxPreset: ['none', 'whoosh', 'ding', 'countdown'].includes(String(raw.sfxPreset || '').toLowerCase())
+      ? String(raw.sfxPreset).toLowerCase()
+      : 'none',
+    bgmFadeInSec: Number.isFinite(Number(raw.bgmFadeInSec)) ? Math.max(0, Math.min(5, Number(raw.bgmFadeInSec))) : DEFAULT_POST_PRODUCTION.bgmFadeInSec,
+    bgmFadeOutSec: Number.isFinite(Number(raw.bgmFadeOutSec)) ? Math.max(0, Math.min(5, Number(raw.bgmFadeOutSec))) : DEFAULT_POST_PRODUCTION.bgmFadeOutSec,
   };
 }
 
@@ -414,16 +458,21 @@ export function generateAssDocument({
 } = {}) {
   const cfg = normalizePostProduction(postProduction);
   const styleDef = SUBTITLE_STYLES[cfg.subtitleStyle] ?? SUBTITLE_STYLES.commerce_pop;
-  const resolvedFont = fontName || detectFontForLocale(targetLang).name || 'Sans';
+  const resolvedFont = sanitizeAssFontName(fontName)
+    || sanitizeAssFontName(cfg.subtitleFont && cfg.subtitleFont !== 'auto' ? cfg.subtitleFont : '')
+    || sanitizeAssFontName(detectFontForLocale(targetLang).name)
+    || 'Sans';
   const highlights = extractCommerceHighlights(project);
 
   const isPortrait = height >= width;
   const subFontSize = isPortrait ? Math.round(width * 0.058) : Math.round(height * 0.062);
   const badgeFontSize = isPortrait ? Math.round(width * 0.036) : Math.round(height * 0.042);
   const priceFontSize = isPortrait ? Math.round(width * 0.042) : Math.round(height * 0.048);
-  // 竖屏留出抖音/快手底部小黄车与文案安全区（约 19% 高度），横屏留 10%
-  const marginV = isPortrait ? Math.round(height * 0.19) : Math.round(height * 0.1);
-  const sideMargin = Math.round(width * 0.07);
+  // v3.2 平台安全区预设（避让抖音/小红书/视频号右侧互动按钮与底部文案）
+  const sz = SAFE_ZONE_PRESETS[cfg.safeZonePreset] || SAFE_ZONE_PRESETS.douyin;
+  const marginV = isPortrait ? Math.round(height * (sz.marginV / 1280)) : Math.round(height * 0.1);
+  const marginL = isPortrait ? Math.round(width * (sz.marginL / 720)) : Math.round(width * 0.07);
+  const marginR = isPortrait ? Math.round(width * (sz.marginR / 720)) : Math.round(width * 0.07);
   const topMargin = isPortrait ? Math.round(height * 0.085) : Math.round(height * 0.055);
 
   const header = [
@@ -436,9 +485,9 @@ export function generateAssDocument({
     '',
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-    `Style: Subtitle,${resolvedFont},${subFontSize},${styleDef.primaryColour},&H000000FF,${styleDef.outlineColour},${styleDef.backColour},${styleDef.bold},0,0,0,100,100,1,0,${styleDef.borderStyle},${styleDef.outline},${styleDef.shadow},2,${sideMargin},${sideMargin},${marginV},1`,
-    `Style: Badge,${resolvedFont},${badgeFontSize},&H00FFFFFF,&H000000FF,&H26181818,&H26181818,-1,0,0,0,100,100,1,0,3,10,0,7,${sideMargin},${sideMargin},${topMargin},1`,
-    `Style: Price,${resolvedFont},${priceFontSize},&H00FFFFFF,&H000000FF,&H182E3BFF,&H182E3BFF,-1,0,0,0,100,100,1,0,3,11,0,9,${sideMargin},${sideMargin},${topMargin},1`,
+    `Style: Subtitle,${resolvedFont},${subFontSize},${styleDef.primaryColour},&H000000FF,${styleDef.outlineColour},${styleDef.backColour},${styleDef.bold},0,0,0,100,100,1,0,${styleDef.borderStyle},${styleDef.outline},${styleDef.shadow},2,${marginL},${marginR},${marginV},1`,
+    `Style: Badge,${resolvedFont},${badgeFontSize},&H00FFFFFF,&H000000FF,&H26181818,&H26181818,-1,0,0,0,100,100,1,0,3,10,0,7,${marginL},${marginR},${topMargin},1`,
+    `Style: Price,${resolvedFont},${priceFontSize},&H00FFFFFF,&H000000FF,&H182E3BFF,&H182E3BFF,-1,0,0,0,100,100,1,0,3,11,0,9,${marginL},${marginR},${topMargin},1`,
     '',
     '[Events]',
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
@@ -462,7 +511,7 @@ export function generateAssDocument({
     const animTag = styleDef.popAnimation ? '{\\fscx108\\fscy108\\t(0,110,\\fscx100\\fscy100)}' : '';
     for (const cue of cues) {
       if (!cue?.text) continue;
-      const styled = highlightAssKeywords(cue.text, highlights.keywords, styleDef.highlightColour, styleDef.primaryColour);
+      const styled = cfg.karaokeHighlight ? highlightAssKeywords(cue.text, highlights.keywords, styleDef.highlightColour, styleDef.primaryColour) : escapeAssText(cue.text);
       events.push(
         `Dialogue: 1,${formatAssTime(cue.start)},${formatAssTime(cue.end)},Subtitle,,0,0,0,,${animTag}${styled}`,
       );
@@ -487,7 +536,10 @@ export function generateCoverCardAss({
   targetLang = '',
 } = {}) {
   const cfg = normalizePostProduction(postProduction);
-  const resolvedFont = fontName || detectFontForLocale(targetLang).name || 'Sans';
+  const resolvedFont = sanitizeAssFontName(fontName)
+    || sanitizeAssFontName(cfg.subtitleFont && cfg.subtitleFont !== 'auto' ? cfg.subtitleFont : '')
+    || sanitizeAssFontName(detectFontForLocale(targetLang).name)
+    || 'Sans';
   const highlights = extractCommerceHighlights(project);
 
   const selectedHook = Array.isArray(project.hooks)

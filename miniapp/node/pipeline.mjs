@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { checkComplianceText, loadComplianceRules, normalizePlatform } from './compliance.mjs';
+import { checkComplianceText, loadComplianceRules, normalizeComplianceConfig, normalizePlatform } from './compliance.mjs';
 import { compileImagePrompt } from './creative-engine.mjs';
 import { RATIO_DIMENSIONS, canApplyXfade } from './ffmpeg.mjs';
 import { VIDEO_TIERS } from './matrix-client.mjs';
@@ -14,6 +14,7 @@ import {
 } from './post-production.mjs';
 import { runVideoQc } from './qc.mjs';
 import {
+  MAX_PROJECT_SHOTS,
   VIDEO_POLL_MS,
   applyPacing,
   buildCombinedScriptText,
@@ -31,12 +32,14 @@ import {
   getIpAvatarStyle,
   normalizeIpAvatar,
 } from './ip-avatar.mjs';
-import { createAssetHandlers } from './pipeline/assets.mjs';
+import { createAssetHandlers, normalizeImportedAsset } from './pipeline/assets.mjs';
 import { createDeliveryHandlers } from './pipeline/delivery.mjs';
 import { createScriptHandlers } from './pipeline/scripts.mjs';
-import { createVideoJobHandlers } from './pipeline/video-jobs.mjs';
+import { createVideoJobHandlers, prepareSfxTrack } from './pipeline/video-jobs.mjs';
 import { runAutopilotCampaign as executeAutopilotCampaign } from './autopilot.mjs';
 import { buildWinnerClonePayload, normalizeMetrics, summarizeAnalytics } from './metrics.mjs';
+import { extractViralDna } from './viral-dna.mjs';
+import { createLedger } from './ledger.mjs';
 
 export { isJobPollExpired };
 
@@ -48,6 +51,7 @@ export { isJobPollExpired };
  */
 export function createPipeline({ context, store, mediaStore, matrix, uploader, ffmpeg }) {
   const sseClients = new Set();
+  const ledger = createLedger(context.dataDir);
   let scenesCache = null;
   let presetsCache = null;
   let pollTimer = null;
@@ -143,7 +147,8 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
   async function evaluateCompliance(project) {
     const rules = await loadComplianceRules(context.pluginRoot);
     const platform = normalizePlatform(project?.targetPlatform || 'douyin');
-    return checkComplianceText(buildCombinedScriptText(project), rules, { platform });
+    const customLists = normalizeComplianceConfig(project?.complianceConfig);
+    return checkComplianceText(buildCombinedScriptText(project), rules, { platform, ...customLists });
   }
 
   const scriptHandlers = createScriptHandlers({
@@ -168,6 +173,8 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     generateScript,
     updateScript,
     fixProjectCompliance,
+    addShot,
+    removeShot,
   } = scriptHandlers;
 
   async function uploadProjectImagesToProvider(project) {
@@ -256,10 +263,43 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       || 'single';
     const jobMode = tier.id === 'real_cut' ? 'real_cut' : productionMode;
 
+    // 多镜启动前同步校验分镜数量：超限或为空直接拒绝，避免先记账/建任务再异步失败。
+    const shots = Array.isArray(project.shots) ? project.shots : [];
+    if (jobMode === 'multi_shot') {
+      if (!shots.length) {
+        throw Object.assign(
+          new Error('当前项目还没有分镜，请先生成脚本再出片'),
+          { code: 'INVALID_ARGUMENTS', status: 400 },
+        );
+      }
+      if (shots.length > MAX_PROJECT_SHOTS) {
+        throw Object.assign(
+          new Error(`当前项目共有 ${shots.length} 个分镜，超过多镜生成上限 ${MAX_PROJECT_SHOTS} 镜，请先删减分镜后再提交`),
+          { code: 'INVALID_ARGUMENTS', status: 400 },
+        );
+      }
+    }
+
     const jobId = `job_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`;
+    const aiShotCount = shots.filter((s) => s.clipSource !== 'real').length;
+    let ledgerEntryId = null;
+    try {
+      const entry = await ledger.record({
+        projectId,
+        type: 'video_gen',
+        tier: tier.id,
+        shotCount: jobMode === 'multi_shot' ? Math.min(MAX_PROJECT_SHOTS, aiShotCount) : 1,
+        note: `视频生成任务 (${jobMode}/${tier.id})`,
+      });
+      ledgerEntryId = entry?.id ? String(entry.id) : null;
+    } catch {
+      ledgerEntryId = null;
+    }
+
     const job = await store.saveJob({
       id: jobId,
       projectId,
+      ledgerEntryId,
       tier: tier.id,
       model: tier.model,
       mode: jobMode,
@@ -277,13 +317,14 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       outputThumbnail: null,
     });
 
-    await store.updateProject(projectId, (cur) => ({
+    const updatedProject = await store.updateProject(projectId, (cur) => ({
       ...cur,
       tier: tier.id,
       productionMode,
       latestJobId: jobId,
     }));
     emit('job.updated', { job });
+    if (updatedProject) emit('project.updated', { project: updatedProject });
 
     // Execute submission asynchronously so HTTP/MCP calls return immediately.
     void executeJobSubmission(jobId, { ...project, productionMode }, scene, tier, productionMode).catch(async (err) => {
@@ -380,31 +421,35 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     } = {},
   ) {
     const cfg = normalizePostProduction(project?.postProduction);
-    if (!cfg.subtitlesEnabled && !cfg.badgeEnabled) {
-      return { cfg, assPath: null, cleanup: async () => {} };
-    }
     const td = transitionDuration !== null && transitionDuration !== undefined
       ? Math.max(0, Number(transitionDuration) || 0)
       : (cfg.transition !== 'none' && shotDurations.length > 1 ? cfg.transitionDuration : 0);
-    const cues = cfg.subtitlesEnabled
+    // ding / countdown 音效要靠字幕时间轴定位价格出现的时刻，关闭字幕时也照样计算（只是不烧录）。
+    const needsCueTimeline = cfg.subtitlesEnabled || cfg.sfxPreset === 'ding' || cfg.sfxPreset === 'countdown';
+    const buildCues = () => (needsCueTimeline
       ? buildSubtitleCues(project, { totalDuration, shotDurations, transitionDuration: td, maxCharsPerCue, wordWrap })
-      : [];
+      : []);
+    if (!cfg.subtitlesEnabled && !cfg.badgeEnabled) {
+      return { cfg, assPath: null, cleanup: async () => {}, cues: buildCues() };
+    }
+    const cues = buildCues();
     const assText = generateAssDocument({
       project,
       postProduction: cfg,
-      cues,
+      cues: cfg.subtitlesEnabled ? cues : [],
       width,
       height,
       totalDuration: Math.max(2, Number(totalDuration) || Number(project?.duration) || 8),
       targetLang,
     });
-    if (!assText) return { cfg, assPath: null, cleanup: async () => {} };
+    if (!assText) return { cfg, assPath: null, cleanup: async () => {}, cues };
     const assPath = join(mediaStore.mediaDirPath(), `post_${randomUUID().slice(0, 8)}.ass`);
     await writeFile(assPath, assText, 'utf8');
     return {
       cfg,
       assPath,
       cleanup: () => unlink(assPath).catch(() => {}),
+      cues,
     };
   }
 
@@ -478,7 +523,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       );
       const voiceMeta = voiceMedia ? await mediaStore.getMeta(voiceMedia.id) : null;
       const bgmMeta = effectiveBgmId ? await mediaStore.getMeta(effectiveBgmId) : null;
-      let post = { cfg: postCfg, assPath: null, cleanup: async () => {} };
+      let post = { cfg: postCfg, assPath: null, cleanup: async () => {}, cues: [] };
       if (needsVisualPost) {
         const rawProbe = await ffmpeg.probe(rawMeta.filePath).catch(() => ({ width: 0, height: 0, duration: 0 }));
         const dims = RATIO_DIMENSIONS[project.ratio || '9:16'] ?? RATIO_DIMENSIONS['9:16'];
@@ -487,8 +532,17 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
           width: rawProbe.width || dims.width,
           height: rawProbe.height || dims.height,
         });
+      } else if (postCfg.sfxPreset === 'ding' || postCfg.sfxPreset === 'countdown') {
+        // 不烧字幕也不烧角标时没有 ASS 可出，但价格类音效仍需要字幕时间轴来定位。
+        const rawProbe = await ffmpeg.probe(rawMeta.filePath).catch(() => ({ duration: 0 }));
+        post.cues = buildSubtitleCues(project, { totalDuration: rawProbe.duration || Number(project.duration) || 8 });
       }
       const tempOut = join(mediaStore.mediaDirPath(), `mux_${randomUUID().slice(0, 8)}.mp4`);
+      const sfxTrack = await prepareSfxTrack({
+        preset: post.cfg.sfxPreset,
+        cues: post.cues,
+        logger: context?.logger,
+      });
       try {
         await ffmpeg.muxVideoWithAudio({
           videoPath: rawMeta.filePath,
@@ -497,6 +551,9 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
           outputPath: tempOut,
           assPath: post.assPath,
           bgmDucking: post.cfg.bgmDucking,
+          bgmFadeInSec: post.cfg.bgmFadeInSec,
+          bgmFadeOutSec: post.cfg.bgmFadeOutSec,
+          sfx: sfxTrack.sfx,
           voiceSpeed: post.cfg.voiceSpeed,
           normalizeLoudness: post.cfg.normalizeLoudness,
           watermarkPath: wmMeta?.filePath ?? null,
@@ -509,6 +566,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
           projectId: project.id,
         });
       } finally {
+        await sfxTrack.cleanup();
         await post.cleanup();
         await unlink(tempOut).catch(() => {});
       }
@@ -692,6 +750,13 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       },
     );
     const tempOut = join(mediaStore.mediaDirPath(), `multi_${randomUUID().slice(0, 8)}.mp4`);
+    const sfxTrack = await prepareSfxTrack({
+      preset: post.cfg.sfxPreset,
+      cues: post.cues,
+      clipDurations: effectiveDurations,
+      transitionDuration: effectiveTd,
+      logger: context?.logger,
+    });
     let finalVideo;
     try {
       if (!silentProgress) {
@@ -709,6 +774,9 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
         transition: post.cfg.transition,
         transitionDuration: post.cfg.transitionDuration,
         bgmDucking: post.cfg.bgmDucking,
+        bgmFadeInSec: post.cfg.bgmFadeInSec,
+        bgmFadeOutSec: post.cfg.bgmFadeOutSec,
+        sfx: sfxTrack.sfx,
         voiceSpeed: post.cfg.voiceSpeed,
         normalizeLoudness: post.cfg.normalizeLoudness,
         watermarkPath: wmMeta?.filePath ?? null,
@@ -721,6 +789,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
         projectId: project.id,
       });
     } finally {
+      await sfxTrack.cleanup();
       await post.cleanup();
       await unlink(tempOut).catch(() => {});
     }
@@ -733,6 +802,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     mediaStore,
     matrix,
     ffmpeg,
+    ledger,
     loadScenes,
     updateJobProgress,
     uploadProjectImagesToProvider,
@@ -827,60 +897,54 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
   }
 
 
-  /** 阶段二：分镜拖拽/上下移重排 */
+  /** 阶段二：分镜拖拽/上下移重排（基于最新记录校验并重排，避免覆盖并发新增/编辑） */
   async function reorderShots(projectId, shotIds) {
-    const project = await store.getProject(projectId);
-    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
-    const shots = Array.isArray(project.shots) ? project.shots : [];
-    if (!Array.isArray(shotIds) || shotIds.length !== shots.length) {
-      throw Object.assign(new Error('shotIds 必须包含项目全部分镜 ID'), { code: 'INVALID_ARGUMENTS', status: 400 });
-    }
-    const byId = new Map(shots.map((s) => [s.id, s]));
-    const seen = new Set();
-    const reordered = [];
-    for (const sid of shotIds) {
-      const id = String(sid || '');
-      if (seen.has(id) || !byId.has(id)) {
-        throw Object.assign(new Error(`无效或重复的分镜 ID：${id}`), { code: 'INVALID_ARGUMENTS', status: 400 });
+    const saved = await store.updateProject(projectId, (cur) => {
+      const shots = Array.isArray(cur.shots) ? cur.shots : [];
+      if (!Array.isArray(shotIds) || shotIds.length !== shots.length) {
+        throw Object.assign(new Error('shotIds 必须包含项目全部分镜 ID'), { code: 'INVALID_ARGUMENTS', status: 400 });
       }
-      seen.add(id);
-      reordered.push(normalizeShot(byId.get(id), reordered.length));
-    }
-    const paced = applyPacing(reordered);
-    const saved = await store.updateProject(projectId, (cur) => ({
-      ...cur,
-      shots: paced.shots,
-      pacing: paced.pacing,
-    }));
+      const byId = new Map(shots.map((s) => [s.id, s]));
+      const seen = new Set();
+      const reordered = [];
+      for (const sid of shotIds) {
+        const id = String(sid || '');
+        if (seen.has(id) || !byId.has(id)) {
+          throw Object.assign(new Error(`无效或重复的分镜 ID：${id}`), { code: 'INVALID_ARGUMENTS', status: 400 });
+        }
+        seen.add(id);
+        reordered.push(normalizeShot(byId.get(id), reordered.length));
+      }
+      const paced = applyPacing(reordered);
+      return { ...cur, shots: paced.shots, pacing: paced.pacing };
+    });
+    if (!saved) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
     emit('project.updated', { project: saved });
     return saved;
   }
 
-  /** 阶段二：单镜入点/出点轻量裁剪 */
+  /** 阶段二：单镜入点/出点轻量裁剪（基于最新分镜定位目标，不覆盖其它分镜的并发变更） */
   async function trimShot(projectId, shotId, { trimStart = 0, trimEnd = null } = {}) {
-    const project = await store.getProject(projectId);
-    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
-    const shots = Array.isArray(project.shots) ? project.shots : [];
-    if (!shots.some((s) => s.id === shotId)) {
-      throw Object.assign(new Error(`分镜 ${shotId} 不存在`), { code: 'NOT_FOUND' });
-    }
-    const start = Number(trimStart ?? 0);
-    if (!Number.isFinite(start) || start < 0) {
-      throw Object.assign(new Error('裁剪入点 trimStart 必须为非负数字'), { code: 'INVALID_ARGUMENTS', status: 400 });
-    }
-    const end = trimEnd === null || trimEnd === undefined || trimEnd === '' ? null : Number(trimEnd);
-    if (end !== null && (!Number.isFinite(end) || end <= start)) {
-      throw Object.assign(new Error('裁剪出点 trimEnd 必须大于入点 trimStart'), { code: 'INVALID_ARGUMENTS', status: 400 });
-    }
-    const nextShots = shots.map((s, idx) => (
-      s.id === shotId ? normalizeShot({ ...s, trimStart: start, trimEnd: end }, idx) : normalizeShot(s, idx)
-    ));
-    const paced = applyPacing(nextShots);
-    const saved = await store.updateProject(projectId, (cur) => ({
-      ...cur,
-      shots: paced.shots,
-      pacing: paced.pacing,
-    }));
+    const saved = await store.updateProject(projectId, (cur) => {
+      const shots = Array.isArray(cur.shots) ? cur.shots : [];
+      if (!shots.some((s) => s.id === shotId)) {
+        throw Object.assign(new Error(`分镜 ${shotId} 不存在`), { code: 'NOT_FOUND' });
+      }
+      const start = Number(trimStart ?? 0);
+      if (!Number.isFinite(start) || start < 0) {
+        throw Object.assign(new Error('裁剪入点 trimStart 必须为非负数字'), { code: 'INVALID_ARGUMENTS', status: 400 });
+      }
+      const end = trimEnd === null || trimEnd === undefined || trimEnd === '' ? null : Number(trimEnd);
+      if (end !== null && (!Number.isFinite(end) || end <= start)) {
+        throw Object.assign(new Error('裁剪出点 trimEnd 必须大于入点 trimStart'), { code: 'INVALID_ARGUMENTS', status: 400 });
+      }
+      const nextShots = shots.map((s, idx) => (
+        s.id === shotId ? normalizeShot({ ...s, trimStart: start, trimEnd: end }, idx) : normalizeShot(s, idx)
+      ));
+      const paced = applyPacing(nextShots);
+      return { ...cur, shots: paced.shots, pacing: paced.pacing };
+    });
+    if (!saved) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
     emit('project.updated', { project: saved });
     return saved;
   }
@@ -890,8 +954,9 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     const project = await store.getProject(projectId);
     if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
     const shots = Array.isArray(project.shots) ? project.shots : [];
-    const targetShot = shots.find((s) => s.id === shotId);
-    if (!targetShot) throw Object.assign(new Error(`分镜 ${shotId} 不存在`), { code: 'NOT_FOUND', status: 404 });
+    if (!shots.some((s) => s.id === shotId)) {
+      throw Object.assign(new Error(`分镜 ${shotId} 不存在`), { code: 'NOT_FOUND', status: 404 });
+    }
 
     const mediaId = String(input?.mediaId || input?.media?.id || input?.id || '').trim();
     if (!mediaId) {
@@ -910,25 +975,32 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
       url: meta.url || `/api/media/${meta.id}`,
       filename: meta.filename || input?.media?.filename || '',
     };
-    const nextShots = shots.map((s, idx) => (
-      s.id === shotId
-        ? normalizeShot({
-            ...s,
-            clipMedia,
-            clipSource: 'real',
-            clipStatus: 'done',
-            clipTaskId: null,
-            clipError: null,
-          }, idx)
-        : normalizeShot(s, idx)
-    ));
-    const paced = applyPacing(nextShots);
-    const updated = await store.updateProject(projectId, (cur) => ({
-      ...cur,
-      productionMode: 'multi_shot',
-      shots: paced.shots,
-      pacing: paced.pacing,
-    }));
+    const updated = await store.updateProject(projectId, (cur) => {
+      const currentShots = Array.isArray(cur.shots) ? cur.shots : [];
+      if (!currentShots.some((s) => s.id === shotId)) {
+        throw Object.assign(new Error(`分镜 ${shotId} 不存在`), { code: 'NOT_FOUND', status: 404 });
+      }
+      const nextShots = currentShots.map((s, idx) => (
+        s.id === shotId
+          ? normalizeShot({
+              ...s,
+              clipMedia,
+              clipSource: 'real',
+              clipStatus: 'done',
+              clipTaskId: null,
+              clipError: null,
+            }, idx)
+          : normalizeShot(s, idx)
+      ));
+      const paced = applyPacing(nextShots);
+      return {
+        ...cur,
+        productionMode: 'multi_shot',
+        shots: paced.shots,
+        pacing: paced.pacing,
+      };
+    });
+    if (!updated) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
     emit('project.updated', { project: updated });
     const updatedShot = (updated?.shots || []).find((s) => s.id === shotId) || null;
     return { ok: true, project: updated, shot: updatedShot };
@@ -952,6 +1024,7 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     mediaStore,
     matrix,
     ffmpeg,
+    ledger,
     loadScenes,
     updateScript,
     updateJobProgress,
@@ -1169,18 +1242,43 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
 
   async function getAnalyticsSummary() {
     const [projects, scenes] = await Promise.all([store.listProjects(), loadScenes()]);
-    return { ok: true, summary: summarizeAnalytics(projects, scenes) };
+    const summary = summarizeAnalytics(projects, scenes);
+    const viralDna = extractViralDna(projects, scenes);
+    return { ok: true, summary, viralDna };
+  }
+
+  async function getViralDna() {
+    const [projects, scenes] = await Promise.all([store.listProjects(), loadScenes()]);
+    return { ok: true, viralDna: extractViralDna(projects, scenes) };
+  }
+
+  async function getLedgerSummary() {
+    const projects = await store.listProjects();
+    return ledger.getSummary(projects);
+  }
+
+  async function getProjectCost(projectId) {
+    const project = await store.getProject(projectId);
+    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
+    const entries = await ledger.listEntries({ projectId });
+    return { ok: true, cost: ledger.computeProjectCost(project, entries), entries };
+  }
+
+  async function recordLedgerEntry(input = {}) {
+    const entry = await ledger.record(input);
+    return { ok: true, entry };
   }
 
   async function updateProjectMetrics(projectId, input = {}) {
-    const project = await store.getProject(projectId);
-    if (!project) {
+    const updated = await store.updateProject(projectId, (cur) => ({
+      ...cur,
+      metrics: normalizeMetrics(input, cur.metrics),
+    }));
+    if (!updated) {
       throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
     }
-    const metrics = normalizeMetrics(input, project.metrics);
-    const updated = await store.updateProject(projectId, (cur) => ({ ...cur, metrics }));
     emit('project.updated', { project: updated });
-    return { ok: true, metrics, project: updated };
+    return { ok: true, metrics: updated.metrics, project: updated };
   }
 
   async function cloneWinnerProject(projectId, { variantTag = '' } = {}) {
@@ -1214,9 +1312,433 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     if (payload.postProduction) {
       patch.postProduction = normalizePostProduction(payload.postProduction);
     }
-    const hydrated = await updateScript(created.id, patch);
+    // 新建项目的分镜 id 与源项目不同，克隆爆款分镜须整体替换而非按 id 增量编辑。
+    const hydrated = await updateScript(created.id, patch, { replaceShots: true });
     emit('project.updated', { project: hydrated });
     return { ok: true, project: hydrated, sourceProjectId: projectId, variantTag: payload.clonedWinningVariant };
+  }
+
+  async function cloneProject(projectId, { title = '' } = {}) {
+    const project = await store.getProject(projectId);
+    if (!project) {
+      throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
+    }
+    const newId = `proj_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`;
+    const cloneTitle = String(title ?? '').trim() || `${project.title || project.productName || '未命名项目'}（副本）`;
+    const cloned = {
+      ...project,
+      id: newId,
+      title: cloneTitle,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      latestJobId: null,
+      outputVideo: null,
+      rawOutputVideo: null,
+      outputThumbnail: null,
+      abVariants: [],
+      ratioExports: [],
+      localizedExports: [],
+      carouselCards: [],
+      qcReport: null,
+      metrics: null,
+      clonedFromProjectId: project.id,
+      shots: (project.shots || []).map((s, idx) => {
+        const isReal = s.clipSource === 'real';
+        return normalizeShot({
+          ...s,
+          // AI 分镜会重新生成素材，不能沿用原素材的裁剪区间；实拍分镜保留原裁剪。
+          trimStart: isReal ? s.trimStart : 0,
+          trimEnd: isReal ? s.trimEnd : null,
+          clipMedia: isReal ? s.clipMedia : null,
+          clipStatus: isReal && s.clipMedia ? 'done' : 'idle',
+          clipTaskId: null,
+          clipError: null,
+        }, idx);
+      }),
+    };
+    const saved = await store.saveProject(cloned);
+    emit('project.updated', { project: saved });
+    return { ok: true, project: saved, sourceProjectId: project.id };
+  }
+
+  async function bulkDeleteProjects(projectIds = [], { pruneOrphanMedia = true } = {}) {
+    const ids = [...new Set((Array.isArray(projectIds) ? projectIds : []).map((x) => String(x ?? '').trim()).filter(Boolean))];
+    if (!ids.length) {
+      throw Object.assign(new Error('请提供至少 1 个待删除的项目 ID'), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
+    const activeProjectIds = new Set(startingProjects);
+    if (typeof store.listJobs === 'function') {
+      const jobs = await store.listJobs().catch(() => []);
+      for (const job of Array.isArray(jobs) ? jobs : []) {
+        if (!job?.projectId) continue;
+        if (job.status === 'running' || job.status === 'polling') {
+          activeProjectIds.add(String(job.projectId));
+        }
+      }
+    }
+    const deletedIds = [];
+    const skippedIds = [];
+    const skipped = [];
+    const warnings = [];
+    for (const pid of ids) {
+      const existing = await store.getProject(pid).catch(() => undefined);
+      if (existing === null) {
+        // 项目已不存在：幂等删除，计入 deleted。
+        deletedIds.push(pid);
+        continue;
+      }
+      if (activeProjectIds.has(pid)) {
+        skippedIds.push(pid);
+        skipped.push({ id: pid, reason: '有进行中的生成任务' });
+        continue;
+      }
+      let deleted = false;
+      try {
+        deleted = await store.deleteProject(pid);
+      } catch (err) {
+        const stillExists = await store.getProject(pid).catch(() => undefined);
+        if (stillExists !== null) {
+          skippedIds.push(pid);
+          skipped.push({ id: pid, reason: `项目删除失败：${err?.message ?? err}` });
+          continue;
+        }
+        deleted = true;
+      }
+      if (!deleted) {
+        const stillExists = await store.getProject(pid).catch(() => null);
+        if (stillExists) {
+          skippedIds.push(pid);
+          skipped.push({ id: pid, reason: '项目未找到或未能删除' });
+          continue;
+        }
+        deletedIds.push(pid);
+        continue;
+      }
+      deletedIds.push(pid);
+      try {
+        const protectedIds = await assetHandlers.collectProtectedMediaIds({ excludeProjectId: pid });
+        await mediaStore.deleteByProject(pid, protectedIds);
+      } catch (err) {
+        warnings.push(`项目 ${pid} 媒体清理失败：${err?.message ?? err}`);
+      }
+    }
+    let pruneResult = null;
+    let pruneError = null;
+    if (pruneOrphanMedia && deletedIds.length) {
+      try {
+        const protectedIds = await assetHandlers.collectProtectedMediaIds();
+        pruneResult = await mediaStore.pruneOrphanMedia(protectedIds, { minAgeMs: 60_000 });
+      } catch (err) {
+        pruneError = String(err?.message ?? err);
+        warnings.push(`孤儿媒体清理失败：${pruneError}`);
+      }
+    }
+    return {
+      ok: true,
+      deletedCount: deletedIds.length,
+      deletedIds,
+      skippedIds,
+      skipped,
+      skippedReasons: Object.fromEntries(skipped.map((item) => [item.id, item.reason])),
+      warnings,
+      pruneError,
+      prunedFiles: pruneResult?.removedFiles ?? 0,
+      freedBytes: pruneResult?.freedBytes ?? 0,
+    };
+  }
+
+  async function exportAssetsBundle() {
+    const [assets, customTemplates] = await Promise.all([
+      store.listAssets(),
+      store.listCustomTemplates(),
+    ]);
+    return {
+      schemaVersion: 'commerce-assets-v1',
+      exportedAt: new Date().toISOString(),
+      assets,
+      customTemplates,
+    };
+  }
+
+  async function importAssetsBundle(bundle = {}) {
+    if (!bundle || typeof bundle !== 'object') {
+      throw Object.assign(new Error('导入内容必须为 JSON 对象'), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
+    const rawAssets = Array.isArray(bundle.assets) ? bundle.assets : [];
+    const rawTemplates = Array.isArray(bundle.customTemplates)
+      ? bundle.customTemplates
+      : (Array.isArray(bundle.templates) ? bundle.templates : []);
+    if (!rawAssets.length && !rawTemplates.length) {
+      throw Object.assign(new Error('导入包中没有可导入的资产或自定义模板'), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
+
+    const isPlainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+    const isMediaRef = (value) => isPlainObject(value) && String(value.id ?? '').trim() !== '';
+    const mediaExistsCache = new Map();
+    async function mediaExists(id) {
+      const clean = String(id ?? '').trim();
+      if (!clean) return false;
+      if (mediaExistsCache.has(clean)) return mediaExistsCache.get(clean);
+      const meta = await mediaStore.getMeta(clean).catch(() => null);
+      mediaExistsCache.set(clean, Boolean(meta));
+      return Boolean(meta);
+    }
+
+    const importedAssets = [];
+    const skipped = [];
+    let droppedMediaRefs = 0;
+
+    // model 条目：在别名派生之前按原始输入逐字段过滤缺失媒体，并按唯一媒体 id 去重统计被丢弃引用，
+    // 避免 avatarMedia / lockFrame / posePack 互相覆盖导致有效媒体丢失或同一引用被重复计数。
+    async function filterModelRawMedia(source) {
+      const missingIds = new Set();
+      const checkRef = async (value) => {
+        if (!isMediaRef(value)) return null;
+        const id = String(value.id).trim();
+        if (await mediaExists(id)) return value;
+        missingIds.add(id);
+        return null;
+      };
+      const filtered = { ...source };
+      filtered.avatarMedia = await checkRef(source.avatarMedia);
+      filtered.lockFrame = await checkRef(source.lockFrame);
+      filtered.secondaryPoseMedia = await checkRef(source.secondaryPoseMedia);
+      filtered.voiceSampleMedia = await checkRef(source.voiceSampleMedia);
+      if (Array.isArray(source.sourcePhotos)) {
+        const kept = [];
+        for (const photo of source.sourcePhotos) {
+          const ref = await checkRef(photo);
+          if (ref) kept.push(ref);
+        }
+        filtered.sourcePhotos = kept;
+      }
+      if (isPlainObject(source.posePack)) {
+        const nextPack = {};
+        for (const [poseKey, media] of Object.entries(source.posePack)) {
+          if (!isMediaRef(media)) continue;
+          const ref = await checkRef(media);
+          if (ref) nextPack[poseKey] = ref;
+        }
+        filtered.posePack = nextPack;
+      }
+      return { filtered, missingIds };
+    }
+
+    const limitedAssets = rawAssets.slice(0, 100);
+    for (let index = 0; index < limitedAssets.length; index += 1) {
+      const item = limitedAssets[index];
+      const recordSkip = (reason) => {
+        skipped.push({
+          index,
+          id: isPlainObject(item) ? (item.id ?? null) : null,
+          type: isPlainObject(item) ? (item.type ?? null) : null,
+          name: isPlainObject(item) ? (item.name ?? null) : null,
+          reason,
+        });
+      };
+      if (!isPlainObject(item)) {
+        recordSkip('资产条目必须为 JSON 对象');
+        continue;
+      }
+      const rawType = String(item.type ?? '').trim().toLowerCase();
+      if (rawType && !['product', 'model', 'brand'].includes(rawType)) {
+        recordSkip('资产类型仅支持 product / model / brand');
+        continue;
+      }
+      let source;
+      let rawForNormalize;
+      if (item.payload !== undefined && item.payload !== null) {
+        if (!isPlainObject(item.payload)) {
+          recordSkip('payload 必须为 JSON 对象');
+          continue;
+        }
+        source = item.payload;
+        rawForNormalize = item;
+      } else {
+        source = { ...item };
+        rawForNormalize = { ...item, payload: { ...item } };
+      }
+
+      // 先确定最终 type 再按该 type 校验原始条目，保证校验、缺失媒体过滤与落库口径一致。
+      // 缺省 type 与 normalizeImportedAsset 默认统一回落 brand；仅当缺省 type 但携带商品专属字段时按 product 归一，
+      // 避免合法商品字段被按 brand 落库静默丢弃。显式未知 type 已在上面跳过。
+      const hasProductFields = (source.productMedia !== undefined && source.productMedia !== null)
+        || (source.lockFrame !== undefined && source.lockFrame !== null)
+        || String(source.productName ?? '').trim() !== '';
+      const fallbackId = `asset_${Date.now().toString(36)}_${randomUUID().slice(0, 5)}`;
+      const type = rawType || (hasProductFields ? 'product' : 'brand');
+      let normalizeInput = !rawType && hasProductFields ? { ...rawForNormalize, type: 'product' } : rawForNormalize;
+
+      // 严格校验媒体字段结构：畸形字段直接跳过该条目，不写进 store。
+      let invalidReason = '';
+      if (type === 'product') {
+        if (source.productMedia !== undefined && source.productMedia !== null) {
+          if (!Array.isArray(source.productMedia) || !source.productMedia.every(isMediaRef)) {
+            invalidReason = 'productMedia 必须为数组且仅包含有效媒体引用';
+          }
+        }
+        if (!invalidReason && source.lockFrame !== undefined && source.lockFrame !== null && !isMediaRef(source.lockFrame)) {
+          invalidReason = 'lockFrame 必须为包含媒体 id 的对象';
+        }
+      } else if (type === 'model') {
+        if (source.sourcePhotos !== undefined && source.sourcePhotos !== null) {
+          if (!Array.isArray(source.sourcePhotos) || !source.sourcePhotos.every(isMediaRef)) {
+            invalidReason = 'sourcePhotos 必须为数组且仅包含有效媒体引用';
+          }
+        }
+        for (const field of ['avatarMedia', 'lockFrame', 'secondaryPoseMedia', 'voiceSampleMedia']) {
+          if (invalidReason) break;
+          const value = source[field];
+          if (value !== undefined && value !== null && !isMediaRef(value)) {
+            invalidReason = `${field} 必须为包含媒体 id 的对象`;
+          }
+        }
+        if (!invalidReason && source.posePack !== undefined && source.posePack !== null) {
+          if (!isPlainObject(source.posePack)) {
+            invalidReason = 'posePack 必须为对象';
+          } else {
+            for (const [poseKey, media] of Object.entries(source.posePack)) {
+              if (media === null || media === undefined) continue;
+              if (!isMediaRef(media)) {
+                invalidReason = `posePack.${poseKey} 必须为包含媒体 id 的对象`;
+                break;
+              }
+            }
+          }
+        }
+      } else if (type === 'brand') {
+        if (source.postProduction !== undefined && source.postProduction !== null) {
+          if (!isPlainObject(source.postProduction)) {
+            invalidReason = 'postProduction 必须为对象';
+          } else {
+            for (const field of ['customBgmMedia', 'watermarkMedia']) {
+              if (invalidReason) break;
+              const value = source.postProduction[field];
+              if (value !== undefined && value !== null && !isMediaRef(value)) {
+                invalidReason = `postProduction.${field} 必须为包含媒体 id 的对象`;
+              }
+            }
+          }
+        }
+      }
+      if (invalidReason) {
+        recordSkip(invalidReason);
+        continue;
+      }
+
+      let assetDropped = 0;
+      if (type === 'model') {
+        const { filtered, missingIds } = await filterModelRawMedia(source);
+        assetDropped = missingIds.size;
+        normalizeInput = { ...normalizeInput, payload: filtered };
+      }
+
+      const normalized = normalizeImportedAsset(normalizeInput, { fallbackId });
+      if (!normalized) {
+        recordSkip('资产条目必须为 JSON 对象');
+        continue;
+      }
+
+      const payload = normalized.payload && typeof normalized.payload === 'object' ? normalized.payload : {};
+      const dropIfMissing = async (container, field) => {
+        const value = container[field];
+        if (!isMediaRef(value)) return;
+        if (!(await mediaExists(value.id))) {
+          container[field] = null;
+          assetDropped += 1;
+        }
+      };
+      const filterMediaList = async (container, field) => {
+        const list = container[field];
+        if (!Array.isArray(list)) return;
+        const kept = [];
+        for (const media of list) {
+          if (await mediaExists(media.id)) kept.push(media);
+          else assetDropped += 1;
+        }
+        container[field] = kept;
+      };
+
+      if (normalized.type === 'product') {
+        await filterMediaList(payload, 'productMedia');
+        await dropIfMissing(payload, 'lockFrame');
+      } else if (normalized.type === 'model') {
+        // 缺失媒体已在上方别名归一化前过滤；这里同步重算依赖媒体存在性的派生字段。
+        const hasDigitalMedia = Boolean(
+          payload.avatarMedia?.id
+          || (Array.isArray(payload.sourcePhotos) && payload.sourcePhotos.length > 0)
+          || (isPlainObject(payload.posePack) && Object.keys(payload.posePack).length > 0),
+        );
+        payload.isDigitalHuman = payload.isDigitalHuman === false ? false : hasDigitalMedia;
+      } else if (normalized.type === 'brand' && isPlainObject(payload.postProduction)) {
+        await dropIfMissing(payload.postProduction, 'customBgmMedia');
+        await dropIfMissing(payload.postProduction, 'watermarkMedia');
+      }
+
+      try {
+        const saved = await assetHandlers.saveAsset({
+          ...payload,
+          projectId: undefined,
+          id: normalized.id,
+          type: normalized.type,
+          name: normalized.name,
+        });
+        importedAssets.push(saved);
+        droppedMediaRefs += assetDropped;
+      } catch (err) {
+        recordSkip(String(err?.message ?? err) || '保存资产失败');
+      }
+    }
+
+    const importedTemplates = [];
+    for (const tpl of rawTemplates.slice(0, 100)) {
+      if (!tpl || typeof tpl !== 'object') continue;
+      const saved = await store.saveCustomTemplate({
+        ...tpl,
+        id: String(tpl.id || `tpl_${Date.now().toString(36)}_${randomUUID().slice(0, 5)}`),
+        title: String(tpl.title || '导入模板').trim(),
+      });
+      importedTemplates.push(saved);
+    }
+    return {
+      ok: true,
+      importedAssetCount: importedAssets.length,
+      importedTemplateCount: importedTemplates.length,
+      assets: importedAssets,
+      customTemplates: importedTemplates,
+      skipped,
+      skippedCount: skipped.length,
+      droppedMediaRefs,
+      droppedMediaCount: droppedMediaRefs,
+    };
+  }
+
+  async function createProjectWithViralDna(input = {}) {
+    let enriched = { ...input };
+    let appliedViralDna = null;
+    if (input?.useViralDna) {
+      const [projects, scenes] = await Promise.all([store.listProjects(), loadScenes()]);
+      const dna = extractViralDna(projects, scenes);
+      if (dna.ready && dna.recommendedRecipe) {
+        appliedViralDna = dna.recommendedRecipe;
+        if (!enriched.sceneId) enriched.sceneId = dna.recommendedRecipe.sceneId;
+        if (!enriched.duration) enriched.duration = dna.recommendedRecipe.durationSec;
+        enriched.postProduction = {
+          ...(enriched.postProduction || {}),
+          subtitleStyle: enriched.postProduction?.subtitleStyle || dna.recommendedRecipe.subtitleStyle,
+        };
+      }
+    }
+    const created = await createProject(enriched);
+    if (appliedViralDna) {
+      const updated = await store.updateProject(created.id, (cur) => ({
+        ...cur,
+        viralDnaApplied: appliedViralDna,
+      }));
+      if (updated) emit('project.updated', { project: updated });
+      return updated;
+    }
+    return created;
   }
 
   async function runAutopilotCampaign(input = {}) {
@@ -1252,6 +1774,12 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     generateScript,
     updateScript,
     fixProjectCompliance,
+    addShot,
+    removeShot,
+    cloneProject,
+    bulkDeleteProjects,
+    exportAssetsBundle,
+    importAssetsBundle,
     generateLockFrame,
     startVideoGeneration,
     regenerateSingleShot,
@@ -1275,7 +1803,13 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     localizeProject: deliveryHandlers.localizeProject,
     getPlatformCopyPack: deliveryHandlers.getPlatformCopyPack,
     generateCarouselCards: deliveryHandlers.generateCarouselCards,
+    createProjectWithViralDna,
     getAnalyticsSummary,
+    getViralDna,
+    getLedgerSummary,
+    getProjectCost,
+    recordLedgerEntry,
+    ledger,
     updateProjectMetrics,
     cloneWinnerProject,
     runAutopilotCampaign,

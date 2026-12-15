@@ -1,24 +1,60 @@
 import { evaluateProjectPacing } from '../creative-engine.mjs';
 
 export const VIDEO_POLL_MS = 10_000;
-/** 多镜模式一次最多提交的分镜数量，控制额度消耗与排队时长。 */
-export const MAX_MULTI_SHOT_CLIPS = 4;
+/** 单个项目最多允许的分镜数，脚本编辑与多镜生成共用这一个上限。 */
+export const MAX_PROJECT_SHOTS = 8;
+/** 多镜模式一次最多提交的分镜数量；与项目分镜上限保持一致，避免出现「有分镜却没被提交」。 */
+export const MAX_MULTI_SHOT_CLIPS = MAX_PROJECT_SHOTS;
 /** 轮询查询遇到非厂商错误的连续重试上限，超过才判定失败，避免临时抖动毁掉任务。 */
 export const MAX_TRANSIENT_QUERY_ATTEMPTS = 5;
 /** 单个异步渲染任务的最长轮询时长（30 分钟），防止云端任务卡死导致永久轮询。 */
 export const MAX_JOB_POLL_AGE_MS = 30 * 60 * 1000;
-/** 多镜任务最多 4 镜排队，给更宽裕的轮询时长（60 分钟）。 */
+/** 多镜任务轮询的基础时长（60 分钟）；实际时长按每镜 15 分钟随分镜数放大，且不低于该值。 */
 export const MAX_MULTI_SHOT_POLL_AGE_MS = 60 * 60 * 1000;
+/** 多镜任务每增加 1 个分镜追加的轮询时长（15 分钟）。 */
+export const MULTI_SHOT_POLL_AGE_PER_CLIP_MS = 15 * 60 * 1000;
+/** 旧多镜任务缺少 shotCount 字段时，按历史最多 4 镜的口径计算轮询时长。 */
+const LEGACY_MULTI_SHOT_CLIP_COUNT = 4;
 
 export const PRODUCTION_MODES = new Set(['single', 'multi_shot']);
+
+/** 计算任务的轮询超时阈值：多镜按实际提交片段数放大（每镜 15 分钟，至少 60 分钟），单镜固定 30 分钟。 */
+export function getJobPollAgeLimitMs(job) {
+  if (job?.mode !== 'multi_shot') return MAX_JOB_POLL_AGE_MS;
+  const rawCount = Number(job?.shotCount);
+  const clipCount = Number.isFinite(rawCount) && rawCount > 0 ? Math.ceil(rawCount) : LEGACY_MULTI_SHOT_CLIP_COUNT;
+  return Math.max(MAX_MULTI_SHOT_POLL_AGE_MS, clipCount * MULTI_SHOT_POLL_AGE_PER_CLIP_MS);
+}
 
 export function isJobPollExpired(job, now = Date.now()) {
   const created = Date.parse(job?.createdAt || '');
   const resumed = Date.parse(job?.pollResumedAt || '');
   const baseline = Math.max(Number.isFinite(created) ? created : 0, Number.isFinite(resumed) ? resumed : 0);
   if (!baseline) return false;
-  const limit = job?.mode === 'multi_shot' ? MAX_MULTI_SHOT_POLL_AGE_MS : MAX_JOB_POLL_AGE_MS;
+  const limit = getJobPollAgeLimitMs(job);
   return now - baseline > limit;
+}
+
+/**
+ * 成片完成后把渲染耗时回写到该次任务对应的账本条目。
+ * 无 ledgerEntryId 或账本异常时仅记录日志并返回 null，不影响成片主流程。
+ */
+export async function patchJobRenderDuration({ ledger, job, logger } = {}) {
+  const entryId = job?.ledgerEntryId ? String(job.ledgerEntryId).trim() : '';
+  if (!entryId || !ledger || typeof ledger.patchEntry !== 'function') return null;
+  const created = Date.parse(job?.createdAt || '');
+  if (!Number.isFinite(created)) return null;
+  const renderDurationMs = Math.max(0, Date.now() - created);
+  try {
+    return await ledger.patchEntry(entryId, { renderDurationMs });
+  } catch (err) {
+    logger?.warn?.('ledger_patch_render_duration_failed', {
+      jobId: job?.id ?? null,
+      ledgerEntryId: entryId,
+      message: err?.message,
+    });
+    return null;
+  }
 }
 
 export function extractJsonObject(text) {

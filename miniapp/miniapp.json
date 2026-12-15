@@ -42,5 +42,6 @@
       "matrix"
     ]
   },
-  "agentConcurrency": 4
+  "agentConcurrency": 4,
+  "version": "3.3.0"
 }

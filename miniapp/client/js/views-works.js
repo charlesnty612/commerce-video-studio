@@ -1,21 +1,52 @@
 import { render, state } from './state.js';
 import { apiFetch, openProject, startNewProject } from './api.js';
 import {
+  MAX_AUTOPILOT_SCENES,
+  autopilotSceneError,
+  campaignOptionsOf,
   currentProductionMode,
+  deriveProjectStatus,
   esc,
   formatBytes,
-  jobOf,
+  isDraftProject,
   labelOfMode,
+  projectStatusText,
+  pruneLastCampaign,
   sceneOf,
+  sellingPointsText,
   setActiveTab,
   toast,
   updateWorksBadge,
+  upsertJob,
   upsertProject,
 } from './helpers.js';
 
 export function renderWorks(root) {
   const modelAssets = (state.assets || []).filter((a) => a.type === 'model');
   const brandAssets = (state.assets || []).filter((a) => a.type === 'brand');
+  if (!state.worksFilter) state.worksFilter = { q: '', scene: '', platform: '', status: '', campaignId: '' };
+  const wf = state.worksFilter;
+  const ap = state.autopilotDraft || { productName: '', sellingPoints: '', sceneIds: ['talking_head', 'ugc'], ipAvatarAssetId: '', brandAssetId: '', includeCarouselCards: true, carouselTheme: 'warm' };
+  const campaignOptions = campaignOptionsOf(state.projects);
+  if (wf.campaignId && !campaignOptions.some(([cid]) => cid === wf.campaignId)) {
+    wf.campaignId = '';
+  }
+  const filteredProjects = (state.projects || []).filter((p) => {
+    const q = (wf.q || '').trim().toLowerCase();
+    if (q) {
+      const hay = `${p.title || ''} ${p.productName || ''} ${sellingPointsText(p.sellingPoints)} ${p.campaignName || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    if (wf.scene && p.sceneId !== wf.scene) return false;
+    if (wf.platform && (p.targetPlatform || 'douyin') !== wf.platform) return false;
+    if (wf.campaignId && (p.campaignId || '') !== wf.campaignId) return false;
+    if (wf.status) {
+      if (deriveProjectStatus(p) !== wf.status) return false;
+    }
+    return true;
+  });
+  const draftProjects = (state.projects || []).filter((p) => isDraftProject(p));
+  const hasActiveFilter = Boolean((wf.q || '').trim() || wf.scene || wf.platform || wf.status || wf.campaignId);
 
   root.innerHTML = `
     <div class="page-wrap">
@@ -27,10 +58,66 @@ export function renderWorks(root) {
         </div>
       </div>
 
+      <div class="card" style="margin-bottom:16px;" id="autopilotCampaignCard">
+        <div class="card-title">
+          <span>🚀 一键发起营销战役（Autopilot v3.1）</span>
+          <span class="mini-chip">默认零云端视频额度 · 1–4 场景协同</span>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
+          <input class="input" id="apProductName" placeholder="商品名称（例如：冰丝防晒衣）" value="${esc(ap.productName || '')}" />
+          <input class="input" id="apSellingPoints" placeholder="核心卖点（逗号分隔，如：UPF50+，凉感透气）" value="${esc(ap.sellingPoints || '')}" />
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;font-size:13px;">
+          ${(state.scenes || []).map((s) => `
+            <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;padding:4px 8px;border:1px solid rgba(0,0,0,0.08);border-radius:8px;">
+              <input type="checkbox" class="ap-scene-check" value="${esc(s.id)}" ${(ap.sceneIds || []).includes(s.id) ? 'checked' : ''} />
+              ${esc(s.name)}
+            </label>
+          `).join('')}
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <select class="select" id="apIpAsset" style="max-width:190px;">
+            <option value="">不绑定数字人 IP</option>
+            ${modelAssets.map((a) => `<option value="${esc(a.id)}" ${ap.ipAvatarAssetId === a.id ? 'selected' : ''}>🧑‍🎤 ${esc(a.name)}</option>`).join('')}
+          </select>
+          <select class="select" id="apBrandAsset" style="max-width:190px;">
+            <option value="">不绑定品牌规范</option>
+            ${brandAssets.map((a) => `<option value="${esc(a.id)}" ${ap.brandAssetId === a.id ? 'selected' : ''}>🏷️ ${esc(a.name)}</option>`).join('')}
+          </select>
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:13px;cursor:pointer;">
+            <input type="checkbox" id="apIncludeCarousel" ${ap.includeCarouselCards ? 'checked' : ''} />
+            同步生成 3:4 小红书图文卡
+          </label>
+          <button class="btn btn-primary btn-sm" id="launchAutopilotBtn" ${state.busyAction === 'autopilot' ? 'disabled' : ''}>
+            ${state.busyAction === 'autopilot' ? '编排中...' : '✨ 一键编排营销战役'}
+          </button>
+        </div>
+        ${state.lastCampaign ? `
+          <div style="margin-top:10px;padding-top:10px;border-top:1px dashed rgba(0,0,0,0.1);">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+              <strong style="font-size:13px;">🎯 最近战役：${esc(state.lastCampaign.productName)}（共 ${esc(state.lastCampaign.createdCount)} 个子项目）</strong>
+              <button class="btn btn-sm" id="renderCampaignBatchBtn" ${state.busyAction === 'campaign_render' ? 'disabled' : ''}>
+                ${state.busyAction === 'campaign_render' ? '发起中...' : '🎬 一键批量渲染战役视频'}
+              </button>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${(state.lastCampaign.items || []).map((it) => `<button class="btn btn-sm" data-open-proj="${esc(it.projectId)}">${esc(it.title)}</button>`).join('')}
+            </div>
+          </div>
+        ` : ''}
+      </div>
+
       <div class="card" style="margin-bottom:16px;" id="ipAssetsHubCard">
         <div class="card-title">
-          <span>🧑‍🎤 我的数字人 IP 资产中心（v2.8）</span>
-          <span class="mini-chip">共 ${modelAssets.length} 个 IP 档案</span>
+          <span>🧑‍🎤 我的数字人 IP 与资产中心（v3.1）</span>
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            <span class="mini-chip">IP ${modelAssets.length} · 品牌 ${brandAssets.length}</span>
+            <button class="btn btn-sm" id="exportAssetsJsonBtn">📤 导出资产/模板 JSON</button>
+            <label class="btn btn-sm" style="cursor:pointer;margin:0;">
+              📥 导入 JSON
+              <input type="file" id="importAssetsJsonInput" accept="application/json,.json" style="display:none;" />
+            </label>
+          </div>
         </div>
         ${modelAssets.length ? `
           <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px;">
@@ -203,18 +290,39 @@ export function renderWorks(root) {
         </div>
       ` : ''}
 
-      ${state.projects.length ? `
+      <div class="card" style="margin-bottom:16px;" id="projectFilterBar">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <input class="input" id="worksSearchInput" style="flex:1;min-width:160px;" placeholder="搜索商品名、标题或卖点..." value="${esc(wf.q || '')}" />
+          <select class="select" id="worksSceneFilter" style="max-width:140px;">
+            <option value="">全部场景</option>
+            ${(state.scenes || []).map((s) => `<option value="${esc(s.id)}" ${wf.scene === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
+          </select>
+          <select class="select" id="worksPlatformFilter" style="max-width:130px;">
+            <option value="">全部平台</option>
+            ${(state.compliancePlatforms || []).map((pl) => `<option value="${esc(pl.id)}" ${wf.platform === pl.id ? 'selected' : ''}>${esc(pl.label)}</option>`).join('')}
+          </select>
+          <select class="select" id="worksStatusFilter" style="max-width:120px;">
+            <option value="">全部状态</option>
+            <option value="draft" ${wf.status === 'draft' ? 'selected' : ''}>草稿</option>
+            <option value="running" ${wf.status === 'running' ? 'selected' : ''}>生成中</option>
+            <option value="done" ${wf.status === 'done' ? 'selected' : ''}>已完成</option>
+            <option value="failed" ${wf.status === 'failed' ? 'selected' : ''}>需处理</option>
+          </select>
+          ${campaignOptions.length ? `
+            <select class="select" id="worksCampaignFilter" style="max-width:170px;">
+              <option value="">全部战役</option>
+              ${campaignOptions.map(([cid, cname]) => `<option value="${esc(cid)}" ${wf.campaignId === cid ? 'selected' : ''}>🎯 ${esc(cname)}</option>`).join('')}
+            </select>
+          ` : ''}
+          ${draftProjects.length ? `<button class="btn btn-sm" id="bulkCleanDraftsBtn" ${state.busyAction === 'bulk_delete' ? 'disabled' : ''}>🧹 清理草稿 (${draftProjects.length})</button>` : ''}
+        </div>
+      </div>
+
+      ${filteredProjects.length ? `
         <div class="preset-grid">
-          ${state.projects.map((p) => {
+          ${filteredProjects.map((p) => {
             const scene = sceneOf(p.sceneId);
-            const job = jobOf(p);
-            const statusText = p.outputVideo
-              ? '已完成'
-              : job?.status === 'running' || job?.status === 'polling'
-                ? `生成中 ${job.progress || 0}%`
-                : job?.status === 'failed'
-                  ? '需处理'
-                  : '草稿';
+            const statusText = projectStatusText(p);
             const thumb = p.outputThumbnail?.url || p.lockFrame?.url || p.productMedia?.[0]?.url || '';
             return `
               <div class="preset-card">
@@ -228,12 +336,20 @@ export function renderWorks(root) {
                   <div class="section-sub">${esc(p.productName || '尚未填写商品')} · ${esc(p.duration || 6)}s · ${esc(labelOfMode(currentProductionMode(p, scene)))}</div>
                   <div class="preset-actions">
                     <button class="btn btn-primary btn-sm btn-full" data-open-proj="${esc(p.id)}">${p.outputVideo ? '查看成片' : '继续制作'}</button>
+                    <button class="btn btn-sm" data-clone-proj="${esc(p.id)}">复制</button>
                     <button class="btn btn-sm" data-del-proj="${esc(p.id)}">删</button>
                   </div>
                 </div>
               </div>
             `;
           }).join('')}
+        </div>
+      ` : (state.projects || []).length > 0 && hasActiveFilter ? `
+        <div class="card" style="text-align:center;padding:48px 20px;" id="worksFilterEmpty">
+          <div style="font-size:36px;margin-bottom:10px;">🔍</div>
+          <h3 style="margin:0 0 8px;">当前筛选条件下没有作品</h3>
+          <p class="section-sub" style="margin-bottom:16px;">当前搜索、场景、平台或战役筛选没有匹配到作品</p>
+          <button class="btn btn-primary" id="clearWorksFilterBtn">清除筛选</button>
         </div>
       ` : `
         <div class="card" style="text-align:center;padding:48px 20px;">
@@ -424,6 +540,10 @@ export function renderWorks(root) {
     });
   });
   document.getElementById('emptyGoHomeBtn')?.addEventListener('click', () => setActiveTab('home'));
+  document.getElementById('clearWorksFilterBtn')?.addEventListener('click', () => {
+    state.worksFilter = { q: '', scene: '', platform: '', status: '', campaignId: '' };
+    render();
+  });
   root.querySelectorAll('[data-open-proj]').forEach((btn) => {
     btn.addEventListener('click', () => openProject(btn.dataset.openProj));
   });
@@ -433,6 +553,7 @@ export function renderWorks(root) {
         const delId = btn.dataset.delProj;
         await apiFetch(`/api/projects/${delId}`, { method: 'DELETE' });
         state.projects = state.projects.filter((p) => p.id !== delId);
+        state.lastCampaign = pruneLastCampaign(state.lastCampaign, [delId]);
         state.analyticsSummary = null;
         if (state.platformCopyCache?.[delId]) {
           state.platformCopyCache = { ...state.platformCopyCache };
@@ -500,4 +621,216 @@ export function renderWorks(root) {
       render();
     }
   });
+
+  document.getElementById('apProductName')?.addEventListener('input', (e) => {
+    state.autopilotDraft.productName = e.target.value;
+  });
+  document.getElementById('apSellingPoints')?.addEventListener('input', (e) => {
+    state.autopilotDraft.sellingPoints = e.target.value;
+  });
+  document.getElementById('apIpAsset')?.addEventListener('change', (e) => {
+    state.autopilotDraft.ipAvatarAssetId = e.target.value;
+  });
+  document.getElementById('apBrandAsset')?.addEventListener('change', (e) => {
+    state.autopilotDraft.brandAssetId = e.target.value;
+  });
+  document.getElementById('apIncludeCarousel')?.addEventListener('change', (e) => {
+    state.autopilotDraft.includeCarouselCards = e.target.checked;
+  });
+  root.querySelectorAll('.ap-scene-check').forEach((chk) => {
+    chk.addEventListener('change', () => {
+      const checked = [...root.querySelectorAll('.ap-scene-check:checked')].map((el) => el.value);
+      state.autopilotDraft.sceneIds = checked;
+      if (checked.length > MAX_AUTOPILOT_SCENES) toast(autopilotSceneError(checked), 'error');
+    });
+  });
+  document.getElementById('launchAutopilotBtn')?.addEventListener('click', async () => {
+    if (state.busyAction) return;
+    const productName = (document.getElementById('apProductName')?.value || '').trim();
+    const sellingPoints = (document.getElementById('apSellingPoints')?.value || '').trim();
+    const sceneIds = [...root.querySelectorAll('.ap-scene-check:checked')].map((el) => el.value);
+    if (sceneIds.length > MAX_AUTOPILOT_SCENES) return toast(autopilotSceneError(sceneIds), 'error');
+    if (!productName) return toast('请先输入商品名称', 'error');
+    if (!sceneIds.length) return toast('请至少勾选 1 个带货场景', 'error');
+    state.busyAction = 'autopilot';
+    render();
+    try {
+      const res = await apiFetch('/api/autopilot/campaign', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          productName,
+          sellingPoints,
+          sceneIds,
+          ipAvatarAssetId: document.getElementById('apIpAsset')?.value || undefined,
+          brandAssetId: document.getElementById('apBrandAsset')?.value || undefined,
+          includeCarouselCards: Boolean(document.getElementById('apIncludeCarousel')?.checked),
+        }),
+      });
+      state.lastCampaign = res;
+      for (const it of (res.items || [])) {
+        if (it.project) upsertProject(it.project);
+      }
+      updateWorksBadge();
+      toast(res.summary || '营销战役编排完成！');
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      state.busyAction = '';
+      render();
+    }
+  });
+  document.getElementById('renderCampaignBatchBtn')?.addEventListener('click', async () => {
+    if (state.busyAction || !state.lastCampaign?.items?.length) return;
+    state.busyAction = 'campaign_render';
+    render();
+    try {
+      let started = 0;
+      for (const it of state.lastCampaign.items) {
+        const res = await apiFetch(`/api/projects/${it.projectId}/generate-video`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        if (res?.job) {
+          if (!(state.jobs || []).some((j) => j.id === res.job.id)) upsertJob(res.job);
+          state.projects = (state.projects || []).map((p) => (
+            p.id === it.projectId ? { ...p, latestJobId: res.job.id } : p
+          ));
+          if (state.currentProject?.id === it.projectId) {
+            state.currentProject = { ...state.currentProject, latestJobId: res.job.id };
+          }
+        }
+        started += 1;
+      }
+      toast(`已为战役内 ${started} 个项目发起批量视频渲染！`);
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      state.busyAction = '';
+      render();
+    }
+  });
+  const searchInputEl = document.getElementById('worksSearchInput');
+  if (searchInputEl) {
+    let composing = false;
+    const applySearchFilter = (el) => {
+      const caret = el.selectionStart ?? el.value.length;
+      state.worksFilter.q = el.value;
+      render();
+      const fresh = document.getElementById('worksSearchInput');
+      if (fresh) {
+        fresh.focus();
+        try { fresh.setSelectionRange(caret, caret); } catch {}
+      }
+    };
+    searchInputEl.addEventListener('compositionstart', () => { composing = true; });
+    searchInputEl.addEventListener('compositionend', (e) => {
+      composing = false;
+      applySearchFilter(e.target);
+    });
+    searchInputEl.addEventListener('input', (e) => {
+      if (composing || e.isComposing) return;
+      applySearchFilter(e.target);
+    });
+  }
+  document.getElementById('worksSceneFilter')?.addEventListener('change', (e) => {
+    state.worksFilter.scene = e.target.value;
+    render();
+  });
+  document.getElementById('worksPlatformFilter')?.addEventListener('change', (e) => {
+    state.worksFilter.platform = e.target.value;
+    render();
+  });
+  document.getElementById('worksStatusFilter')?.addEventListener('change', (e) => {
+    state.worksFilter.status = e.target.value;
+    render();
+  });
+  document.getElementById('worksCampaignFilter')?.addEventListener('change', (e) => {
+    state.worksFilter.campaignId = e.target.value;
+    render();
+  });
+  document.getElementById('bulkCleanDraftsBtn')?.addEventListener('click', async () => {
+    if (state.busyAction || !draftProjects.length) return;
+    state.busyAction = 'bulk_delete';
+    render();
+    try {
+      const ids = draftProjects.map((p) => p.id);
+      const res = await apiFetch('/api/projects/bulk-delete', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ projectIds: ids, pruneOrphanMedia: true }),
+      });
+      const deletedSet = new Set(res.deletedIds || []);
+      state.projects = (state.projects || []).filter((p) => !deletedSet.has(p.id));
+      state.lastCampaign = pruneLastCampaign(state.lastCampaign, deletedSet);
+      updateWorksBadge();
+      toast(`已清理 ${res.deletedCount || 0} 条草稿并释放 ${formatBytes(res.freedBytes || 0)}`);
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      state.busyAction = '';
+      render();
+    }
+  });
+  root.querySelectorAll('[data-clone-proj]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const pid = btn.dataset.cloneProj;
+      if (!pid || state.busyAction) return;
+      try {
+        const res = await apiFetch(`/api/projects/${pid}/clone`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        if (res?.project) {
+          upsertProject(res.project);
+          updateWorksBadge();
+          toast('已复制项目草稿');
+          render();
+        }
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+  document.getElementById('exportAssetsJsonBtn')?.addEventListener('click', async () => {
+    try {
+      const data = await apiFetch('/api/assets/export');
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `commerce-assets-${Date.now()}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast(`已导出 ${(data.assets || []).length} 个资产与 ${(data.customTemplates || []).length} 个模板`);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+  document.getElementById('importAssetsJsonInput')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const res = await apiFetch('/api/assets/import', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(parsed),
+      });
+      const [freshAssets, freshTemplates] = await Promise.all([
+        apiFetch('/api/assets'),
+        apiFetch('/api/templates'),
+      ]);
+      state.assets = freshAssets.assets || state.assets;
+      state.customTemplates = freshTemplates.templates || state.customTemplates;
+      toast(`已导入 ${res.importedAssetCount || 0} 个资产与 ${res.importedTemplateCount || 0} 个模板`);
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
 }

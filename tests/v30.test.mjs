@@ -122,7 +122,7 @@ test('v3.0 modular architecture: creative-engine.mjs facade matches split creati
   assert.equal(creativeFacade.compileImagePrompt, creativePrompts.compileImagePrompt);
   assert.equal(creativeFacade.compileVideoPrompt, creativePrompts.compileVideoPrompt);
   assert.equal(typeof createScriptHandlers, 'function');
-  assert.equal(MCP_TOOLS.length, 29);
+  assert.equal(MCP_TOOLS.length, 33);
 });
 
 test('v3.0 E2E: POST /api/autopilot/campaign & MCP #29 commerce_autopilot_campaign (zero cloud video credits)', async () => {
@@ -237,14 +237,14 @@ test('v3.0 E2E: POST /api/autopilot/campaign & MCP #29 commerce_autopilot_campai
     assert.equal(boundCamp.items[0].ipAvatarBound, true);
     assert.equal(boundCamp.items[0].targetPlatform, 'xiaohongshu');
 
-    // 2. MCP tools/list exact count = 29
+    // 2. MCP tools/list exact count = 33
     const listRes = await fetch(`${baseUrl}${MCP_PATH}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
     });
     const listJson = await listRes.json();
-    assert.equal(listJson.result.tools.length, 29);
+    assert.equal(listJson.result.tools.length, 33);
     assert.ok(listJson.result.tools.some((t) => t.name === 'commerce_autopilot_campaign'));
 
     // 3. MCP #29 commerce_autopilot_campaign call

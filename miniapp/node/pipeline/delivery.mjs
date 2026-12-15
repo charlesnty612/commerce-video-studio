@@ -3,6 +3,7 @@ import { readFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { RATIO_DIMENSIONS, canApplyXfade } from '../ffmpeg.mjs';
+import { createLedger } from '../ledger.mjs';
 import {
   buildSubtitleCues,
   generateSrtDocument,
@@ -14,6 +15,30 @@ import { buildMultiPlatformCopyPack, formatMultiPlatformCopyText } from '../plat
 import { runVideoQc } from '../qc.mjs';
 import { buildPublishCopyText, createZipBuffer } from '../zip-bundle.mjs';
 import { buildVoiceoverText } from './helpers.mjs';
+import { prepareSfxTrack } from './video-jobs.mjs';
+
+/** 与多镜拼接一致：结合实际探针时长与裁剪信息计算每镜真实拼接时长。 */
+function computeEffectiveClipDurations(shotDurations, shotTrims, probes) {
+  return shotDurations.map((sec, idx) => {
+    const actual = Number(probes[idx]?.duration) || 0;
+    const trim = shotTrims[idx];
+    const trimStart = Math.max(0, Number(trim?.start) || 0);
+    const rawEnd = trim?.end !== undefined && trim?.end !== null && trim?.end !== '' ? Number(trim.end) : 0;
+    const trimEnd = Number.isFinite(rawEnd) && rawEnd > trimStart ? rawEnd : 0;
+    if (trimEnd > trimStart) {
+      const clampedEnd = actual > 0 ? Math.min(trimEnd, actual) : trimEnd;
+      const clampedStart = Math.min(trimStart, Math.max(0, clampedEnd - 0.2));
+      return Math.max(0.2, clampedEnd - clampedStart);
+    }
+    if (trimStart > 0) {
+      const clampedStart = actual > 0 ? Math.min(trimStart, Math.max(0, actual - 0.2)) : trimStart;
+      const availAfterStart = actual > 0 ? Math.max(0.2, actual - clampedStart) : 0;
+      if (sec > 0) return availAfterStart > 0 ? Math.min(sec, availAfterStart) : sec;
+      return availAfterStart;
+    }
+    return sec > 0 && actual > 0 ? Math.min(sec, actual) : (sec > 0 ? sec : actual);
+  });
+}
 
 /**
  * 后期交付、A/B 测款变体、多画幅转码、交付包 ZIP、配音试听与自动化 QC 复检。
@@ -24,6 +49,7 @@ export function createDeliveryHandlers({
   mediaStore,
   matrix,
   ffmpeg,
+  ledger = null,
   loadScenes,
   updateScript,
   updateJobProgress,
@@ -36,6 +62,9 @@ export function createDeliveryHandlers({
   withProjectStartLock,
   emit,
 }) {
+  // 兼容尚未显式注入 ledger 的旧装配：按 dataDir 懒创建同构账本实例。
+  const effectiveLedger = ledger ?? (context?.dataDir ? createLedger(context.dataDir) : null);
+
   /** 阶段二：一键基于已有视频/分镜批量生成多版「黄金 3 秒 Hook」A/B 测款成片 */
   async function generateAbHookVariantsUnlocked(projectId, { hookIndices } = {}) {
     const project = await store.getProject(projectId);
@@ -116,6 +145,7 @@ export function createDeliveryHandlers({
       for (let pos = 0; pos < indices.length; pos += 1) {
         const hookIdx = indices[pos];
         const variantTag = String.fromCharCode(65 + pos);
+        const variantStartedAt = Date.now();
         const rawHook = String(hooks[hookIdx] || '').trim();
         const cleanHook = rawHook.replace(/^[^：:]{1,12}[：:]\s*"?|"?$/g, '').trim() || rawHook;
         await updateJobProgress(
@@ -190,6 +220,13 @@ export function createDeliveryHandlers({
             height: dims.height,
           });
           const tempOut = join(mediaStore.mediaDirPath(), `ab_real_${variantTag}_${randomUUID().slice(0, 6)}.mp4`);
+          const sfxTrack = await prepareSfxTrack({
+            preset: post.cfg.sfxPreset,
+            cues: post.cues,
+            clipDurations: effectiveDurations,
+            transitionDuration: effectiveTd,
+            logger: context?.logger,
+          });
           try {
             await ffmpeg.concatRealClips({
               clipPaths: realClipPaths,
@@ -204,6 +241,9 @@ export function createDeliveryHandlers({
               bgmDucking: post.cfg.bgmDucking,
               voiceSpeed: post.cfg.voiceSpeed,
               normalizeLoudness: post.cfg.normalizeLoudness,
+              bgmFadeInSec: post.cfg.bgmFadeInSec,
+              bgmFadeOutSec: post.cfg.bgmFadeOutSec,
+              sfx: sfxTrack.sfx,
               watermarkPath: wmMeta?.filePath ?? null,
               watermarkPosition: post.cfg.watermarkPosition,
               watermarkOpacity: post.cfg.watermarkOpacity,
@@ -214,7 +254,8 @@ export function createDeliveryHandlers({
               projectId: project.id,
             });
           } finally {
-            await post.cleanup();
+            await sfxTrack.cleanup();
+            await Promise.resolve(post.cleanup?.()).catch(() => {});
             await unlink(tempOut).catch(() => {});
           }
           coverSourcePath = realClipPaths[0];
@@ -234,6 +275,11 @@ export function createDeliveryHandlers({
             coverSourcePath = baseMeta.filePath;
           }
           const tempOut = join(mediaStore.mediaDirPath(), `ab_${variantTag}_${randomUUID().slice(0, 6)}.mp4`);
+          const sfxTrack = await prepareSfxTrack({
+            preset: post.cfg.sfxPreset,
+            cues: post.cues,
+            logger: context?.logger,
+          });
           try {
             await ffmpeg.muxVideoWithAudio({
               videoPath: baseMeta.filePath,
@@ -244,6 +290,9 @@ export function createDeliveryHandlers({
               bgmDucking: post.cfg.bgmDucking,
               voiceSpeed: post.cfg.voiceSpeed,
               normalizeLoudness: post.cfg.normalizeLoudness,
+              bgmFadeInSec: post.cfg.bgmFadeInSec,
+              bgmFadeOutSec: post.cfg.bgmFadeOutSec,
+              sfx: sfxTrack.sfx,
               watermarkPath: wmMeta?.filePath ?? null,
               watermarkPosition: post.cfg.watermarkPosition,
               watermarkOpacity: post.cfg.watermarkOpacity,
@@ -254,7 +303,8 @@ export function createDeliveryHandlers({
               projectId: project.id,
             });
           } finally {
-            await post.cleanup();
+            await sfxTrack.cleanup();
+            await Promise.resolve(post.cleanup?.()).catch(() => {});
             await unlink(tempOut).catch(() => {});
           }
         }
@@ -272,6 +322,24 @@ export function createDeliveryHandlers({
           thumbnail: thumbMeta ? { id: thumbMeta.id, url: thumbMeta.url } : null,
           createdAt: new Date().toISOString(),
         });
+        if (effectiveLedger) {
+          try {
+            await effectiveLedger.record({
+              projectId,
+              type: 'ab_variant',
+              tier: project.tier || 'token_plan',
+              shotCount: 1,
+              renderDurationMs: Date.now() - variantStartedAt,
+              note: `A/B 测款成片 版本 ${variantTag} (Hook#${hookIdx})`,
+            });
+          } catch (err) {
+            context?.logger?.warn?.('ledger_record_ab_variant_failed', {
+              projectId,
+              variantTag,
+              message: err?.message,
+            });
+          }
+        }
       }
 
       const completedJob = await store.updateJob(jobId, {
@@ -509,6 +577,13 @@ export function createDeliveryHandlers({
           height: dims.height,
         });
         const tempOut = join(mediaStore.mediaDirPath(), `post_real_${randomUUID().slice(0, 8)}.mp4`);
+        const sfxTrack = await prepareSfxTrack({
+          preset: post.cfg.sfxPreset,
+          cues: post.cues,
+          clipDurations: effectiveDurations,
+          transitionDuration: effectiveTd,
+          logger: context?.logger,
+        });
         let finalVideo;
         try {
           await ffmpeg.concatRealClips({
@@ -524,6 +599,9 @@ export function createDeliveryHandlers({
             bgmDucking: post.cfg.bgmDucking,
             voiceSpeed: post.cfg.voiceSpeed,
             normalizeLoudness: post.cfg.normalizeLoudness,
+            bgmFadeInSec: post.cfg.bgmFadeInSec,
+            bgmFadeOutSec: post.cfg.bgmFadeOutSec,
+            sfx: sfxTrack.sfx,
             watermarkPath: post.cfg.watermarkMedia?.id ? (await mediaStore.getMeta(post.cfg.watermarkMedia.id))?.filePath ?? null : null,
             watermarkPosition: post.cfg.watermarkPosition,
             watermarkOpacity: post.cfg.watermarkOpacity,
@@ -534,7 +612,8 @@ export function createDeliveryHandlers({
             projectId: project.id,
           });
         } finally {
-          await post.cleanup();
+          await sfxTrack.cleanup();
+          await Promise.resolve(post.cleanup?.()).catch(() => {});
           await unlink(tempOut).catch(() => {});
         }
         await finalizeJobWithVideo(jobWithAudio, project, finalVideo, {
@@ -798,6 +877,8 @@ export function createDeliveryHandlers({
     }
 
     const baseCfg = normalizePostProduction(project.postProduction);
+    // 本地化最终 mux 复用干净底片时，保留多镜/多片段的实际切换时间轴供 whoosh 使用。
+    let localizedSfxTimeline = null;
     let tempCleanBase = null;
     let baseVideoPath = null;
     if (project.rawOutputVideo?.id) {
@@ -810,15 +891,56 @@ export function createDeliveryHandlers({
         const metas = await Promise.all(orderedShots.map((s) => mediaStore.getMeta(s.clipMedia.id)));
         if (metas.every((m) => Boolean(m?.filePath))) {
           tempCleanBase = join(mediaStore.mediaDirPath(), `loc_base_${randomUUID().slice(0, 6)}.mp4`);
-          await ffmpeg.assembleMultiShotVideo({
-            clipPaths: metas.map((m) => m.filePath),
-            outputPath: tempCleanBase,
-            ratio: project.ratio || '9:16',
-            shotDurations: orderedShots.map((s) => Number(s.seconds) || 0),
-            shotTrims: orderedShots.map((s) => (s.trimStart || s.trimEnd ? { start: s.trimStart, end: s.trimEnd } : null)),
+          const pendingShotDurations = orderedShots.map((s) => Number(s.seconds) || 0);
+          const pendingShotTrims = orderedShots.map((s) => (s.trimStart || s.trimEnd ? { start: s.trimStart, end: s.trimEnd } : null));
+          const [caps, probes] = await Promise.all([
+            ffmpeg.checkCapabilities(),
+            Promise.all(metas.map((m) => ffmpeg.probe(m.filePath).catch(() => ({ duration: 0 })))),
+          ]);
+          const effectiveDurations = computeEffectiveClipDurations(pendingShotDurations, pendingShotTrims, probes);
+          const xfadeApplied = canApplyXfade({
+            clipDurations: effectiveDurations,
             transition: baseCfg.transition,
             transitionDuration: baseCfg.transitionDuration,
+            hasXfade: caps.xfade,
           });
+          const effectiveTd = xfadeApplied ? baseCfg.transitionDuration : 0;
+          const baseTotal = Math.max(
+            1,
+            effectiveDurations.reduce((sum, sec) => sum + sec, 0) - effectiveTd * Math.max(0, effectiveDurations.length - 1),
+          );
+          localizedSfxTimeline = { clipDurations: effectiveDurations, transitionDuration: effectiveTd };
+          const baseCues = buildSubtitleCues(
+            { ...project, shots: orderedShots },
+            {
+              totalDuration: baseTotal,
+              shotDurations: effectiveDurations,
+              transitionDuration: effectiveTd,
+            },
+          );
+          const baseSfx = await prepareSfxTrack({
+            preset: baseCfg.sfxPreset,
+            cues: baseCues,
+            clipDurations: effectiveDurations,
+            transitionDuration: effectiveTd,
+            logger: context?.logger,
+          });
+          try {
+            await ffmpeg.assembleMultiShotVideo({
+              clipPaths: metas.map((m) => m.filePath),
+              outputPath: tempCleanBase,
+              ratio: project.ratio || '9:16',
+              shotDurations: pendingShotDurations,
+              shotTrims: pendingShotTrims,
+              transition: baseCfg.transition,
+              transitionDuration: baseCfg.transitionDuration,
+              bgmFadeInSec: baseCfg.bgmFadeInSec,
+              bgmFadeOutSec: baseCfg.bgmFadeOutSec,
+              sfx: baseSfx.sfx,
+            });
+          } finally {
+            await baseSfx.cleanup();
+          }
           baseVideoPath = tempCleanBase;
         }
       }
@@ -828,13 +950,50 @@ export function createDeliveryHandlers({
       const clipPaths = metas.map((m) => m?.filePath).filter(Boolean);
       if (clipPaths.length) {
         tempCleanBase = join(mediaStore.mediaDirPath(), `loc_base_${randomUUID().slice(0, 6)}.mp4`);
-        await ffmpeg.concatRealClips({
-          clipPaths,
-          outputPath: tempCleanBase,
-          ratio: project.ratio || '9:16',
+        const maxDuration = Number(project.duration) || 10;
+        const perClipSec = Math.max(2, Math.min(5, maxDuration / clipPaths.length));
+        const [caps, clipProbes] = await Promise.all([
+          ffmpeg.checkCapabilities(),
+          Promise.all(clipPaths.map((p) => ffmpeg.probe(p).catch(() => ({ duration: 0 })))),
+        ]);
+        const effectiveDurations = clipProbes.map((pr) => {
+          const actual = Number(pr?.duration) || perClipSec;
+          return Math.min(perClipSec, actual);
+        });
+        const xfadeApplied = canApplyXfade({
+          clipDurations: effectiveDurations,
           transition: baseCfg.transition,
           transitionDuration: baseCfg.transitionDuration,
+          hasXfade: caps.xfade,
         });
+        const effectiveTd = xfadeApplied ? baseCfg.transitionDuration : 0;
+        const baseTotal = Math.max(
+          2,
+          effectiveDurations.reduce((sum, sec) => sum + sec, 0) - effectiveTd * Math.max(0, effectiveDurations.length - 1),
+        );
+        localizedSfxTimeline = { clipDurations: effectiveDurations, transitionDuration: effectiveTd };
+        const baseCues = buildSubtitleCues(project, { totalDuration: baseTotal, transitionDuration: effectiveTd });
+        const baseSfx = await prepareSfxTrack({
+          preset: baseCfg.sfxPreset,
+          cues: baseCues,
+          clipDurations: effectiveDurations,
+          transitionDuration: effectiveTd,
+          logger: context?.logger,
+        });
+        try {
+          await ffmpeg.concatRealClips({
+            clipPaths,
+            outputPath: tempCleanBase,
+            ratio: project.ratio || '9:16',
+            transition: baseCfg.transition,
+            transitionDuration: baseCfg.transitionDuration,
+            bgmFadeInSec: baseCfg.bgmFadeInSec,
+            bgmFadeOutSec: baseCfg.bgmFadeOutSec,
+            sfx: baseSfx.sfx,
+          });
+        } finally {
+          await baseSfx.cleanup();
+        }
         baseVideoPath = tempCleanBase;
       }
     }
@@ -914,6 +1073,13 @@ export function createDeliveryHandlers({
     });
 
     const tempOut = join(mediaStore.mediaDirPath(), `loc_${locale.code}_${randomUUID().slice(0, 6)}.mp4`);
+    const sfxTrack = await prepareSfxTrack({
+      preset: post.cfg.sfxPreset,
+      cues: post.cues,
+      clipDurations: localizedSfxTimeline?.clipDurations ?? [],
+      transitionDuration: localizedSfxTimeline?.transitionDuration ?? 0,
+      logger: context?.logger,
+    });
     let localizedVideo = null;
     let thumbMeta = null;
     try {
@@ -926,6 +1092,9 @@ export function createDeliveryHandlers({
         bgmDucking: post.cfg.bgmDucking,
         voiceSpeed: post.cfg.voiceSpeed,
         normalizeLoudness: post.cfg.normalizeLoudness,
+        bgmFadeInSec: post.cfg.bgmFadeInSec,
+        bgmFadeOutSec: post.cfg.bgmFadeOutSec,
+        sfx: sfxTrack.sfx,
         watermarkPath: wmMeta?.filePath ?? null,
         watermarkPosition: post.cfg.watermarkPosition,
         watermarkOpacity: post.cfg.watermarkOpacity,
@@ -942,7 +1111,8 @@ export function createDeliveryHandlers({
         targetLang: locale.code,
       }).catch(() => null);
     } finally {
-      await post.cleanup();
+      await sfxTrack.cleanup();
+      await Promise.resolve(post.cleanup?.()).catch(() => {});
       await unlink(tempOut).catch(() => {});
       if (tempCleanBase) await unlink(tempCleanBase).catch(() => {});
     }

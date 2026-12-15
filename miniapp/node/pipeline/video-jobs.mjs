@@ -1,20 +1,154 @@
 import { selectIpPoseForShot } from '../ip-avatar.mjs';
 import { randomUUID } from 'node:crypto';
-import { unlink } from 'node:fs/promises';
+import { mkdtemp, rm, unlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { normalizeSfxPreset, writeSfxWavFile } from '../audio-fx.mjs';
 import { compileVideoPrompt } from '../creative-engine.mjs';
 import { RATIO_DIMENSIONS, canApplyXfade } from '../ffmpeg.mjs';
+import { createLedger } from '../ledger.mjs';
 import { VIDEO_TIERS } from '../matrix-client.mjs';
 import { normalizePostProduction } from '../post-production.mjs';
 import {
   MAX_MULTI_SHOT_CLIPS,
+  MAX_PROJECT_SHOTS,
   MAX_TRANSIENT_QUERY_ATTEMPTS,
   buildVoiceoverText,
   effectiveShotDuration,
+  getJobPollAgeLimitMs,
   isJobPollExpired,
+  patchJobRenderDuration,
   shotSubmitDuration,
 } from './helpers.mjs';
+
+/** 音效默认增益：0.6（经真实 ffmpeg 合成实测位于人声/BGM 之上且不削波）。 */
+export const SFX_DEFAULT_GAIN = 0.6;
+/** countdown 音效提前量（秒）：三拍位于 0 / 0.3 / 0.6s，提前 0.6s 让最后一拍落在价格 cue 起点。 */
+export const SFX_COUNTDOWN_LEAD_SEC = 0.6;
+
+/** 字幕价格信息匹配：¥/￥/$ 等货币符号后接数字、数字+元/块等货币单位、价/价格后接数字。 */
+export const PRICE_CUE_PATTERN = /[¥￥$€£]\s*\d|\d+(?:\.\d+)?\s*(?:元|块(?:钱)?|rmb|usd|美元|日元|円|yen|dollars?)|价格?\s*[：:]?\s*\d/i;
+
+export function isPriceCueText(text) {
+  return PRICE_CUE_PATTERN.test(String(text ?? ''));
+}
+
+function roundSfxSec(sec) {
+  const num = Number(sec);
+  return Number(Math.max(0, Number.isFinite(num) ? num : 0).toFixed(2));
+}
+
+/** 计算多段拼接时间轴上每个镜头切换点（含 xfade 重叠时长修正）。 */
+export function computeSfxSwitchPoints(clipDurations = [], transitionDuration = 0) {
+  const durations = (Array.isArray(clipDurations) ? clipDurations : [])
+    .map((sec) => Number(sec))
+    .filter((sec) => Number.isFinite(sec) && sec > 0);
+  // 无论是否有多段/多镜时长信息，whoosh 至少在开场 0 秒播放一次
+  if (!durations.length) return [0];
+  const td = Math.max(0, Number(transitionDuration) || 0);
+  const rawPoints = [0];
+  let cursor = durations[0];
+  for (let i = 1; i < durations.length; i += 1) {
+    const switchAt = cursor - td;
+    if (switchAt > 0.05) rawPoints.push(roundSfxSec(switchAt));
+    cursor = switchAt + durations[i];
+  }
+  const points = [];
+  for (const point of rawPoints.sort((a, b) => a - b)) {
+    if (!points.length || Math.abs(point - points[points.length - 1]) >= 0.05) points.push(point);
+  }
+  return points;
+}
+
+/**
+ * 按 sfxPreset 计算音效时间轴：
+ * - whoosh：开场 0 秒 + 多镜每个镜头切换点；
+ * - ding：第一个包含价格信息的字幕 cue 起点；
+ * - countdown：价格 cue 起点前 0.6 秒（最后一拍落在价格出现处）；
+ * 没有对应锚点返回空数组。
+ */
+export function buildSfxTimeline({
+  preset = 'none',
+  cues = [],
+  clipDurations = [],
+  transitionDuration = 0,
+} = {}) {
+  const type = normalizeSfxPreset(preset);
+  if (type === 'none') return [];
+  if (type === 'whoosh') {
+    return computeSfxSwitchPoints(clipDurations, transitionDuration)
+      .map((atSec) => ({ type, atSec }));
+  }
+  const list = Array.isArray(cues) ? cues : [];
+  const priceCue = list.find((cue) => isPriceCueText(cue?.text));
+  if (!priceCue) return [];
+  const start = Number(priceCue.start);
+  if (!Number.isFinite(start) || start < 0) return [];
+  if (type === 'ding') return [{ type, atSec: roundSfxSec(start) }];
+  // countdown 整段 0.9s，三拍位于 0 / 0.3 / 0.6s，前置 0.6s 让最后一拍落在价格出现处
+  return [{ type, atSec: roundSfxSec(Math.max(0, start - SFX_COUNTDOWN_LEAD_SEC)) }];
+}
+
+function normalizeSfxGain(gain) {
+  const num = Number(gain);
+  return Number.isFinite(num) && num >= 0 ? num : SFX_DEFAULT_GAIN;
+}
+
+/** 将时间轴转换为 ffmpeg 需要的 sfx: [{ path, atSec, gain }] 事件列表。 */
+export function buildSfxEvents({
+  preset = 'none',
+  path = null,
+  gain = SFX_DEFAULT_GAIN,
+  cues = [],
+  clipDurations = [],
+  transitionDuration = 0,
+} = {}) {
+  const filePath = String(path ?? '').trim();
+  if (!filePath) return [];
+  const timeline = buildSfxTimeline({ preset, cues, clipDurations, transitionDuration });
+  if (!timeline.length) return [];
+  const safeGain = normalizeSfxGain(gain);
+  return timeline.map((event) => ({ path: filePath, atSec: event.atSec, gain: safeGain }));
+}
+
+/**
+ * 按预设与字幕锚点生成临时音效 WAV 并组装 ffmpeg sfx 入参；无事件时不写文件。
+ * 返回 { sfx, cleanup }，调用方必须在合成成功或失败的 finally 中执行 cleanup 清理临时目录。
+ */
+export async function prepareSfxTrack({
+  preset = 'none',
+  cues = [],
+  clipDurations = [],
+  transitionDuration = 0,
+  gain = SFX_DEFAULT_GAIN,
+  logger = null,
+  writeSfxFile = writeSfxWavFile,
+} = {}) {
+  const timeline = buildSfxTimeline({ preset, cues, clipDurations, transitionDuration });
+  if (!timeline.length) return { sfx: [], cleanup: async () => {} };
+  let tempDir = null;
+  try {
+    tempDir = await mkdtemp(join(tmpdir(), 'cvs-sfx-'));
+    const wavPath = await writeSfxFile(preset, tempDir);
+    if (!wavPath) {
+      await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+      return { sfx: [], cleanup: async () => {} };
+    }
+    const safeGain = normalizeSfxGain(gain);
+    const sfx = timeline.map((event) => ({ path: wavPath, atSec: event.atSec, gain: safeGain }));
+    return {
+      sfx,
+      cleanup: async () => {
+        await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+      },
+    };
+  } catch (err) {
+    if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    logger?.warn?.('sfx_generate_skip', { preset, message: err?.message });
+    return { sfx: [], cleanup: async () => {} };
+  }
+}
 
 /**
  * v2.7: 视频任务提交、多镜/单镜重抽轮询、单镜重抽与重新拼接模块。
@@ -26,6 +160,7 @@ export function createVideoJobHandlers({
   mediaStore,
   matrix,
   ffmpeg,
+  ledger = null,
   loadScenes,
   updateJobProgress,
   uploadProjectImagesToProvider,
@@ -39,6 +174,13 @@ export function createVideoJobHandlers({
   isDisposed,
 }) {
   let pollingBusy = false;
+  // 兼容尚未显式注入 ledger 的旧装配：按 dataDir 懒创建同构账本实例。
+  const effectiveLedger = ledger ?? (context?.dataDir ? createLedger(context.dataDir) : null);
+
+  /** 成片完成后把渲染耗时回写到任务账本条目，失败只记日志不影响主流程。 */
+  async function patchRenderDuration(job) {
+    return patchJobRenderDuration({ ledger: effectiveLedger, job, logger: context?.logger });
+  }
 
   async function executeJobSubmission(jobId, project, scene, tier, productionMode) {
     if (tier.id === 'real_cut') {
@@ -97,6 +239,13 @@ export function createVideoJobHandlers({
         height: dims.height,
       });
       const tempOut = join(mediaStore.mediaDirPath(), `realcut_${randomUUID().slice(0, 8)}.mp4`);
+      const sfxTrack = await prepareSfxTrack({
+        preset: post.cfg.sfxPreset,
+        cues: post.cues,
+        clipDurations: effectiveDurations,
+        transitionDuration: effectiveTd,
+        logger: context?.logger,
+      });
       let finalVideo;
       try {
         await ffmpeg.concatRealClips({
@@ -112,6 +261,9 @@ export function createVideoJobHandlers({
           bgmDucking: post.cfg.bgmDucking,
           voiceSpeed: post.cfg.voiceSpeed,
           normalizeLoudness: post.cfg.normalizeLoudness,
+          bgmFadeInSec: post.cfg.bgmFadeInSec,
+          bgmFadeOutSec: post.cfg.bgmFadeOutSec,
+          sfx: sfxTrack.sfx,
           watermarkPath: post.cfg.watermarkMedia?.id ? (await mediaStore.getMeta(post.cfg.watermarkMedia.id))?.filePath ?? null : null,
           watermarkPosition: post.cfg.watermarkPosition,
           watermarkOpacity: post.cfg.watermarkOpacity,
@@ -122,7 +274,8 @@ export function createVideoJobHandlers({
           projectId: project.id,
         });
       } finally {
-        await post.cleanup();
+        await sfxTrack.cleanup();
+        await Promise.resolve(post.cleanup?.()).catch(() => {});
         await unlink(tempOut).catch(() => {});
       }
       const job = await store.getJob(jobId);
@@ -130,6 +283,7 @@ export function createVideoJobHandlers({
         skipVisualPost: true,
         coverSourcePath: clipPaths[0],
       });
+      await patchRenderDuration(job);
       return;
     }
 
@@ -230,7 +384,14 @@ export function createVideoJobHandlers({
     const shots = [...(project.shots || [])]
       .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
     if (!shots.length) throw new Error('当前项目还没有分镜，请先生成脚本再出片');
+    if (shots.length > MAX_PROJECT_SHOTS) {
+      throw Object.assign(
+        new Error(`当前项目共有 ${shots.length} 个分镜，超过多镜生成上限 ${MAX_PROJECT_SHOTS} 镜，请先删减分镜后再提交`),
+        { code: 'INVALID_ARGUMENTS', status: 400 },
+      );
+    }
 
+    // 保留 slice 防御，正常情况下上面的上限校验已保证不会截断分镜。
     const targets = shots.slice(0, MAX_MULTI_SHOT_CLIPS);
     const realMetaByShotId = new Map();
     for (const shot of targets) {
@@ -355,6 +516,7 @@ export function createVideoJobHandlers({
         status: 'running',
         mode: 'multi_shot',
         productionMode: 'multi_shot',
+        shotCount: targets.length,
         shotTasks,
         providerTaskId: null,
         providerModel: 'real-clip',
@@ -367,6 +529,7 @@ export function createVideoJobHandlers({
       await finalizeAssembledJob(readyJob, updatedProject, finalVideo, {
         stageLabel: '实拍多镜成片已拼接完成，可预览与导出',
       });
+      await patchRenderDuration(readyJob);
       return;
     }
 
@@ -378,6 +541,7 @@ export function createVideoJobHandlers({
       status: 'polling',
       mode: 'multi_shot',
       productionMode: 'multi_shot',
+      shotCount: targets.length,
       shotTasks,
       providerTaskId: null,
       providerModel: tier.model,
@@ -430,7 +594,8 @@ export function createVideoJobHandlers({
     }
 
     if (!failedMessage && isJobPollExpired(job) && tasks.some((t) => t.status === 'polling')) {
-      const timeoutMsg = '云端多镜渲染超时（超过 60 分钟），请重试或单镜重抽';
+      const timeoutMinutes = Math.max(1, Math.round(getJobPollAgeLimitMs(job) / 60000));
+      const timeoutMsg = `云端多镜渲染超时（超过 ${timeoutMinutes} 分钟），请重试或单镜重抽`;
       for (const t of tasks) if (t.status === 'polling') { t.status = 'failed'; t.error = timeoutMsg; }
       failedMessage = timeoutMsg;
     }
@@ -486,6 +651,7 @@ export function createVideoJobHandlers({
 
     const finalVideo = await assembleShotsToVideo(savedJob, updatedProject);
     await finalizeAssembledJob(savedJob, updatedProject, finalVideo);
+    await patchRenderDuration(job);
   }
 
   /** 单镜重抽任务：只轮询目标分镜，全部素材齐了自动重新拼接成片。 */
@@ -596,6 +762,7 @@ export function createVideoJobHandlers({
         error: null,
       });
       emit('job.updated', { job: completedJob });
+      await patchRenderDuration(completedJob ?? job);
       return;
     }
 
@@ -603,6 +770,7 @@ export function createVideoJobHandlers({
     await finalizeAssembledJob(job, updatedProject, finalVideo, {
       stageLabel: '单镜重抽完成，成片已重新拼接',
     });
+    await patchRenderDuration(job);
   }
 
   async function regenerateSingleShotUnlocked(projectId, shotId, { tier: tierInput } = {}) {
@@ -633,6 +801,24 @@ export function createVideoJobHandlers({
       && (!latestJob?.voiceSignature || latestJob.voiceSignature === voiceSignature);
 
     const jobId = `job_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`;
+    let ledgerEntry = null;
+    if (effectiveLedger) {
+      try {
+        ledgerEntry = await effectiveLedger.record({
+          projectId,
+          type: 'shot_regen',
+          tier: tier.id,
+          shotCount: 1,
+          note: `单镜重抽 (第 ${shot.order} 镜/${tier.id})`,
+        });
+      } catch (err) {
+        context?.logger?.warn?.('ledger_record_shot_regen_failed', {
+          projectId,
+          shotId: shot.id,
+          message: err?.message,
+        });
+      }
+    }
     const job = await store.saveJob({
       id: jobId,
       projectId,
@@ -653,6 +839,7 @@ export function createVideoJobHandlers({
       voiceText: canReuseVoice ? currentVoiceText : '',
       voiceSignature,
       bgmMediaId: latestJob?.bgmMediaId ?? null,
+      ledgerEntryId: ledgerEntry?.id ?? null,
       outputVideo: null,
       outputThumbnail: null,
     });
@@ -831,6 +1018,7 @@ export function createVideoJobHandlers({
       await finalizeAssembledJob(jobWithAudio, project, finalVideo, {
         stageLabel: '成片已重新拼接，可预览与导出',
       });
+      await patchRenderDuration(jobWithAudio);
     })().catch(async (err) => {
       const failedJob = await store.updateJob(jobId, {
         status: 'failed',
@@ -877,6 +1065,7 @@ export function createVideoJobHandlers({
             const voiceMedia = job.voiceMediaId ? await mediaStore.getMeta(job.voiceMediaId) : null;
             const bgmMedia = job.bgmMediaId ? await mediaStore.getMeta(job.bgmMediaId) : null;
             await finalizeJobWithVideo(job, project, res.media, { voiceMedia, bgmMedia });
+            await patchRenderDuration(job);
           } else if (isJobPollExpired(job)) {
             const failedJob = await store.updateJob(job.id, {
               status: 'failed',
