@@ -60,6 +60,21 @@ export const TRANSITION_TYPES = Object.freeze([
 
 const VALID_TRANSITIONS = new Set(TRANSITION_TYPES.map((t) => t.id));
 
+export const SAFE_ZONE_PRESETS = Object.freeze({
+  default: { id: 'default', label: '通用居中安全区', marginL: 48, marginR: 48, marginV: 140 },
+  douyin: { id: 'douyin', label: '抖音安全区（避让右侧点赞与底部文案）', marginL: 48, marginR: 136, marginV: 240 },
+  xiaohongshu: { id: 'xiaohongshu', label: '小红书安全区（避让底部互动栏）', marginL: 52, marginR: 112, marginV: 210 },
+  channels: { id: 'channels', label: '微信视频号安全区（避让底部评论区）', marginL: 48, marginR: 120, marginV: 225 },
+});
+
+export const SUBTITLE_FONTS = Object.freeze([
+  { id: 'auto', label: '系统默认中文字体（推荐）' },
+  { id: 'Noto Sans CJK SC', label: '思源黑体 Noto Sans CJK' },
+  { id: 'PingFang SC', label: '苹方 PingFang SC' },
+  { id: 'Microsoft YaHei', label: '微软雅黑' },
+  { id: 'WenQuanYi Zen Hei', label: '文泉驿正黑' },
+]);
+
 export const WATERMARK_POSITIONS = Object.freeze(['top_right', 'top_left', 'bottom_right', 'bottom_left']);
 const VALID_WM_POSITIONS = new Set(WATERMARK_POSITIONS);
 
@@ -81,6 +96,12 @@ export const DEFAULT_POST_PRODUCTION = Object.freeze({
   watermarkMedia: null,
   watermarkPosition: 'top_right',
   watermarkOpacity: 0.85,
+  safeZonePreset: 'douyin',
+  subtitleFont: 'auto',
+  karaokeHighlight: true,
+  sfxPreset: 'none',
+  bgmFadeInSec: 0.8,
+  bgmFadeOutSec: 1.2,
 });
 
 function normalizeMediaRef(m) {
@@ -142,6 +163,16 @@ export function normalizePostProduction(input = null) {
     watermarkMedia: normalizeMediaRef(raw.watermarkMedia),
     watermarkPosition: wmPos,
     watermarkOpacity,
+    safeZonePreset: typeof raw.safeZonePreset === 'string' && SAFE_ZONE_PRESETS[raw.safeZonePreset]
+      ? raw.safeZonePreset
+      : DEFAULT_POST_PRODUCTION.safeZonePreset,
+    subtitleFont: String(raw.subtitleFont ?? 'auto').trim().slice(0, 48) || 'auto',
+    karaokeHighlight: raw.karaokeHighlight !== undefined ? Boolean(raw.karaokeHighlight) : DEFAULT_POST_PRODUCTION.karaokeHighlight,
+    sfxPreset: ['none', 'whoosh', 'ding', 'countdown'].includes(String(raw.sfxPreset || '').toLowerCase())
+      ? String(raw.sfxPreset).toLowerCase()
+      : 'none',
+    bgmFadeInSec: Number.isFinite(Number(raw.bgmFadeInSec)) ? Math.max(0, Math.min(5, Number(raw.bgmFadeInSec))) : DEFAULT_POST_PRODUCTION.bgmFadeInSec,
+    bgmFadeOutSec: Number.isFinite(Number(raw.bgmFadeOutSec)) ? Math.max(0, Math.min(5, Number(raw.bgmFadeOutSec))) : DEFAULT_POST_PRODUCTION.bgmFadeOutSec,
   };
 }
 
@@ -414,16 +445,17 @@ export function generateAssDocument({
 } = {}) {
   const cfg = normalizePostProduction(postProduction);
   const styleDef = SUBTITLE_STYLES[cfg.subtitleStyle] ?? SUBTITLE_STYLES.commerce_pop;
-  const resolvedFont = fontName || detectFontForLocale(targetLang).name || 'Sans';
+  const resolvedFont = fontName || (cfg.subtitleFont && cfg.subtitleFont !== 'auto' ? cfg.subtitleFont : '') || detectFontForLocale(targetLang).name || 'Sans';
   const highlights = extractCommerceHighlights(project);
 
   const isPortrait = height >= width;
   const subFontSize = isPortrait ? Math.round(width * 0.058) : Math.round(height * 0.062);
   const badgeFontSize = isPortrait ? Math.round(width * 0.036) : Math.round(height * 0.042);
   const priceFontSize = isPortrait ? Math.round(width * 0.042) : Math.round(height * 0.048);
-  // 竖屏留出抖音/快手底部小黄车与文案安全区（约 19% 高度），横屏留 10%
-  const marginV = isPortrait ? Math.round(height * 0.19) : Math.round(height * 0.1);
-  const sideMargin = Math.round(width * 0.07);
+  // v3.2 平台安全区预设（避让抖音/小红书/视频号右侧互动按钮与底部文案）
+  const sz = SAFE_ZONE_PRESETS[cfg.safeZonePreset] || SAFE_ZONE_PRESETS.douyin;
+  const marginV = isPortrait ? Math.round(height * (sz.marginV / 1280)) : Math.round(height * 0.1);
+  const sideMargin = isPortrait ? Math.round(width * (sz.marginR / 720)) : Math.round(width * 0.07);
   const topMargin = isPortrait ? Math.round(height * 0.085) : Math.round(height * 0.055);
 
   const header = [

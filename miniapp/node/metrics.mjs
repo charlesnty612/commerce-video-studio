@@ -25,6 +25,7 @@ export function normalizeMetrics(input = {}, prev = null) {
   const retention3s = Number(clampNum(src.retention3s ?? prev?.retention3s, 0, 100, 0).toFixed(2));
   const ctr = Number(clampNum(src.ctr ?? prev?.ctr, 0, 100, 0).toFixed(2));
   const orders = Math.round(clampNum(src.orders ?? prev?.orders, 0, 1e7, 0));
+  const gmv = Number(clampNum(src.gmv ?? prev?.gmv, 0, 1e9, 0).toFixed(2));
   const notes = String(src.notes ?? prev?.notes ?? '').trim().slice(0, 400);
 
   const rawVariants = Array.isArray(src.variantMetrics)
@@ -81,6 +82,7 @@ export function normalizeMetrics(input = {}, prev = null) {
     retention3s,
     ctr,
     orders,
+    gmv,
     notes,
     score,
     winningVariantTag,

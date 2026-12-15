@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { checkComplianceText, loadComplianceRules, normalizePlatform } from './compliance.mjs';
+import { checkComplianceText, loadComplianceRules, normalizeComplianceConfig, normalizePlatform } from './compliance.mjs';
 import { compileImagePrompt } from './creative-engine.mjs';
 import { RATIO_DIMENSIONS, canApplyXfade } from './ffmpeg.mjs';
 import { VIDEO_TIERS } from './matrix-client.mjs';
@@ -37,6 +37,8 @@ import { createScriptHandlers } from './pipeline/scripts.mjs';
 import { createVideoJobHandlers } from './pipeline/video-jobs.mjs';
 import { runAutopilotCampaign as executeAutopilotCampaign } from './autopilot.mjs';
 import { buildWinnerClonePayload, normalizeMetrics, summarizeAnalytics } from './metrics.mjs';
+import { extractViralDna } from './viral-dna.mjs';
+import { createLedger } from './ledger.mjs';
 
 export { isJobPollExpired };
 
@@ -48,6 +50,7 @@ export { isJobPollExpired };
  */
 export function createPipeline({ context, store, mediaStore, matrix, uploader, ffmpeg }) {
   const sseClients = new Set();
+  const ledger = createLedger(context.dataDir);
   let scenesCache = null;
   let presetsCache = null;
   let pollTimer = null;
@@ -143,7 +146,8 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
   async function evaluateCompliance(project) {
     const rules = await loadComplianceRules(context.pluginRoot);
     const platform = normalizePlatform(project?.targetPlatform || 'douyin');
-    return checkComplianceText(buildCombinedScriptText(project), rules, { platform });
+    const customLists = normalizeComplianceConfig(project?.complianceConfig);
+    return checkComplianceText(buildCombinedScriptText(project), rules, { platform, ...customLists });
   }
 
   const scriptHandlers = createScriptHandlers({
@@ -168,6 +172,8 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     generateScript,
     updateScript,
     fixProjectCompliance,
+    addShot,
+    removeShot,
   } = scriptHandlers;
 
   async function uploadProjectImagesToProvider(project) {
@@ -1169,7 +1175,31 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
 
   async function getAnalyticsSummary() {
     const [projects, scenes] = await Promise.all([store.listProjects(), loadScenes()]);
-    return { ok: true, summary: summarizeAnalytics(projects, scenes) };
+    const summary = summarizeAnalytics(projects, scenes);
+    const viralDna = extractViralDna(projects, scenes);
+    return { ok: true, summary, viralDna };
+  }
+
+  async function getViralDna() {
+    const [projects, scenes] = await Promise.all([store.listProjects(), loadScenes()]);
+    return { ok: true, viralDna: extractViralDna(projects, scenes) };
+  }
+
+  async function getLedgerSummary() {
+    const projects = await store.listProjects();
+    return ledger.getSummary(projects);
+  }
+
+  async function getProjectCost(projectId) {
+    const project = await store.getProject(projectId);
+    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
+    const entries = await ledger.listEntries({ projectId });
+    return { ok: true, cost: ledger.computeProjectCost(project, entries), entries };
+  }
+
+  async function recordLedgerEntry(input = {}) {
+    const entry = await ledger.record(input);
+    return { ok: true, entry };
   }
 
   async function updateProjectMetrics(projectId, input = {}) {
@@ -1219,6 +1249,156 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     return { ok: true, project: hydrated, sourceProjectId: projectId, variantTag: payload.clonedWinningVariant };
   }
 
+  async function cloneProject(projectId, { title = '' } = {}) {
+    const project = await store.getProject(projectId);
+    if (!project) {
+      throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
+    }
+    const newId = `proj_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`;
+    const cloneTitle = String(title ?? '').trim() || `${project.title || project.productName || '未命名项目'}（副本）`;
+    const cloned = {
+      ...project,
+      id: newId,
+      title: cloneTitle,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      latestJobId: null,
+      outputVideo: null,
+      rawOutputVideo: null,
+      outputThumbnail: null,
+      abVariants: [],
+      ratioExports: [],
+      localizedExports: [],
+      carouselCards: [],
+      qcReport: null,
+      metrics: null,
+      clonedFromProjectId: project.id,
+      shots: (project.shots || []).map((s, idx) => normalizeShot({
+        ...s,
+        clipMedia: s.clipSource === 'real' ? s.clipMedia : null,
+        clipStatus: s.clipSource === 'real' && s.clipMedia ? 'done' : 'idle',
+        clipTaskId: null,
+        clipError: null,
+      }, idx)),
+    };
+    const saved = await store.saveProject(cloned);
+    emit('project.updated', { project: saved });
+    return { ok: true, project: saved, sourceProjectId: project.id };
+  }
+
+  async function bulkDeleteProjects(projectIds = [], { pruneOrphanMedia = true } = {}) {
+    const ids = [...new Set((Array.isArray(projectIds) ? projectIds : []).map((x) => String(x ?? '').trim()).filter(Boolean))];
+    if (!ids.length) {
+      throw Object.assign(new Error('请提供至少 1 个待删除的项目 ID'), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
+    const deletedIds = [];
+    const skippedIds = [];
+    for (const pid of ids) {
+      try {
+        const ok = await assetHandlers.deleteProject(pid);
+        if (ok) deletedIds.push(pid);
+        else skippedIds.push(pid);
+      } catch {
+        skippedIds.push(pid);
+      }
+    }
+    let pruneResult = null;
+    if (pruneOrphanMedia && deletedIds.length) {
+      const protectedIds = await assetHandlers.collectProtectedMediaIds();
+      pruneResult = await mediaStore.pruneOrphanMedia(protectedIds, { minAgeMs: 0 });
+    }
+    return {
+      ok: true,
+      deletedCount: deletedIds.length,
+      deletedIds,
+      skippedIds,
+      prunedFiles: pruneResult?.deletedFiles ?? 0,
+      freedBytes: pruneResult?.freedBytes ?? 0,
+    };
+  }
+
+  async function exportAssetsBundle() {
+    const [assets, customTemplates] = await Promise.all([
+      store.listAssets(),
+      store.listCustomTemplates(),
+    ]);
+    return {
+      schemaVersion: 'commerce-assets-v1',
+      exportedAt: new Date().toISOString(),
+      assets,
+      customTemplates,
+    };
+  }
+
+  async function importAssetsBundle(bundle = {}) {
+    if (!bundle || typeof bundle !== 'object') {
+      throw Object.assign(new Error('导入内容必须为 JSON 对象'), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
+    const rawAssets = Array.isArray(bundle.assets) ? bundle.assets : [];
+    const rawTemplates = Array.isArray(bundle.customTemplates)
+      ? bundle.customTemplates
+      : (Array.isArray(bundle.templates) ? bundle.templates : []);
+    if (!rawAssets.length && !rawTemplates.length) {
+      throw Object.assign(new Error('导入包中没有可导入的资产或自定义模板'), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
+    const importedAssets = [];
+    for (const item of rawAssets.slice(0, 100)) {
+      if (!item || typeof item !== 'object') continue;
+      const type = ['product', 'model', 'brand'].includes(item.type) ? item.type : 'brand';
+      const saved = await store.saveAsset({
+        ...item,
+        id: String(item.id || `asset_${Date.now().toString(36)}_${randomUUID().slice(0, 5)}`),
+        type,
+        name: String(item.name || '导入资产').trim(),
+        payload: item.payload && typeof item.payload === 'object' ? item.payload : {},
+      });
+      importedAssets.push(saved);
+    }
+    const importedTemplates = [];
+    for (const tpl of rawTemplates.slice(0, 100)) {
+      if (!tpl || typeof tpl !== 'object') continue;
+      const saved = await store.saveCustomTemplate({
+        ...tpl,
+        id: String(tpl.id || `tpl_${Date.now().toString(36)}_${randomUUID().slice(0, 5)}`),
+        title: String(tpl.title || '导入模板').trim(),
+      });
+      importedTemplates.push(saved);
+    }
+    return {
+      ok: true,
+      importedAssetCount: importedAssets.length,
+      importedTemplateCount: importedTemplates.length,
+      assets: importedAssets,
+      customTemplates: importedTemplates,
+    };
+  }
+
+  async function createProjectWithViralDna(input = {}) {
+    let enriched = { ...input };
+    let appliedViralDna = null;
+    if (input?.useViralDna) {
+      const [projects, scenes] = await Promise.all([store.listProjects(), loadScenes()]);
+      const dna = extractViralDna(projects, scenes);
+      if (dna.ready && dna.recommendedRecipe) {
+        appliedViralDna = dna.recommendedRecipe;
+        if (!enriched.sceneId) enriched.sceneId = dna.recommendedRecipe.sceneId;
+        if (!enriched.duration) enriched.duration = dna.recommendedRecipe.durationSec;
+        enriched.postProduction = {
+          ...(enriched.postProduction || {}),
+          subtitleStyle: enriched.postProduction?.subtitleStyle || dna.recommendedRecipe.subtitleStyle,
+        };
+      }
+    }
+    const created = await createProject(enriched);
+    if (appliedViralDna) {
+      return store.updateProject(created.id, (cur) => ({
+        ...cur,
+        viralDnaApplied: appliedViralDna,
+      }));
+    }
+    return created;
+  }
+
   async function runAutopilotCampaign(input = {}) {
     return executeAutopilotCampaign({
       pipeline: {
@@ -1252,6 +1432,12 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     generateScript,
     updateScript,
     fixProjectCompliance,
+    addShot,
+    removeShot,
+    cloneProject,
+    bulkDeleteProjects,
+    exportAssetsBundle,
+    importAssetsBundle,
     generateLockFrame,
     startVideoGeneration,
     regenerateSingleShot,
@@ -1275,7 +1461,13 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     localizeProject: deliveryHandlers.localizeProject,
     getPlatformCopyPack: deliveryHandlers.getPlatformCopyPack,
     generateCarouselCards: deliveryHandlers.generateCarouselCards,
+    createProjectWithViralDna,
     getAnalyticsSummary,
+    getViralDna,
+    getLedgerSummary,
+    getProjectCost,
+    recordLedgerEntry,
+    ledger,
     updateProjectMetrics,
     cloneWinnerProject,
     runAutopilotCampaign,
