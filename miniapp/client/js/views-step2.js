@@ -156,6 +156,30 @@ function postProductionCardHtml(proj) {
           ${styles.map((s) => `<option value="${esc(s.id)}" ${pp.subtitleStyle === s.id ? 'selected' : ''}>${esc(s.label)}</option>`).join('')}
         </select>
       </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
+        <div class="field" style="margin-bottom:0;">
+          <label>平台防遮挡安全区（v3.2）</label>
+          <select class="select" id="ppSafeZone">
+            ${(state.postProductionOptions?.safeZonePresets || [
+              { id: 'douyin', label: '抖音安全区' },
+              { id: 'xiaohongshu', label: '小红书安全区' },
+              { id: 'channels', label: '视频号安全区' },
+              { id: 'default', label: '通用居中' },
+            ]).map((z) => `<option value="${esc(z.id)}" ${(pp.safeZonePreset || 'douyin') === z.id ? 'selected' : ''}>${esc(z.label)}</option>`).join('')}
+          </select>
+        </div>
+        <div class="field" style="margin-bottom:0;">
+          <label>本地提示音效（v3.2）</label>
+          <select class="select" id="ppSfxPreset">
+            ${(state.postProductionOptions?.sfxPresets || [
+              { id: 'none', label: '无音效' },
+              { id: 'whoosh', label: '开场转场 Whoosh' },
+              { id: 'ding', label: '价格弹出 Ding' },
+              { id: 'countdown', label: '倒计时提示音' },
+            ]).map((fx) => `<option value="${esc(fx.id)}" ${(pp.sfxPreset || 'none') === fx.id ? 'selected' : ''}>${esc(fx.label)}</option>`).join('')}
+          </select>
+        </div>
+      </div>
       <div class="field">
         <label>多镜转场特效</label>
         <select class="select" id="ppTransition">
@@ -269,6 +293,13 @@ export function renderStep2(container, proj) {
           </div>
           ${!comp.passed ? `<button class="btn btn-primary btn-sm" id="fixComplianceBtn">一键改安全</button>` : ''}
         </div>
+        <div class="card" style="padding:10px 12px;margin-bottom:12px;">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <input class="input" id="complianceAllowlistInput" style="flex:1;min-width:140px;font-size:12px;" placeholder="行业白名单（逗号分隔，豁免误报）" value="${esc((proj.complianceConfig?.allowlist || []).join('，'))}" />
+            <input class="input" id="complianceBlocklistInput" style="flex:1;min-width:140px;font-size:12px;" placeholder="自定义黑名单（逗号分隔，额外拦截）" value="${esc((proj.complianceConfig?.blocklist || []).join('，'))}" />
+            <button class="btn btn-sm" id="saveComplianceListsBtn">保存词库</button>
+          </div>
+        </div>
 
         <div class="card">
           <div class="card-title">
@@ -296,9 +327,11 @@ export function renderStep2(container, proj) {
             <div class="shot-card" data-shot-idx="${idx}">
               <div class="shot-head">
                 <span>第 ${idx + 1} 镜 · ${esc(s.role)}</span>
-                <span class="shot-head-right">
+                <span class="shot-head-right" style="display:inline-flex;align-items:center;gap:6px;">
                   ${pacingBadgeHtml(pacing)}
-                  <span class="mini-chip">${esc(s.seconds)} 秒</span>
+                  <input type="number" class="input shot-seconds" min="1" max="15" step="1" value="${esc(s.seconds)}" style="width:58px;padding:2px 6px;font-size:12px;" title="本镜时长(秒)" />
+                  <span style="font-size:12px;">秒</span>
+                  ${shots.length > 1 ? `<button class="btn btn-sm" data-del-shot="${esc(s.id)}" style="padding:2px 6px;font-size:11px;">删</button>` : ''}
                 </span>
               </div>
               <div class="field">
@@ -320,7 +353,10 @@ export function renderStep2(container, proj) {
             </div>
           `;
           }).join('')}
-          <button class="btn btn-sm" id="saveShotsBtn">保存当前文字修改</button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn btn-sm" id="saveShotsBtn">保存当前文字与时长</button>
+            ${shots.length < 8 ? `<button class="btn btn-sm" id="addShotBtn">+ 新增分镜</button>` : ''}
+          </div>
         </div>
       </div>
 
@@ -348,8 +384,10 @@ export function renderStep2(container, proj) {
     return shots.map((s, idx) => {
       const card = cards[idx];
       if (!card) return s;
+      const secVal = Number(card.querySelector('.shot-seconds')?.value);
       return {
         ...s,
+        seconds: Number.isFinite(secVal) && secVal >= 1 ? Math.min(15, Math.round(secVal)) : s.seconds,
         visualCn: card.querySelector('.shot-visual')?.value ?? s.visualCn,
         voiceover: card.querySelector('.shot-voice')?.value ?? s.voiceover,
         cameraHint: card.querySelector('.shot-camera')?.value ?? s.cameraHint ?? '',
@@ -379,6 +417,8 @@ export function renderStep2(container, proj) {
       watermarkMedia: curPp.watermarkMedia ?? null,
       watermarkPosition: document.getElementById('ppWatermarkPos')?.value || curPp.watermarkPosition || 'top_right',
       watermarkOpacity: Number(document.getElementById('ppWatermarkOpacity')?.value || curPp.watermarkOpacity || 0.85),
+      safeZonePreset: document.getElementById('ppSafeZone')?.value || curPp.safeZonePreset || 'douyin',
+      sfxPreset: document.getElementById('ppSfxPreset')?.value || curPp.sfxPreset || 'none',
     };
   };
 
@@ -600,9 +640,54 @@ export function renderStep2(container, proj) {
       toast(err.message, 'error');
     }
   });
+
+  document.getElementById('addShotBtn')?.addEventListener('click', async () => {
+    try {
+      const data = await apiFetch(`/api/projects/${proj.id}/shots`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ seconds: 4 }),
+      });
+      if (data?.project) {
+        upsertProject(data.project);
+        state.currentProject = data.project;
+        toast('已新增分镜并重算总时长');
+        render();
+      }
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+  container.querySelectorAll('[data-del-shot]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const shotId = btn.dataset.delShot;
+      if (!shotId) return;
+      try {
+        const data = await apiFetch(`/api/projects/${proj.id}/shots/${shotId}`, { method: 'DELETE' });
+        if (data?.project) {
+          upsertProject(data.project);
+          state.currentProject = data.project;
+          toast('已删除分镜并重算总时长');
+          render();
+        }
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+  document.getElementById('saveComplianceListsBtn')?.addEventListener('click', async () => {
+    const allowlist = (document.getElementById('complianceAllowlistInput')?.value || '').split(/[、，,\n]+/).map((s) => s.trim()).filter(Boolean);
+    const blocklist = (document.getElementById('complianceBlocklistInput')?.value || '').split(/[、，,\n]+/).map((s) => s.trim()).filter(Boolean);
+    try {
+      const updated = await persistCurrentProject({ complianceConfig: { allowlist, blocklist } });
+      if (updated) {
+        state.currentProject = updated;
+        toast('已保存自定义违禁词库并重新体检');
+        render();
+      }
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
 }
-
-/* ------------------------------------------------------------------ */
-/* Step 3：生成成片 & 多镜单抽重拼                                      */
-/* ------------------------------------------------------------------ */
-

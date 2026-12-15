@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
-import { autoFixComplianceText, checkComplianceText, loadComplianceRules, normalizePlatform } from '../compliance.mjs';
+import { autoFixComplianceText, checkComplianceText, loadComplianceRules, normalizeComplianceConfig, normalizePlatform } from '../compliance.mjs';
 import {
   buildCreativePitches,
   buildDeterministicProductDna,
@@ -68,6 +68,9 @@ export function createScriptHandlers({
       duration: Number(input.duration) || preset?.duration || scene.defaultDuration || 6,
       ratio: input.ratio || scene.defaultRatio || '9:16',
       targetPlatform: normalizePlatform(input.targetPlatform || 'douyin'),
+      campaignId: String(input.campaignId ?? '').trim() || null,
+      campaignName: String(input.campaignName ?? '').trim() || null,
+      complianceConfig: normalizeComplianceConfig(input.complianceConfig),
       style: input.style || scene.defaultStyle || '真实种草',
       tier: input.tier || scene.defaultTier || 'token_plan',
       voiceId: input.voiceId || 'male-qn-qingse',
@@ -315,10 +318,11 @@ export function createScriptHandlers({
           ? `已通过内置视觉模型解读 ${visionNotes.length} 张商品图并同步动态脚本`
           : '已根据商品线索推断 Product DNA（可随时手动修改）',
       };
+      const customLists = normalizeComplianceConfig(cur.complianceConfig);
       next.compliance = checkComplianceText(
         buildCombinedScriptText(next),
         complianceRules,
-        { platform: normalizePlatform(cur.targetPlatform || 'douyin') },
+        { platform: normalizePlatform(cur.targetPlatform || 'douyin'), ...customLists },
       );
       return next;
     });
@@ -636,6 +640,9 @@ export function createScriptHandlers({
       ...patch,
       id: projectId,
       targetPlatform: normalizePlatform(patch.targetPlatform || project.targetPlatform || 'douyin'),
+      complianceConfig: patch.complianceConfig !== undefined
+        ? normalizeComplianceConfig(patch.complianceConfig)
+        : normalizeComplianceConfig(project.complianceConfig),
       postProduction: normalizePostProduction({
         ...(project.postProduction || {}),
         ...(patch.postProduction && typeof patch.postProduction === 'object' ? patch.postProduction : {}),
@@ -668,6 +675,9 @@ export function createScriptHandlers({
     const paced = applyPacing(next.shots ?? []);
     next.shots = paced.shots;
     next.pacing = paced.pacing;
+    if (Array.isArray(patch.shots) && paced.pacing.totalSeconds > 0) {
+      next.duration = Math.max(1, Math.round(paced.pacing.totalSeconds));
+    }
     next.compliance = await evaluateCompliance(next);
     const saved = await store.saveProject(next);
     emit('project.updated', { project: saved });
@@ -679,24 +689,25 @@ export function createScriptHandlers({
     if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND' });
     const rules = await loadComplianceRules(context.pluginRoot);
     const platform = normalizePlatform(project.targetPlatform || 'douyin');
+    const compOpts = { platform, ...normalizeComplianceConfig(project.complianceConfig) };
 
     const cleanedSellingPoints = Array.isArray(project.sellingPoints)
-      ? project.sellingPoints.map((pt) => autoFixComplianceText(pt, rules, { platform }))
-      : autoFixComplianceText(project.sellingPoints || '', rules, { platform });
+      ? project.sellingPoints.map((pt) => autoFixComplianceText(pt, rules, compOpts))
+      : autoFixComplianceText(project.sellingPoints || '', rules, compOpts);
 
     const next = {
       ...project,
       sellingPoints: cleanedSellingPoints,
-      hooks: (project.hooks || []).map((h) => autoFixComplianceText(h, rules, { platform })),
+      hooks: (project.hooks || []).map((h) => autoFixComplianceText(h, rules, compOpts)),
       shots: (project.shots || []).map((s) => ({
         ...s,
-        voiceover: autoFixComplianceText(s.voiceover, rules, { platform }),
-        onScreenText: autoFixComplianceText(s.onScreenText, rules, { platform }),
+        voiceover: autoFixComplianceText(s.voiceover, rules, compOpts),
+        onScreenText: autoFixComplianceText(s.onScreenText, rules, compOpts),
       })),
       publishCopy: {
         ...project.publishCopy,
-        title: autoFixComplianceText(project.publishCopy?.title || '', rules, { platform }),
-        cta: autoFixComplianceText(project.publishCopy?.cta || '', rules, { platform }),
+        title: autoFixComplianceText(project.publishCopy?.title || '', rules, compOpts),
+        cta: autoFixComplianceText(project.publishCopy?.cta || '', rules, compOpts),
       },
     };
     const paced = applyPacing(next.shots);
@@ -708,6 +719,42 @@ export function createScriptHandlers({
     return saved;
   }
 
+  async function addShot(projectId, shotInput = {}) {
+    const project = await store.getProject(projectId);
+    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
+    const currentShots = Array.isArray(project.shots) ? project.shots : [];
+    if (currentShots.length >= 8) {
+      throw Object.assign(new Error('单个项目最多支持 8 个分镜'), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
+    const seconds = Math.max(1, Math.min(15, Math.round(Number(shotInput.seconds) || 4)));
+    const idx = currentShots.length;
+    const newShot = normalizeShot({
+      id: `shot_${Date.now().toString(36)}_${randomUUID().slice(0, 4)}`,
+      role: String(shotInput.role ?? '').trim() || `新增分镜 ${idx + 1}`,
+      seconds,
+      visualCn: String(shotInput.visualCn ?? '').trim() || `特写展示${project.productName || '商品'}核心使用细节`,
+      cameraHint: String(shotInput.cameraHint ?? '').trim() || '中近景稳定推进',
+      voiceover: String(shotInput.voiceover ?? '').trim() || `再看下${project.productName || '这款好物'}的细节表现，真的超省心！`,
+      onScreenText: String(shotInput.onScreenText ?? '').trim() || '细节实拍',
+    }, idx);
+    const nextShots = [...currentShots, newShot];
+    return updateScript(projectId, { shots: nextShots });
+  }
+
+  async function removeShot(projectId, shotId) {
+    const project = await store.getProject(projectId);
+    if (!project) throw Object.assign(new Error('项目不存在'), { code: 'NOT_FOUND', status: 404 });
+    const currentShots = Array.isArray(project.shots) ? project.shots : [];
+    if (currentShots.length <= 1) {
+      throw Object.assign(new Error('至少保留 1 个分镜，无法继续删除'), { code: 'INVALID_ARGUMENTS', status: 400 });
+    }
+    const nextShots = currentShots.filter((s) => s.id !== shotId);
+    if (nextShots.length === currentShots.length) {
+      throw Object.assign(new Error(`分镜 ${shotId} 不存在`), { code: 'NOT_FOUND', status: 404 });
+    }
+    return updateScript(projectId, { shots: nextShots });
+  }
+
   return {
     createProject,
     analyzeProduct,
@@ -716,5 +763,7 @@ export function createScriptHandlers({
     generateScript,
     updateScript,
     fixProjectCompliance,
+    addShot,
+    removeShot,
   };
 }

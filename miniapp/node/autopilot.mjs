@@ -162,6 +162,8 @@ export async function runAutopilotCampaign({ pipeline, store, input = {} } = {})
         targetAudience,
         targetPlatform,
         ratio,
+        campaignId,
+        campaignName: `${productName} 营销战役`,
         ...(productionMode ? { productionMode } : {}),
         ...(duration ? { duration } : {}),
       });
