@@ -70,7 +70,6 @@ test('v2.7: /studio serves native ESM ./js/main.js and all registered /js/*.js m
     assert.match(html, /type="module"\s+src="\.\/js\/main\.js\?v=[0-9a-f]+"/);
 
     const expectedJsRoutes = [
-      
       '/js/main.js',
       '/js/state.js',
       '/js/api.js',

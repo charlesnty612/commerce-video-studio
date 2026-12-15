@@ -11,8 +11,10 @@ import { join } from 'node:path';
 
 export const TIER_CREDIT_COST = Object.freeze({
   token_plan: 1,
+  fast_h3_max: 2,
   fast_hd: 2,
   flagship_h3: 5,
+  real_cut: 0,
   real_only: 0,
 });
 

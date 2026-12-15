@@ -80,8 +80,21 @@ test('v3.2 unit: viral DNA extraction, zero-dep WAV SFX synthesis, safe-zone ASS
   });
   assert.ok(ass.includes('PingFang SC'));
 
-  // 4. Credit estimation
+  // Verify asymmetric MarginL/MarginR for Douyin safe-zone and karaokeHighlight=false
+  assert.ok(ass.includes(',48,136,240,1'), 'Douyin safe-zone must apply asymmetric MarginL=48 and MarginR=136');
+  const assNoKaraoke = generateAssDocument({
+    project: { productName: '防晒衣', shots: [{ seconds: 4, voiceover: '限时¥99冰丝防晒衣', onScreenText: '限时¥99' }] },
+    postProduction: { ...pp, karaokeHighlight: false },
+    cues: [{ start: 0, end: 3, text: '限时¥99冰丝防晒衣' }],
+    width: 720,
+    height: 1280,
+  });
+  assert.ok(!assNoKaraoke.includes('{\\c&H'), 'karaokeHighlight=false must not inject inline keyword color tags');
+
+  // 4. Credit estimation (canonical tiers + aliases)
   assert.equal(estimateEventCredits({ type: 'video_gen', tier: 'flagship_h3', shotCount: 2 }), 10);
+  assert.equal(estimateEventCredits({ type: 'video_gen', tier: 'fast_h3_max', shotCount: 2 }), 4);
+  assert.equal(estimateEventCredits({ type: 'video_gen', tier: 'real_cut', shotCount: 3 }), 0);
   assert.equal(estimateEventCredits({ type: 'local_render', tier: 'flagship_h3' }), 0);
 });
 

@@ -55,7 +55,11 @@ test('v3.3 unit: sharded store migration from legacy projects.json & Webhook for
     );
     const store = createStore(dir);
     assert.equal(store.getStorageInfo().mode, 'sharded_json');
-    const migrated = await store.getProject('legacy_p1');
+    const [migrated, concurrentList] = await Promise.all([
+      store.getProject('legacy_p1'),
+      store.listProjects(),
+    ]);
+    assert.equal(concurrentList.length, 1);
     assert.equal(migrated?.title, '旧版迁移项目');
     assert.equal(existsSync(join(dir, 'projects-index.json')), true);
     assert.equal(existsSync(join(dir, 'projects', 'legacy_p1.json')), true);
@@ -169,6 +173,28 @@ test('v3.3 E2E: scheduler queue execution, retry backoff, cancel, webhook test A
     const parsed = JSON.parse(mcpCancel.data.result.content[0].text);
     assert.equal(parsed.ok, true);
     assert.equal(parsed.schedule.status, 'cancelled');
+
+    // 4. MCP #32 test_webhook action
+    const mcpWh = await httpJson(base, MCP_PATH, {
+      method: 'POST',
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 33,
+        method: 'tools/call',
+        params: {
+          name: 'commerce_schedule_and_notify',
+          arguments: {
+            action: 'test_webhook',
+            title: 'MCP 测试',
+            webhook: { url: 'https://open.feishu.cn/open-apis/bot/v2/hook/demo', channel: 'feishu', dryRun: true },
+          },
+        },
+      }),
+    });
+    assert.equal(mcpWh.status, 200);
+    const parsedWh = JSON.parse(mcpWh.data.result.content[0].text);
+    assert.equal(parsedWh.ok, true);
+    assert.equal(parsedWh.dryRun, true);
   } finally {
     await app.dispose();
     await rm(dataDir, { recursive: true, force: true });

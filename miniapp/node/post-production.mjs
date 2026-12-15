@@ -455,7 +455,8 @@ export function generateAssDocument({
   // v3.2 平台安全区预设（避让抖音/小红书/视频号右侧互动按钮与底部文案）
   const sz = SAFE_ZONE_PRESETS[cfg.safeZonePreset] || SAFE_ZONE_PRESETS.douyin;
   const marginV = isPortrait ? Math.round(height * (sz.marginV / 1280)) : Math.round(height * 0.1);
-  const sideMargin = isPortrait ? Math.round(width * (sz.marginR / 720)) : Math.round(width * 0.07);
+  const marginL = isPortrait ? Math.round(width * (sz.marginL / 720)) : Math.round(width * 0.07);
+  const marginR = isPortrait ? Math.round(width * (sz.marginR / 720)) : Math.round(width * 0.07);
   const topMargin = isPortrait ? Math.round(height * 0.085) : Math.round(height * 0.055);
 
   const header = [
@@ -468,9 +469,9 @@ export function generateAssDocument({
     '',
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-    `Style: Subtitle,${resolvedFont},${subFontSize},${styleDef.primaryColour},&H000000FF,${styleDef.outlineColour},${styleDef.backColour},${styleDef.bold},0,0,0,100,100,1,0,${styleDef.borderStyle},${styleDef.outline},${styleDef.shadow},2,${sideMargin},${sideMargin},${marginV},1`,
-    `Style: Badge,${resolvedFont},${badgeFontSize},&H00FFFFFF,&H000000FF,&H26181818,&H26181818,-1,0,0,0,100,100,1,0,3,10,0,7,${sideMargin},${sideMargin},${topMargin},1`,
-    `Style: Price,${resolvedFont},${priceFontSize},&H00FFFFFF,&H000000FF,&H182E3BFF,&H182E3BFF,-1,0,0,0,100,100,1,0,3,11,0,9,${sideMargin},${sideMargin},${topMargin},1`,
+    `Style: Subtitle,${resolvedFont},${subFontSize},${styleDef.primaryColour},&H000000FF,${styleDef.outlineColour},${styleDef.backColour},${styleDef.bold},0,0,0,100,100,1,0,${styleDef.borderStyle},${styleDef.outline},${styleDef.shadow},2,${marginL},${marginR},${marginV},1`,
+    `Style: Badge,${resolvedFont},${badgeFontSize},&H00FFFFFF,&H000000FF,&H26181818,&H26181818,-1,0,0,0,100,100,1,0,3,10,0,7,${marginL},${marginR},${topMargin},1`,
+    `Style: Price,${resolvedFont},${priceFontSize},&H00FFFFFF,&H000000FF,&H182E3BFF,&H182E3BFF,-1,0,0,0,100,100,1,0,3,11,0,9,${marginL},${marginR},${topMargin},1`,
     '',
     '[Events]',
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
@@ -494,7 +495,7 @@ export function generateAssDocument({
     const animTag = styleDef.popAnimation ? '{\\fscx108\\fscy108\\t(0,110,\\fscx100\\fscy100)}' : '';
     for (const cue of cues) {
       if (!cue?.text) continue;
-      const styled = highlightAssKeywords(cue.text, highlights.keywords, styleDef.highlightColour, styleDef.primaryColour);
+      const styled = cfg.karaokeHighlight ? highlightAssKeywords(cue.text, highlights.keywords, styleDef.highlightColour, styleDef.primaryColour) : escapeAssText(cue.text);
       events.push(
         `Dialogue: 1,${formatAssTime(cue.start)},${formatAssTime(cue.end)},Subtitle,,0,0,0,,${animTag}${styled}`,
       );
@@ -519,7 +520,7 @@ export function generateCoverCardAss({
   targetLang = '',
 } = {}) {
   const cfg = normalizePostProduction(postProduction);
-  const resolvedFont = fontName || detectFontForLocale(targetLang).name || 'Sans';
+  const resolvedFont = fontName || (cfg.subtitleFont && cfg.subtitleFont !== 'auto' ? cfg.subtitleFont : '') || detectFontForLocale(targetLang).name || 'Sans';
   const highlights = extractCommerceHighlights(project);
 
   const selectedHook = Array.isArray(project.hooks)

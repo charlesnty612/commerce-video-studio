@@ -50,6 +50,7 @@ export function createStore(dataDir) {
 
   let writeLock = Promise.resolve();
   let migrated = false;
+  let migrationPromise = null;
 
   function serialized(fn) {
     const next = writeLock.then(fn, fn);
@@ -64,23 +65,30 @@ export function createStore(dataDir) {
 
   async function ensureShardedProjectsMigrated() {
     if (migrated) return;
-    const existingIndex = await safeReadJson(projectsIndexPath, null);
-    if (Array.isArray(existingIndex)) {
-      migrated = true;
-      return;
+    if (!migrationPromise) {
+      migrationPromise = (async () => {
+        const existingIndex = await safeReadJson(projectsIndexPath, null);
+        if (Array.isArray(existingIndex)) {
+          migrated = true;
+          return;
+        }
+        const legacyList = await safeReadJson(legacyProjectsPath, null);
+        if (Array.isArray(legacyList) && legacyList.length) {
+          await ensureDir();
+          const index = [];
+          for (const proj of legacyList) {
+            if (!proj?.id) continue;
+            await atomicWriteJson(join(projectsDir, safeProjectFilename(proj.id)), proj);
+            index.push(toIndexEntry(proj));
+          }
+          await atomicWriteJson(projectsIndexPath, index);
+        }
+        migrated = true;
+      })().finally(() => {
+        migrationPromise = null;
+      });
     }
-    const legacyList = await safeReadJson(legacyProjectsPath, null);
-    if (Array.isArray(legacyList) && legacyList.length) {
-      await ensureDir();
-      const index = [];
-      for (const proj of legacyList) {
-        if (!proj?.id) continue;
-        await atomicWriteJson(join(projectsDir, safeProjectFilename(proj.id)), proj);
-        index.push(toIndexEntry(proj));
-      }
-      await atomicWriteJson(projectsIndexPath, index);
-    }
-    migrated = true;
+    await migrationPromise;
   }
 
   async function readProjectIndex() {

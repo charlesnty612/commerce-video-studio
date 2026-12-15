@@ -111,6 +111,20 @@ test('v3.1 E2E: Autopilot campaign grouping, project search/filter/clone/bulk-de
     assert.equal(compUpd.data.project.compliance.passed, false);
     assert.ok(compUpd.data.project.compliance.hits.some((h) => h.word === '冰丝'));
 
+    // MCP commerce_check_compliance must also honor project-level custom blocklist
+    const mcpComp = await httpJson(base, MCP_PATH, {
+      method: 'POST',
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 19,
+        method: 'tools/call',
+        params: { name: 'commerce_check_compliance', arguments: { projectId: firstProjId } },
+      }),
+    });
+    const mcpCompData = JSON.parse(mcpComp.data.result.content[0].text);
+    assert.equal(mcpCompData.passed, false);
+    assert.ok(mcpCompData.hits.some((h) => h.word === '冰丝'));
+
     // 5. Project clone & bulk delete
     const cloneRes = await httpJson(base, `/api/projects/${firstProjId}/clone`, {
       method: 'POST',
