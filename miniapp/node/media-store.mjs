@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { createReadStream, createWriteStream } from 'node:fs';
+import { once } from 'node:events';
 import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
 
@@ -151,20 +152,102 @@ export function createMediaStore(dataDir) {
     return saveBuffer(data, { filename: filename || localPath, kind, projectId });
   }
 
-  async function saveFromUrl(remoteUrl, { kind = 'video', projectId = '' } = {}) {
+  const DEFAULT_MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024;
+
+  function isAllowedMediaContentType(rawContentType) {
+    const mime = String(rawContentType || '').split(';')[0].trim().toLowerCase();
+    if (!mime) return true;
+    if (mime.startsWith('image/') || mime.startsWith('video/') || mime.startsWith('audio/')) return true;
+    return mime === 'application/octet-stream' || mime === 'binary/octet-stream';
+  }
+
+  async function saveFromUrl(remoteUrl, { kind = 'video', projectId = '', maxBytes = DEFAULT_MAX_DOWNLOAD_BYTES } = {}) {
+    const limit = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0 ? Number(maxBytes) : DEFAULT_MAX_DOWNLOAD_BYTES;
     const res = await fetch(remoteUrl, { signal: AbortSignal.timeout(120_000) });
     if (!res.ok) {
       throw new Error(`下载媒体文件失败：HTTP ${res.status}`);
     }
-    const arrayBuf = await res.arrayBuffer();
     const contentType = res.headers.get('content-type') || '';
+    const normalizedMime = contentType ? contentType.split(';')[0].trim().toLowerCase() : '';
+    if (!isAllowedMediaContentType(normalizedMime)) {
+      throw Object.assign(new Error(`不支持的远端媒体类型：${normalizedMime}`), {
+        code: 'INVALID_MEDIA_TYPE',
+        status: 415,
+      });
+    }
+    const rawLen = res.headers.get('content-length');
+    if (rawLen !== null && rawLen !== '') {
+      const declaredBytes = Number(rawLen);
+      if (Number.isFinite(declaredBytes) && declaredBytes > limit) {
+        throw Object.assign(new Error(`远端媒体文件过大（${declaredBytes} 字节，上限 ${limit} 字节）`), {
+          code: 'PAYLOAD_TOO_LARGE',
+          status: 413,
+        });
+      }
+    }
+    if (!res.body) {
+      throw new Error('下载媒体文件失败：响应体为空');
+    }
+
+    await ensureDir();
     const urlPath = new URL(remoteUrl, 'http://localhost').pathname;
-    return saveBuffer(Buffer.from(arrayBuf), {
-      filename: urlPath,
-      kind,
-      projectId,
-      mimeType: contentType ? contentType.split(';')[0].trim() : '',
-    });
+    const ext = safeExt(urlPath, kind);
+    const id = `m_${Date.now().toString(36)}_${randomUUID().slice(0, 8)}`;
+    const storedName = `${id}${ext}`;
+    const filePath = join(mediaDir, storedName);
+    inFlightStoredNames.add(storedName);
+    let writeStream = null;
+    let writtenBytes = 0;
+    try {
+      writeStream = createWriteStream(filePath);
+      const streamError = new Promise((_, reject) => {
+        writeStream.once('error', reject);
+      });
+      for await (const chunk of res.body) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        writtenBytes += buf.length;
+        if (writtenBytes > limit) {
+          throw Object.assign(new Error(`远端媒体文件超过大小限制（上限 ${limit} 字节）`), {
+            code: 'PAYLOAD_TOO_LARGE',
+            status: 413,
+          });
+        }
+        if (!writeStream.write(buf)) {
+          await Promise.race([once(writeStream, 'drain'), streamError]);
+        }
+      }
+      writeStream.end();
+      await Promise.race([once(writeStream, 'finish'), streamError]);
+      if (writtenBytes <= 0) {
+        throw new Error('下载媒体文件失败：内容为空（0 字节）');
+      }
+      const info = await stat(filePath);
+      const resolvedMime = normalizedMime || mimeFromExt(ext);
+      const meta = {
+        id,
+        kind,
+        projectId,
+        filename: urlPath || storedName,
+        storedName,
+        mimeType: resolvedMime,
+        bytes: info.size,
+        url: `/api/media/${id}`,
+        createdAt: new Date().toISOString(),
+      };
+      await mutateIndex((idx) => {
+        idx[id] = meta;
+      });
+      return { ...meta, filePath };
+    } catch (err) {
+      if (writeStream) {
+        if (!writeStream.destroyed) writeStream.destroy();
+        if (!writeStream.closed) await once(writeStream, 'close').catch(() => {});
+      }
+      await unlink(filePath).catch(() => {});
+      throw err;
+    } finally {
+      inFlightStoredNames.delete(storedName);
+    }
   }
 
   async function getMeta(id) {

@@ -167,7 +167,6 @@ export function createScheduler({ dataDir, pipeline, batchManager, emit, tickInt
       }
       if (stopped) return;
       timer = setTimeout(tick, BATCH_POLL_MS);
-      timer.unref?.();
     };
     void tick();
     return {

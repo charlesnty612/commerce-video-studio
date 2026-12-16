@@ -50,13 +50,39 @@ function parseCreditPrice(value) {
   return num;
 }
 
+const RETRYABLE_FS_CODES = ['EPERM', 'EBUSY', 'EACCES'];
+
+async function waitForFsRetry(err, attempt) {
+  if (attempt >= 5 || !RETRYABLE_FS_CODES.includes(err?.code)) return false;
+  await new Promise((resolve) => { setTimeout(resolve, 20 * (attempt + 1)); });
+  return true;
+}
+
+async function readTextFile(filePath, readFileFn = readFile) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await readFileFn(filePath, 'utf8');
+    } catch (err) {
+      if (err?.code === 'ENOENT') return null;
+      if (!(await waitForFsRetry(err, attempt))) throw err;
+    }
+  }
+}
+
 async function atomicWriteJson(filePath, data) {
   const tmp = `${filePath}.${randomUUID().slice(0, 8)}.tmp`;
   await writeFile(tmp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-  await rename(tmp, filePath);
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rename(tmp, filePath);
+      return;
+    } catch (err) {
+      if (!(await waitForFsRetry(err, attempt))) throw err;
+    }
+  }
 }
 
-export function createLedger(dataDir, { creditPriceCny = DEFAULT_CREDIT_PRICE_CNY } = {}) {
+export function createLedger(dataDir, { creditPriceCny = DEFAULT_CREDIT_PRICE_CNY, readFileImpl = readFile } = {}) {
   const configuredPrice = parseCreditPrice(creditPriceCny);
   const ledgerPath = join(dataDir, 'ledger.json');
   let writeLock = Promise.resolve();
@@ -69,27 +95,33 @@ export function createLedger(dataDir, { creditPriceCny = DEFAULT_CREDIT_PRICE_CN
 
   /** 兼容读取旧版数组格式与新版本对象格式（含截断计数）。 */
   async function readLedgerState() {
+    const raw = await readTextFile(ledgerPath, readFileImpl);
+    if (raw === null) return { entries: [], truncatedCount: 0 };
+
+    let parsed;
     try {
-      const raw = await readFile(ledgerPath, 'utf8');
-      const parsed = JSON.parse(raw);
-      let rawEntries = [];
-      let baseTruncated = 0;
-      if (Array.isArray(parsed)) {
-        rawEntries = parsed;
-      } else if (parsed && Array.isArray(parsed.entries)) {
-        rawEntries = parsed.entries;
-        const truncated = Number(parsed.truncatedCount);
-        baseTruncated = Number.isFinite(truncated) && truncated > 0 ? Math.floor(truncated) : 0;
-      }
-      const overflow = Math.max(0, rawEntries.length - MAX_LEDGER_ENTRIES);
-      return {
-        entries: overflow > 0 ? rawEntries.slice(0, MAX_LEDGER_ENTRIES) : rawEntries,
-        truncatedCount: baseTruncated + overflow,
-      };
-    } catch {
-      // 账本不存在或损坏时按空账本处理
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      const orphanPath = join(dataDir, `ledger.orphan.${Date.now()}.json`);
+      await rename(ledgerPath, orphanPath).catch(() => {});
+      console.warn(`[ledger] 账本文件损坏，已归档至 ${orphanPath}: ${err?.message || err}`);
+      return { entries: [], truncatedCount: 0 };
     }
-    return { entries: [], truncatedCount: 0 };
+
+    let rawEntries = [];
+    let baseTruncated = 0;
+    if (Array.isArray(parsed)) {
+      rawEntries = parsed;
+    } else if (parsed && Array.isArray(parsed.entries)) {
+      rawEntries = parsed.entries;
+      const truncated = Number(parsed.truncatedCount);
+      baseTruncated = Number.isFinite(truncated) && truncated > 0 ? Math.floor(truncated) : 0;
+    }
+    const overflow = Math.max(0, rawEntries.length - MAX_LEDGER_ENTRIES);
+    return {
+      entries: overflow > 0 ? rawEntries.slice(0, MAX_LEDGER_ENTRIES) : rawEntries,
+      truncatedCount: baseTruncated + overflow,
+    };
   }
 
   /** 写入账本并保留最近 MAX_LEDGER_ENTRIES 条，累计被丢弃的历史条数。 */

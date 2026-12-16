@@ -70,7 +70,6 @@ export function createBatchManager({ store, pipeline, emit }) {
         resolve();
       };
       timer = setTimeout(finish, ms);
-      timer.unref?.();
       activeTimers.add(timer);
       activeWaiters.add(finish);
     });
