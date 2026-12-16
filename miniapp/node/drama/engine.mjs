@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import {
   DRAMA_VOICE_PRESETS,
   buildDramaProjectDraft,
@@ -19,6 +19,13 @@ import {
 } from './cast-bible.mjs';
 import { SFX_PRESETS, writeSfxWavFile } from '../audio-fx.mjs';
 import { generateDramaAssDocument } from '../post-production.mjs';
+
+function unwrapMediaResult(result) {
+  if (!result || typeof result !== 'object') return null;
+  if (result.media && typeof result.media === 'object') return result.media;
+  if (result.id || result.url || result.filePath) return result;
+  return null;
+}
 
 /**
  * v3.4 短剧带货编排引擎：
@@ -44,7 +51,9 @@ export function createDramaEngine({
     const project = await store.getProject(projectId);
     if (!project) {
       const err = new Error('未找到对应的短剧项目');
+      err.status = 404;
       err.statusCode = 404;
+      err.code = 'NOT_FOUND';
       throw err;
     }
     return project;
@@ -57,8 +66,14 @@ export function createDramaEngine({
     if (record.remoteUrl) return record.remoteUrl;
     if (providerUploader && record.filePath) {
       try {
-        const uploaded = await providerUploader.ensurePublicUrl(record);
-        if (uploaded) return uploaded;
+        if (typeof providerUploader.upload === 'function') {
+          const uploaded = await providerUploader.upload(record.filePath);
+          const url = typeof uploaded === 'string' ? uploaded : uploaded?.url;
+          if (url) return url;
+        } else if (typeof providerUploader.ensurePublicUrl === 'function') {
+          const uploaded = await providerUploader.ensurePublicUrl(record);
+          if (uploaded) return uploaded;
+        }
       } catch {
         // 离线或无上传器时回退本地 URL
       }
@@ -159,10 +174,11 @@ export function createDramaEngine({
         resolution: '2K',
         projectId,
       });
-      if (img?.media) {
-        config.scene.anchorMediaId = img.media.id;
-        config.scene.anchorUrl = img.media.remoteUrl || img.media.url || '';
-        generated.push({ kind: 'scene', media: img.media });
+      const media = unwrapMediaResult(img);
+      if (media?.id) {
+        config.scene.anchorMediaId = media.id;
+        config.scene.anchorUrl = media.remoteUrl || media.providerUrl || media.url || '';
+        generated.push({ kind: 'scene', media });
       }
     }
 
@@ -179,10 +195,11 @@ export function createDramaEngine({
           referenceImageUrls: refUrls,
           projectId,
         });
-        if (img?.media) {
-          member.avatarMediaId = img.media.id;
-          member.avatarUrl = img.media.remoteUrl || img.media.url || '';
-          generated.push({ kind: 'cast', castId: member.id, media: img.media });
+        const media = unwrapMediaResult(img);
+        if (media?.id) {
+          member.avatarMediaId = media.id;
+          member.avatarUrl = media.remoteUrl || media.providerUrl || media.url || '';
+          generated.push({ kind: 'cast', castId: member.id, media });
         }
       }
     }
@@ -205,7 +222,9 @@ export function createDramaEngine({
     const idx = Number(segmentIndex);
     if (!Number.isInteger(idx) || idx < 0 || idx >= config.segments.length) {
       const err = new Error(`无效的短剧分段序号：${segmentIndex}`);
+      err.status = 400;
       err.statusCode = 400;
+      err.code = 'INVALID_ARGUMENTS';
       throw err;
     }
 
@@ -277,8 +296,10 @@ export function createDramaEngine({
       stageLabel: `正在拍摄第 ${idx + 1}/${config.segments.length} 段（${seg.title}）`,
     });
 
-    // 3. 调用 MiniMax H3 生成视频
+    // 3. 显式调用 MiniMax-H3 生成视频（确保支持 8–15s 时长与 Collection/FL2VA 参考参数）
+    const targetModel = routing.model || 'MiniMax-H3';
     const submitResult = await matrixClient?.submitVideo?.({
+      model: targetModel,
       tier: project.tier || 'token_plan',
       prompt,
       duration: seg.durationSec,
@@ -292,16 +313,20 @@ export function createDramaEngine({
       projectId,
     });
 
-    let media = submitResult?.media || null;
+    let media = unwrapMediaResult(submitResult);
     if (!media && submitResult?.taskId && matrixClient?.queryVideo) {
       const polled = await matrixClient.queryVideo({
         taskId: submitResult.taskId,
-        model: submitResult.model,
+        model: submitResult.model || targetModel,
         projectId,
       });
-      media = polled?.media || null;
+      media = unwrapMediaResult(polled);
     }
 
+    if (submitResult?.taskId) {
+      seg.taskId = submitResult.taskId;
+      seg.model = submitResult.model || targetModel;
+    }
     seg.status = media ? 'done' : (submitResult?.taskId ? 'polling' : 'failed');
     if (media) {
       seg.videoMedia = { id: media.id, url: media.url, filename: media.filename };
@@ -337,7 +362,9 @@ export function createDramaEngine({
     }
     if (!readySegments.length) {
       const err = new Error('尚无已生成的分段视频，请先拍摄短剧分段');
+      err.status = 400;
       err.statusCode = 400;
+      err.code = 'INVALID_ARGUMENTS';
       throw err;
     }
 
@@ -370,8 +397,9 @@ export function createDramaEngine({
               emotion: line.emotion || speaker?.emotionDefault || 'neutral',
               projectId,
             });
-            const rec = tts?.media?.id ? await mediaStore.getMeta(tts.media.id) : null;
-            audioPath = rec?.filePath || '';
+            const ttsMedia = unwrapMediaResult(tts);
+            const rec = ttsMedia?.id ? await mediaStore.getMeta(ttsMedia.id) : null;
+            audioPath = rec?.filePath || ttsMedia?.filePath || '';
           } catch {
             audioPath = '';
           }
@@ -401,16 +429,28 @@ export function createDramaEngine({
       }
 
       const clipPaths = readySegments.map((s) => s._filePath);
+      const shotDurations = readySegments.map((s) => s.durationSec);
+      const assPath = join(tmp, `drama-${projectId}.ass`);
+      await writeFile(assPath, assText, 'utf8');
+
+      const validVoices = voiceTracks.filter((v) => v.audioPath);
+      const primaryVoicePath = validVoices[0]?.audioPath || null;
+      const sfxEvents = [
+        ...validVoices.slice(1).map((v) => ({ path: v.audioPath, atSec: v.startSec, gain: 1.0 })),
+        ...sfxFiles.map((s) => ({ path: s.filePath, atSec: s.startSec, gain: 0.9 })),
+      ];
+
       const outPath = join(tmp, `drama-${projectId}.mp4`);
       let finalMedia = null;
 
       if (ffmpeg?.assembleMultiShotVideo) {
         await ffmpeg.assembleMultiShotVideo({
-          clips: clipPaths,
+          clipPaths,
+          voicePath: primaryVoicePath,
           outputPath: outPath,
-          assContent: assText,
-          voiceTracks: voiceTracks.filter((v) => v.audioPath),
-          sfxFiles,
+          assPath,
+          shotDurations,
+          sfx: sfxEvents,
           ratio: project.ratio || '9:16',
         });
         const saved = await mediaStore.saveBuffer(await readFile(outPath), {

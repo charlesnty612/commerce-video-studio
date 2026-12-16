@@ -27,6 +27,7 @@ import { createFfmpeg } from '../miniapp/node/ffmpeg.mjs';
 import { createStore } from '../miniapp/node/store.mjs';
 import { createMediaStore } from '../miniapp/node/media-store.mjs';
 import { MCP_TOOLS, handleMcpRequest } from '../miniapp/node/mcp.mjs';
+import { createAssetHandlers } from '../miniapp/node/pipeline/assets.mjs';
 
 test('v3.4 drama templates: 5 beginner templates, 8+12+10s plan, pacing traffic light & 1-click trim', () => {
   const list = listDramaTemplates();
@@ -282,6 +283,110 @@ test('v3.4 drama engine E2E: create, anchors, H3 segment chaining, hook remix & 
     const payload = JSON.parse(parsed.result.content[0].text);
     assert.equal(payload.ok, true);
     assert.equal(payload.project.productName, '恒温调奶器');
+
+    ffmpeg.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('v3.4 self-audit regressions: MiniMax-H3 model, direct media unwrap, upload(), real FFmpeg assemble, HTTP status & GC protection', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'cvs-v34-reg-'));
+  try {
+    const store = await createStore(dir);
+    const mediaStore = await createMediaStore(dir);
+    const fakeClipPath = join(dir, 'clip.mp4');
+    execFileSync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'color=c=0x1e293b:s=360x640:r=24:d=1.0',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', fakeClipPath,
+    ], { stdio: 'ignore' });
+
+    const submitted = [];
+    const realLikeMatrix = {
+      // 模拟真实 matrix-client.mjs：直接返回保存后的 media 对象而非 { media }
+      async generateImage({ projectId }) {
+        const saved = await mediaStore.saveBuffer(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), {
+          filename: 'direct-anchor.png',
+          kind: 'image',
+          mimeType: 'image/png',
+          projectId,
+        });
+        return { ...saved, providerUrl: `https://cdn.real/${saved.id}.png` };
+      },
+      async submitVideo(args) {
+        submitted.push(args);
+        const saved = await mediaStore.saveBuffer(await readFile(fakeClipPath), {
+          filename: `seg-${submitted.length}.mp4`,
+          kind: 'video',
+          mimeType: 'video/mp4',
+          projectId: args.projectId,
+        });
+        return { taskId: `task_${submitted.length}`, model: args.model, media: saved };
+      },
+    };
+
+    const uploadCalls = [];
+    const ffmpeg = createFfmpeg({});
+    const dramaEngine = createDramaEngine({
+      store,
+      mediaStore,
+      matrixClient: realLikeMatrix,
+      ffmpeg,
+      providerUploader: {
+        async upload(filePath) {
+          uploadCalls.push(filePath);
+          return { url: `https://cdn.real/up/${uploadCalls.length}` };
+        },
+      },
+    });
+
+    // 1. 404 / 400 错误应携带 server.mjs 识别的 err.status 与 err.code
+    await assert.rejects(
+      () => dramaEngine.generateDramaSegment('prj_missing', 0),
+      (err) => err.status === 404 && err.code === 'NOT_FOUND',
+    );
+
+    const proj = await dramaEngine.createDramaProject({
+      templateId: 'bestie_twist',
+      productName: '胶原素颜霜',
+    });
+    await assert.rejects(
+      () => dramaEngine.generateDramaSegment(proj.id, 99),
+      (err) => err.status === 400 && err.code === 'INVALID_ARGUMENTS',
+    );
+
+    // 2. 定妆照生成（直出 media）+ 分段拍摄（必须显式传 MiniMax-H3 且通过 upload() 上传尾帧）
+    const anchors = await dramaEngine.generateDramaAnchors(proj.id, { target: 'all' });
+    assert.equal(anchors.generated.length, 3);
+
+    await dramaEngine.generateDramaSegment(proj.id, 0);
+    await dramaEngine.generateDramaSegment(proj.id, 1);
+    assert.equal(submitted[0].model, 'MiniMax-H3');
+    assert.equal(submitted[1].model, 'MiniMax-H3');
+    assert.ok(uploadCalls.length >= 1, '应调用真实 providerUploader.upload(filePath)');
+
+    // 3. 真实 FFmpeg assembleDramaFinal 端到端合成（clipPaths / assPath / sfx 契约一致）
+    const assembled = await dramaEngine.assembleDramaFinal(proj.id);
+    assert.equal(assembled.project.status, 'done');
+    assert.ok(assembled.project.outputVideo?.id, '应输出真实合成后的短剧 MP4');
+    const outMeta = await mediaStore.getMeta(assembled.project.outputVideo.id);
+    const outStat = await stat(outMeta.filePath);
+    assert.ok(outStat.size > 1000);
+
+    // 4. 媒体回收保护必须覆盖短剧场景锚点、演员定妆照、分段视频与尾帧
+    const assetHandlers = createAssetHandlers({
+      store,
+      mediaStore,
+      loadScenes: async () => [],
+      updateScript: async () => {},
+      emit: () => {},
+    });
+    const protectedIds = await assetHandlers.collectProtectedMediaIds();
+    const latest = await store.getProject(proj.id);
+    assert.ok(protectedIds.has(latest.dramaConfig.scene.anchorMediaId));
+    assert.ok(protectedIds.has(latest.dramaConfig.cast[0].avatarMediaId));
+    assert.ok(protectedIds.has(latest.dramaConfig.segments[0].videoMedia.id));
+    assert.ok(protectedIds.has(latest.dramaConfig.segments[0].lastFrameMedia.id));
 
     ffmpeg.dispose();
   } finally {
