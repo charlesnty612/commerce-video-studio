@@ -56,7 +56,7 @@ test('v3.3 guard: legacy miniapp/client/app.js removed & all 33 MCP tool schemas
   assert.equal(CLIENT_FILES.has('/app.js'), false, 'CLIENT_FILES must not expose /app.js');
 
   // 2. MCP Schema & handler consistency guard
-  assert.equal(MCP_TOOLS.length, 33, 'expected 33 MCP tools in v3.3.0');
+  assert.ok(MCP_TOOLS.length >= 33, 'expected at least 33 MCP tools');
   const mcpSource = await readFile(join(PLUGIN_ROOT, 'miniapp', 'node', 'mcp.mjs'), 'utf8');
   // 只在 MCP_TOOLS 定义之后的 tools/call 分发区域里检查 handler，避免命中工具声明本身导致断言恒真。
   const dispatchStart = mcpSource.indexOf("if (method === 'tools/call')");

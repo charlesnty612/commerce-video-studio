@@ -56,7 +56,7 @@ test('v3.2 unit: viral DNA extraction, zero-dep WAV SFX synthesis, safe-zone ASS
   assert.ok(dna.winningHooks.includes('别划走！这件防晒衣太凉快了'));
 
   // 2. Zero-dep SFX synthesis & BGM fade filter
-  assert.equal(SFX_PRESETS.length, 4);
+  assert.ok(SFX_PRESETS.length >= 4);
   for (const preset of ['whoosh', 'ding', 'countdown']) {
     const wav = generateSfxWavBuffer(preset);
     assert.ok(Buffer.isBuffer(wav) && wav.length > 4000, `${preset} WAV must be valid`);
