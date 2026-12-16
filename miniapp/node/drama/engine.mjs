@@ -27,9 +27,31 @@ function unwrapMediaResult(result) {
   return null;
 }
 
+function httpError(message, status, code) {
+  const err = new Error(message);
+  err.status = status;
+  err.statusCode = status;
+  err.code = code;
+  return err;
+}
+
+/** 只有公网 http(s) URL 才能喂给云端 provider，本地 /api/media/ 路径不行。 */
+function isPublicHttpUrl(url) {
+  return /^https?:\/\//i.test(String(url || '').trim());
+}
+
+function dialogueSignature(seg) {
+  return JSON.stringify((seg?.dialogue || []).map((d) => [d.speakerId, d.type, d.text]));
+}
+
 /**
  * v3.4 短剧带货编排引擎：
  * 串联 模板建剧 → 演员定妆/场景锚定 → H3 分段生成与尾帧接力 → 多音色对白 + J-Cut 混音 + 分角色字幕 → 单段重拍与开头裂变。
+ *
+ * 契约要点（与真实 matrix-client / provider-upload 对齐）：
+ * - submitVideo 只返回 { taskId, model }，必须轮询 queryVideo 到 done/failed；
+ * - generateImage 返回本地 media（url=/api/media/<id>），喂云端前必须经 uploader 转公网 URL；
+ * - assembleMultiShotVideo 的 voicePath 是整轨人声，逐句 TTS 只能走 sfx 事件混音。
  */
 export function createDramaEngine({
   store,
@@ -38,47 +60,149 @@ export function createDramaEngine({
   ffmpeg,
   providerUploader,
   emit = () => {},
+  // 轮询参数可注入以便测试；默认与现有 jobs 轮询同量级（10s 间隔、单段 15 分钟上限）
+  pollIntervalMs = 10_000,
+  pollTimeoutMs = 15 * 60 * 1000,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 }) {
-  async function patchProject(projectId, fields) {
+  // per-project 在途守卫：produce 与一切冲突；assemble 与分段生成冲突；同类操作重入拒绝
+  const inFlight = new Map();
+  function acquireGuard(projectId, kind) {
+    const kinds = inFlight.get(projectId) || new Set();
+    for (const existing of kinds) {
+      const conflict = kind === 'produce'
+        || existing === 'produce'
+        || existing === kind
+        || (kind === 'assemble' && existing.startsWith('segment:'))
+        || (kind.startsWith('segment:') && existing === 'assemble');
+      if (conflict) {
+        throw httpError('该短剧项目正在处理中，请等待当前任务完成后再试', 409, 'CONFLICT');
+      }
+    }
+    kinds.add(kind);
+    inFlight.set(projectId, kinds);
+    return () => {
+      kinds.delete(kind);
+      if (!kinds.size) inFlight.delete(projectId);
+    };
+  }
+  async function withGuard(projectId, kind, fn) {
+    const release = acquireGuard(projectId, kind);
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * 写回项目。updater 收到 store 串行锁内重读的最新项目，只合并本次变更，
+   * 避免基于旧快照整包覆盖并发写入（并行生成分段、生成中途 update 等）。
+   */
+  async function patchProject(projectId, updater) {
     return store.updateProject(projectId, (cur) => ({
       ...cur,
-      ...fields,
+      ...(typeof updater === 'function' ? updater(cur) : updater),
       updatedAt: new Date().toISOString(),
     }));
+  }
+
+  /** 在最新 dramaConfig 上做局部变更并同步 shots。 */
+  async function patchConfig(projectId, mutate, extra = {}) {
+    return patchProject(projectId, (cur) => {
+      const cfg = normalizeDramaConfig(cur.dramaConfig || {});
+      mutate(cfg, cur);
+      const extraFields = typeof extra === 'function' ? extra(cur, cfg) : extra;
+      return {
+        ...extraFields,
+        dramaConfig: cfg,
+        shots: extraFields.shots || syncShotsFromDramaConfig(cfg),
+      };
+    });
   }
 
   async function requireDramaProject(projectId) {
     const project = await store.getProject(projectId);
     if (!project) {
-      const err = new Error('未找到对应的短剧项目');
-      err.status = 404;
-      err.statusCode = 404;
-      err.code = 'NOT_FOUND';
-      throw err;
+      throw httpError('未找到对应的短剧项目', 404, 'NOT_FOUND');
+    }
+    if (project.sceneId !== 'drama') {
+      throw httpError('该项目不是短剧项目，不能执行短剧操作', 400, 'INVALID_ARGUMENTS');
     }
     return project;
   }
 
+  /**
+   * 把本地媒体转成云端可访问的公网 URL；失败返回 ''，绝不回退本地 /api/media/ 路径。
+   */
   async function resolvePublicUrl(mediaId) {
     if (!mediaId) return '';
     const record = await mediaStore.getMeta(mediaId);
     if (!record) return '';
-    if (record.remoteUrl) return record.remoteUrl;
-    if (providerUploader && record.filePath) {
-      try {
-        if (typeof providerUploader.upload === 'function') {
-          const uploaded = await providerUploader.upload(record.filePath);
-          const url = typeof uploaded === 'string' ? uploaded : uploaded?.url;
-          if (url) return url;
-        } else if (typeof providerUploader.ensurePublicUrl === 'function') {
-          const uploaded = await providerUploader.ensurePublicUrl(record);
-          if (uploaded) return uploaded;
-        }
-      } catch {
-        // 离线或无上传器时回退本地 URL
+    if (isPublicHttpUrl(record.remoteUrl)) return record.remoteUrl;
+    return uploadFileToPublic(record.filePath, record);
+  }
+
+  async function uploadFileToPublic(filePath, record = null) {
+    if (!providerUploader || !filePath) return '';
+    try {
+      if (typeof providerUploader.upload === 'function') {
+        const uploaded = await providerUploader.upload(filePath);
+        const url = typeof uploaded === 'string' ? uploaded : uploaded?.url;
+        return isPublicHttpUrl(url) ? url : '';
+      }
+      if (typeof providerUploader.ensurePublicUrl === 'function' && record) {
+        const uploaded = await providerUploader.ensurePublicUrl(record);
+        return isPublicHttpUrl(uploaded) ? uploaded : '';
+      }
+    } catch {
+      return '';
+    }
+    return '';
+  }
+
+  /** generateImage 返回的 media 转公网 URL（优先 provider 直出地址，否则经 uploader 上传）。 */
+  async function publicUrlForGeneratedMedia(media) {
+    if (isPublicHttpUrl(media?.remoteUrl)) return media.remoteUrl;
+    if (isPublicHttpUrl(media?.providerUrl)) return media.providerUrl;
+    const record = media?.id ? await mediaStore.getMeta(media.id) : null;
+    return uploadFileToPublic(media?.filePath || record?.filePath, record);
+  }
+
+  /**
+   * 存量锚点若只有本地 URL（旧数据/上次上传失败），在喂云端前重新解析公网 URL 并落盘。
+   */
+  async function refreshAnchorUrls(projectId, config) {
+    const fixes = [];
+    if (config.scene.anchorMediaId && !isPublicHttpUrl(config.scene.anchorUrl)) {
+      const url = await resolvePublicUrl(config.scene.anchorMediaId);
+      if (url) fixes.push({ kind: 'scene', url });
+      config.scene.anchorUrl = url;
+    }
+    for (const member of config.cast) {
+      if (member.avatarMediaId && !isPublicHttpUrl(member.avatarUrl)) {
+        const url = await resolvePublicUrl(member.avatarMediaId);
+        if (url) fixes.push({ kind: 'cast', castId: member.id, url });
+        member.avatarUrl = url;
       }
     }
-    return record.url || '';
+    if (fixes.length) {
+      await patchConfig(projectId, (cfg) => {
+        for (const fix of fixes) {
+          if (fix.kind === 'scene' && cfg.scene.anchorMediaId === config.scene.anchorMediaId) {
+            cfg.scene.anchorUrl = fix.url;
+          }
+          if (fix.kind === 'cast') {
+            const member = cfg.cast.find((c) => c.id === fix.castId);
+            const source = config.cast.find((c) => c.id === fix.castId);
+            if (member && source && member.avatarMediaId === source.avatarMediaId) {
+              member.avatarUrl = fix.url;
+            }
+          }
+        }
+      });
+    }
+    return config;
   }
 
   function syncShotsFromDramaConfig(dramaConfig) {
@@ -97,10 +221,13 @@ export function createDramaEngine({
   }
 
   async function createDramaProject(input = {}) {
+    const sellingPoint = input.sellingPoint
+      || (Array.isArray(input.sellingPoints) ? input.sellingPoints[0] : input.sellingPoints)
+      || '';
     const draft = buildDramaProjectDraft({
       templateId: input.templateId || 'bestie_twist',
       productName: input.productName || '爆款好物',
-      sellingPoint: input.sellingPoint || input.sellingPoints?.[0] || '',
+      sellingPoint,
       priceHook: input.priceHook || '',
       seriesTitle: input.seriesTitle || '',
       episodeNumber: input.episodeNumber || 1,
@@ -134,22 +261,101 @@ export function createDramaEngine({
 
   async function updateDramaProject(projectId, patch = {}) {
     const project = await requireDramaProject(projectId);
-    const current = normalizeDramaConfig(project.dramaConfig || buildDramaProjectDraft({ productName: project.productName }).dramaConfig);
-    const merged = normalizeDramaConfig({
-      ...current,
-      ...(patch.dramaConfig || patch),
-      scene: { ...current.scene, ...(patch.dramaConfig?.scene || patch.scene || {}) },
-      cast: patch.dramaConfig?.cast || patch.cast || current.cast,
-      segments: patch.dramaConfig?.segments || patch.segments || current.segments,
-    });
+    const patchCfg = patch.dramaConfig || patch;
+    const patchCast = patchCfg?.cast;
+    const patchScene = patchCfg?.scene;
+    const currentCfg = normalizeDramaConfig(project.dramaConfig || {});
 
-    const updated = await patchProject(projectId, {
-      productName: patch.productName !== undefined ? String(patch.productName).trim() : project.productName,
-      sellingPoints: Array.isArray(patch.sellingPoints) ? patch.sellingPoints : project.sellingPoints,
-      productImages: Array.isArray(patch.productImages) ? patch.productImages : project.productImages,
-      duration: merged.totalDuration,
-      dramaConfig: merged,
-      shots: syncShotsFromDramaConfig(merged),
+    // avatarMediaId / anchorMediaId 被改动时旧公网 URL 失效，先为新媒体重新解析
+    const resolvedCastUrls = new Map();
+    if (Array.isArray(patchCast)) {
+      for (const member of patchCast) {
+        const old = currentCfg.cast.find((c) => c.id === member?.id);
+        const nextId = String(member?.avatarMediaId || '').trim();
+        if (nextId && nextId !== old?.avatarMediaId) {
+          resolvedCastUrls.set(member.id, await resolvePublicUrl(nextId));
+        }
+      }
+    }
+    let resolvedSceneUrl;
+    const nextSceneId = String(patchScene?.anchorMediaId || '').trim();
+    if (nextSceneId && nextSceneId !== currentCfg.scene.anchorMediaId) {
+      resolvedSceneUrl = await resolvePublicUrl(nextSceneId);
+    }
+
+    const updated = await patchProject(projectId, (cur) => {
+      const curCfg = normalizeDramaConfig(
+        cur.dramaConfig || buildDramaProjectDraft({ productName: cur.productName }).dramaConfig,
+      );
+      const merged = normalizeDramaConfig({
+        ...curCfg,
+        ...patchCfg,
+        scene: { ...curCfg.scene, ...(patchScene || {}) },
+        cast: Array.isArray(patchCast) ? patchCast : curCfg.cast,
+        segments: Array.isArray(patchCfg?.segments) ? patchCfg.segments : curCfg.segments,
+      });
+
+      // 锚点：新 mediaId 用新解析的 URL；未改动则保留服务端最新值（防旧快照覆盖刚生成的定妆）
+      for (const member of merged.cast) {
+        const old = curCfg.cast.find((c) => c.id === member.id);
+        if (!old) continue;
+        if (member.avatarMediaId && member.avatarMediaId !== old.avatarMediaId) {
+          member.avatarUrl = resolvedCastUrls.get(member.id)
+            ?? (isPublicHttpUrl(member.avatarUrl) && member.avatarUrl !== old.avatarUrl ? member.avatarUrl : '');
+        } else if (old.avatarMediaId) {
+          member.avatarMediaId = old.avatarMediaId;
+          member.avatarUrl = old.avatarUrl;
+        }
+      }
+      if (merged.scene.anchorMediaId && merged.scene.anchorMediaId !== curCfg.scene.anchorMediaId) {
+        merged.scene.anchorUrl = resolvedSceneUrl
+          ?? (isPublicHttpUrl(merged.scene.anchorUrl) && merged.scene.anchorUrl !== curCfg.scene.anchorUrl
+            ? merged.scene.anchorUrl
+            : '');
+      } else if (curCfg.scene.anchorMediaId) {
+        merged.scene.anchorMediaId = curCfg.scene.anchorMediaId;
+        merged.scene.anchorUrl = curCfg.scene.anchorUrl;
+      }
+
+      // 分段：台词/画面改动使该段已生成素材失效；未改动则保留服务端生成状态
+      let invalidatedAny = false;
+      merged.segments.forEach((seg, i) => {
+        const old = curCfg.segments[i];
+        if (!old) return;
+        const contentChanged = dialogueSignature(seg) !== dialogueSignature(old)
+          || seg.visualPrompt !== old.visualPrompt
+          || seg.cameraHint !== old.cameraHint;
+        if (contentChanged) {
+          seg.videoMedia = null;
+          seg.lastFrameMedia = null;
+          seg.qcReport = null;
+          seg.taskId = '';
+          seg.model = '';
+          seg.status = 'pending';
+          seg.error = '';
+          if (old.videoMedia) invalidatedAny = true;
+        } else {
+          seg.videoMedia = old.videoMedia;
+          seg.lastFrameMedia = old.lastFrameMedia;
+          seg.qcReport = old.qcReport;
+          seg.taskId = old.taskId;
+          seg.model = old.model;
+          seg.h3Routing = old.h3Routing;
+          seg.compiledPrompt = old.compiledPrompt;
+          seg.status = old.status;
+          seg.error = old.error;
+        }
+      });
+
+      return {
+        productName: patch.productName !== undefined ? String(patch.productName).trim() : cur.productName,
+        sellingPoints: Array.isArray(patch.sellingPoints) ? patch.sellingPoints : cur.sellingPoints,
+        productImages: Array.isArray(patch.productImages) ? patch.productImages : cur.productImages,
+        duration: merged.totalDuration,
+        dramaConfig: merged,
+        shots: syncShotsFromDramaConfig(merged),
+        ...(invalidatedAny ? { status: 'script_ready', outputVideo: null } : {}),
+      };
     });
     emit('project.updated', { project: updated });
     return updated;
@@ -157,56 +363,135 @@ export function createDramaEngine({
 
   /**
    * 为指定角色或主场景生成视觉锚点定妆照（支持小白“换张脸”单角色重绘）。
+   * 生成后必须转公网 URL 才存 anchorUrl/avatarUrl；部分成功先落盘，失败明确抛错。
    */
-  async function generateDramaAnchors(projectId, { target = 'all', castId = '' } = {}) {
+  async function generateDramaAnchorsInternal(projectId, { target = 'all', castId = '' } = {}) {
+    if (!['all', 'cast', 'scene'].includes(target)) {
+      throw httpError(`无效的锚点生成范围：${target}`, 400, 'INVALID_ARGUMENTS');
+    }
     const project = await requireDramaProject(projectId);
     const config = normalizeDramaConfig(project.dramaConfig || {});
-    const generated = [];
-
-    const wantScene = target === 'all' || target === 'scene';
-    const wantCast = target === 'all' || target === 'cast';
-
-    if (wantScene && (!config.scene.anchorMediaId || target === 'scene')) {
-      const prompt = buildSceneAnchorPrompt(config.scene);
-      const img = await matrixClient?.generateImage?.({
-        prompt,
-        ratio: project.ratio || '9:16',
-        resolution: '2K',
-        projectId,
-      });
-      const media = unwrapMediaResult(img);
-      if (media?.id) {
-        config.scene.anchorMediaId = media.id;
-        config.scene.anchorUrl = media.remoteUrl || media.providerUrl || media.url || '';
-        generated.push({ kind: 'scene', media });
-      }
+    if (castId && !config.cast.some((c) => c.id === castId)) {
+      throw httpError(`未找到角色：${castId}`, 400, 'INVALID_ARGUMENTS');
+    }
+    if (castId && target === 'scene') {
+      throw httpError('指定 castId 时 target 不能为 scene', 400, 'INVALID_ARGUMENTS');
     }
 
-    if (wantCast) {
+    // 规划工作项：generate=重新生图；resolve=已有图片只补公网 URL（不重复扣费）
+    const work = [];
+    if (target === 'scene' || (target === 'all' && !castId)) {
+      if (target === 'scene' || !config.scene.anchorMediaId) work.push({ kind: 'scene', mode: 'generate' });
+      else if (!isPublicHttpUrl(config.scene.anchorUrl)) work.push({ kind: 'scene', mode: 'resolve' });
+    }
+    if (target === 'cast' || target === 'all') {
       for (const member of config.cast) {
         if (castId && member.id !== castId) continue;
-        if (!castId && target === 'all' && member.avatarMediaId) continue;
-        const prompt = buildCharacterPortraitPrompt(member, config.scene);
-        const refUrls = config.scene.anchorUrl ? [config.scene.anchorUrl] : [];
-        const img = await matrixClient?.generateImage?.({
-          prompt,
-          ratio: project.ratio || '9:16',
-          resolution: '2K',
-          referenceImageUrls: refUrls,
-          projectId,
-        });
-        const media = unwrapMediaResult(img);
-        if (media?.id) {
-          member.avatarMediaId = media.id;
-          member.avatarUrl = media.remoteUrl || media.providerUrl || media.url || '';
-          generated.push({ kind: 'cast', castId: member.id, media });
+        if (castId || target === 'cast' || !member.avatarMediaId) {
+          work.push({ kind: 'cast', castId: member.id, mode: 'generate' });
+        } else if (!isPublicHttpUrl(member.avatarUrl)) {
+          work.push({ kind: 'cast', castId: member.id, mode: 'resolve' });
         }
       }
     }
 
-    const updated = await patchProject(projectId, {
-      dramaConfig: config,
-      stageLabel: '演员定妆与主场景已锁定',
+    if (work.some((w) => w.mode === 'generate') && typeof matrixClient?.generateImage !== 'function') {
+      throw httpError('宿主未提供生图能力，无法生成定妆锚点', 503, 'CONNECTOR_UNAVAILABLE');
+    }
+
+    const generated = [];
+    try {
+      for (const item of work) {
+        if (item.kind === 'scene') {
+          if (item.mode === 'resolve') {
+            const url = await resolvePublicUrl(config.scene.anchorMediaId);
+            if (!url) throw httpError('主场景锚点上传公网失败，请检查上传通道后重试', 502, 'PROVIDER_UPLOAD_FAILED');
+            config.scene.anchorUrl = url;
+            await patchConfig(projectId, (cfg) => { cfg.scene.anchorUrl = url; });
+            generated.push({ kind: 'scene', media: { id: config.scene.anchorMediaId, url } });
+            continue;
+          }
+          const prompt = buildSceneAnchorPrompt(config.scene);
+          const img = await matrixClient.generateImage({
+            prompt,
+            ratio: project.ratio || '9:16',
+            resolution: '2K',
+            projectId,
+          });
+          const media = unwrapMediaResult(img);
+          if (!media?.id) throw httpError('主场景锚点生成未返回图片', 502, 'CONNECTOR_PROVIDER_ERROR');
+          const publicUrl = await publicUrlForGeneratedMedia(media);
+          config.scene.anchorMediaId = media.id;
+          config.scene.anchorUrl = publicUrl;
+          await patchConfig(projectId, (cfg) => {
+            cfg.scene.anchorMediaId = media.id;
+            cfg.scene.anchorUrl = publicUrl;
+          });
+          if (!publicUrl) {
+            throw httpError('主场景锚点已生成但上传公网失败，已保存图片，重试时只补上传不重复生成', 502, 'PROVIDER_UPLOAD_FAILED');
+          }
+          generated.push({ kind: 'scene', media });
+        } else {
+          const member = config.cast.find((c) => c.id === item.castId);
+          if (item.mode === 'resolve') {
+            const url = await resolvePublicUrl(member.avatarMediaId);
+            if (!url) throw httpError(`角色「${member.name}」定妆照上传公网失败，请检查上传通道后重试`, 502, 'PROVIDER_UPLOAD_FAILED');
+            member.avatarUrl = url;
+            await patchConfig(projectId, (cfg) => {
+              const target2 = cfg.cast.find((c) => c.id === member.id);
+              if (target2) target2.avatarUrl = url;
+            });
+            generated.push({ kind: 'cast', castId: member.id, media: { id: member.avatarMediaId, url } });
+            continue;
+          }
+          const prompt = buildCharacterPortraitPrompt(member, config.scene);
+          const refUrls = isPublicHttpUrl(config.scene.anchorUrl) ? [config.scene.anchorUrl] : [];
+          const img = await matrixClient.generateImage({
+            prompt,
+            ratio: project.ratio || '9:16',
+            resolution: '2K',
+            referenceImageUrls: refUrls,
+            projectId,
+          });
+          const media = unwrapMediaResult(img);
+          if (!media?.id) throw httpError(`角色「${member.name}」定妆照生成未返回图片`, 502, 'CONNECTOR_PROVIDER_ERROR');
+          const publicUrl = await publicUrlForGeneratedMedia(media);
+          member.avatarMediaId = media.id;
+          member.avatarUrl = publicUrl;
+          await patchConfig(projectId, (cfg) => {
+            const target2 = cfg.cast.find((c) => c.id === member.id);
+            if (target2) {
+              target2.avatarMediaId = media.id;
+              target2.avatarUrl = publicUrl;
+            }
+          });
+          if (!publicUrl) {
+            throw httpError(`角色「${member.name}」定妆照已生成但上传公网失败，已保存图片，重试时只补上传不重复生成`, 502, 'PROVIDER_UPLOAD_FAILED');
+          }
+          generated.push({ kind: 'cast', castId: member.id, media });
+        }
+      }
+    } catch (err) {
+      if (generated.length) {
+        const partial = await patchProject(projectId, {
+          stageLabel: `锚点已生成 ${generated.length} 项，其余失败：${err.message}`,
+        }).catch(() => null);
+        if (partial) emit('project.updated', { project: partial });
+      }
+      throw err;
+    }
+
+    if (work.length && !generated.length) {
+      throw httpError('锚点生成未产生任何结果', 502, 'CONNECTOR_PROVIDER_ERROR');
+    }
+
+    const updated = await patchProject(projectId, (cur) => {
+      const cfg = normalizeDramaConfig(cur.dramaConfig || {});
+      const allAnchored = cfg.scene.anchorMediaId
+        && cfg.cast.every((c) => c.avatarMediaId);
+      return {
+        stageLabel: allAnchored ? '演员定妆与主场景已锁定' : '锚点已更新',
+      };
     });
     emit('project.updated', { project: updated });
     return { project: updated, generated };
@@ -214,26 +499,27 @@ export function createDramaEngine({
 
   /**
    * 拍摄单段短剧视频（支持首跑及“只重拍这一段”）。
-   * 自动处理：上段末尾清晰尾帧抽取 → H3 策略路由（FL2VA / Collection 多参考）→ 落盘。
+   * 提交后轮询 queryVideo 直到完成/失败/超时；taskId 先落盘，失败置 failed 不卡 running。
    */
-  async function generateDramaSegment(projectId, segmentIndex, { force = true } = {}) {
+  async function generateDramaSegmentInternal(projectId, segmentIndex, { force = true } = {}) {
     const project = await requireDramaProject(projectId);
     const config = normalizeDramaConfig(project.dramaConfig || {});
     const idx = Number(segmentIndex);
     if (!Number.isInteger(idx) || idx < 0 || idx >= config.segments.length) {
-      const err = new Error(`无效的短剧分段序号：${segmentIndex}`);
-      err.status = 400;
-      err.statusCode = 400;
-      err.code = 'INVALID_ARGUMENTS';
-      throw err;
+      throw httpError(`无效的短剧分段序号：${segmentIndex}`, 400, 'INVALID_ARGUMENTS');
     }
 
     const seg = config.segments[idx];
     if (!force && seg.videoMedia?.id) {
       return { project, segment: seg, reused: true };
     }
+    if (typeof matrixClient?.submitVideo !== 'function' || typeof matrixClient?.queryVideo !== 'function') {
+      throw httpError('宿主未提供视频生成能力，无法拍摄短剧分段', 503, 'CONNECTOR_UNAVAILABLE');
+    }
 
-    // 1. 若存在上一段视频，用本地 FFmpeg 抽取末尾 0.3s 最清晰帧用于尾帧接力或参考锚定
+    await refreshAnchorUrls(projectId, config);
+
+    // 1. 若存在上一段视频，用本地 FFmpeg 抽取末尾清晰帧用于尾帧接力或参考锚定
     let prevLastFrameUrl = '';
     let prevVideoUrl = '';
     if (idx > 0) {
@@ -256,6 +542,9 @@ export function createDramaEngine({
                 projectId,
               });
               prevSeg.lastFrameMedia = { id: savedFrame.id, url: savedFrame.url, filename: savedFrame.filename };
+              await patchConfig(projectId, (cfg) => {
+                if (cfg.segments[idx - 1]) cfg.segments[idx - 1].lastFrameMedia = prevSeg.lastFrameMedia;
+              });
               prevLastFrameUrl = await resolvePublicUrl(savedFrame.id);
             }
           } finally {
@@ -265,7 +554,7 @@ export function createDramaEngine({
       }
     }
 
-    // 2. 解析商品图公共 URL 与 H3 策略
+    // 2. 解析商品图公共 URL（上传失败则不用该参考图，绝不喂本地路径）与 H3 策略
     const productUrls = [];
     for (const img of (project.productImages || []).slice(0, 2)) {
       const u = await resolvePublicUrl(img?.id || img?.mediaId);
@@ -288,83 +577,157 @@ export function createDramaEngine({
       sellingPoint: (project.sellingPoints || [])[0] || '',
     });
 
+    // 重拍先清掉本段旧尾帧/QC，避免下游尾帧接力接到旧画面
     seg.status = 'running';
+    seg.error = '';
+    seg.lastFrameMedia = null;
+    seg.qcReport = null;
     seg.h3Routing = routing;
     seg.compiledPrompt = prompt;
-    await patchProject(projectId, {
-      dramaConfig: config,
-      stageLabel: `正在拍摄第 ${idx + 1}/${config.segments.length} 段（${seg.title}）`,
-    });
+    await patchConfig(projectId, (cfg) => {
+      const target = cfg.segments[idx];
+      if (!target) return;
+      target.status = 'running';
+      target.error = '';
+      target.lastFrameMedia = null;
+      target.qcReport = null;
+      target.h3Routing = routing;
+      target.compiledPrompt = prompt;
+    }, { stageLabel: `正在拍摄第 ${idx + 1}/${config.segments.length} 段（${seg.title}）` });
+
+    const markFailed = async (err) => {
+      await patchConfig(projectId, (cfg) => {
+        const target = cfg.segments[idx];
+        if (!target) return;
+        target.status = 'failed';
+        target.error = String(err?.message || err || '视频生成失败');
+      }, { stageLabel: `第 ${idx + 1} 段拍摄失败：${err?.message || err}` }).catch(() => {});
+    };
 
     // 3. 显式调用 MiniMax-H3 生成视频（确保支持 8–15s 时长与 Collection/FL2VA 参考参数）
     const targetModel = routing.model || 'MiniMax-H3';
-    const submitResult = await matrixClient?.submitVideo?.({
-      model: targetModel,
-      tier: project.tier || 'token_plan',
-      prompt,
-      duration: seg.durationSec,
-      ratio: project.ratio || '9:16',
-      mode: routing.h3Mode,
-      firstFrameUrl: routing.firstFrameUrl,
-      lastFrameUrl: routing.lastFrameUrl,
-      referenceImageUrls: routing.referenceImageUrls,
-      referenceVideos: routing.referenceVideos,
-      referenceAudioUrls: routing.referenceAudioUrls,
-      projectId,
-    });
-
-    let media = unwrapMediaResult(submitResult);
-    if (!media && submitResult?.taskId && matrixClient?.queryVideo) {
-      const polled = await matrixClient.queryVideo({
-        taskId: submitResult.taskId,
-        model: submitResult.model || targetModel,
+    let submitResult;
+    try {
+      submitResult = await matrixClient.submitVideo({
+        model: targetModel,
+        tier: project.tier || 'token_plan',
+        prompt,
+        duration: seg.durationSec,
+        ratio: project.ratio || '9:16',
+        mode: routing.h3Mode,
+        firstFrameUrl: routing.firstFrameUrl,
+        lastFrameUrl: routing.lastFrameUrl,
+        referenceImageUrls: routing.referenceImageUrls,
+        referenceVideos: routing.referenceVideos,
+        referenceAudioUrls: routing.referenceAudioUrls,
         projectId,
       });
-      media = unwrapMediaResult(polled);
+    } catch (err) {
+      await markFailed(err);
+      throw err;
     }
 
-    if (submitResult?.taskId) {
-      seg.taskId = submitResult.taskId;
-      seg.model = submitResult.model || targetModel;
-    }
-    seg.status = media ? 'done' : (submitResult?.taskId ? 'polling' : 'failed');
-    if (media) {
-      seg.videoMedia = { id: media.id, url: media.url, filename: media.filename };
-      seg.qcReport = {
-        checkedAt: new Date().toISOString(),
-        strategyUsed: routing.strategy,
-        consistencyScore: routing.referenceImageUrls.length || routing.firstFrameUrl ? 92 : 78,
-        summary: routing.summary,
-      };
+    let media = unwrapMediaResult(submitResult);
+    const taskId = submitResult?.taskId ? String(submitResult.taskId) : '';
+    const model = submitResult?.model || targetModel;
+    if (taskId) {
+      seg.taskId = taskId;
+      seg.model = model;
+      // taskId 在首次 query 前先落盘，已付费任务可追溯
+      await patchConfig(projectId, (cfg) => {
+        const target = cfg.segments[idx];
+        if (!target) return;
+        target.taskId = taskId;
+        target.model = model;
+        target.status = media ? target.status : 'polling';
+      });
     }
 
-    const updated = await patchProject(projectId, {
-      dramaConfig: config,
-      shots: syncShotsFromDramaConfig(config),
-      stageLabel: media ? `第 ${idx + 1}/${config.segments.length} 段拍摄完成` : `第 ${idx + 1} 段状态：${seg.status}`,
-    });
+    if (!media) {
+      if (!taskId) {
+        const err = httpError('视频生成提交未返回 taskId', 502, 'CONNECTOR_PROVIDER_ERROR');
+        await markFailed(err);
+        throw err;
+      }
+      const deadline = Date.now() + pollTimeoutMs;
+      try {
+        for (;;) {
+          const polled = await matrixClient.queryVideo({ taskId, model, projectId });
+          media = unwrapMediaResult(polled);
+          if (media) break;
+          if (polled?.state === 'failed' || polled?.state === 'cancelled' || polled?.state === 'canceled') {
+            throw httpError(polled?.message || '视频生成失败', 502, 'CONNECTOR_PROVIDER_ERROR');
+          }
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) {
+            throw httpError(
+              `视频生成超时（taskId=${taskId} 已保留，可稍后重试查询）`,
+              504,
+              'CONNECTOR_TIMEOUT',
+            );
+          }
+          await sleep(Math.min(pollIntervalMs, remaining));
+        }
+      } catch (err) {
+        await markFailed(err);
+        throw err;
+      }
+    }
+
+    seg.status = 'done';
+    seg.error = '';
+    seg.videoMedia = { id: media.id, url: media.url, filename: media.filename };
+    seg.qcReport = {
+      checkedAt: new Date().toISOString(),
+      strategyUsed: routing.strategy,
+      consistencyScore: routing.referenceImageUrls.length || routing.firstFrameUrl ? 92 : 78,
+      summary: routing.summary,
+    };
+
+    const updated = await patchConfig(projectId, (cfg) => {
+      const target = cfg.segments[idx];
+      if (!target) return;
+      target.status = 'done';
+      target.error = '';
+      target.videoMedia = seg.videoMedia;
+      target.qcReport = seg.qcReport;
+      target.taskId = seg.taskId;
+      target.model = seg.model;
+    }, { stageLabel: `第 ${idx + 1}/${config.segments.length} 段拍摄完成` });
     emit('project.updated', { project: updated });
-    return { project: updated, segment: seg, routing };
+    const updatedSeg = normalizeDramaConfig(updated.dramaConfig || {}).segments[idx] || seg;
+    return { project: updated, segment: updatedSeg, routing };
   }
 
   /**
    * 合成全剧多音色对白、情绪音效、分角色 ASS 字幕并输出成片。
+   * 要求全部分段就绪；逐句 TTS 全部走 sfx 事件按 startSec 混音（voicePath 是整轨语义，不能塞第一句）；
+   * transition 用 'none'，保证画面时间轴与字幕/TTS/sfx 计划时长一致。
    */
-  async function assembleDramaFinal(projectId) {
+  async function assembleDramaFinalInternal(projectId) {
     const project = await requireDramaProject(projectId);
     const config = normalizeDramaConfig(project.dramaConfig || {});
     const readySegments = [];
-    for (const s of config.segments) {
-      if (s.videoMedia?.id) {
-        const m = await mediaStore.getMeta(s.videoMedia.id);
-        if (m?.filePath) readySegments.push({ ...s, _filePath: m.filePath });
-      }
+    const missing = [];
+    for (let i = 0; i < config.segments.length; i += 1) {
+      const s = config.segments[i];
+      const m = s.videoMedia?.id ? await mediaStore.getMeta(s.videoMedia.id) : null;
+      const notReady = !m?.filePath || ['running', 'polling', 'failed'].includes(s.status);
+      if (notReady) missing.push(i);
+      else readySegments.push({ ...s, _filePath: m.filePath });
     }
-    if (!readySegments.length) {
-      const err = new Error('尚无已生成的分段视频，请先拍摄短剧分段');
-      err.status = 400;
-      err.statusCode = 400;
-      err.code = 'INVALID_ARGUMENTS';
+    if (!config.segments.length || missing.length) {
+      const label = missing.length
+        ? missing.map((i) => `第 ${i + 1} 段`).join('、')
+        : '全部分段';
+      throw httpError(`尚有分段未拍摄完成（${label}），请先拍完再合成`, 400, 'INVALID_ARGUMENTS');
+    }
+    if (typeof ffmpeg?.assembleMultiShotVideo !== 'function') {
+      const err = httpError('宿主未提供 FFmpeg 组装能力，无法合成短剧成片', 503, 'CONNECTOR_UNAVAILABLE');
+      await patchProject(projectId, {
+        status: 'failed',
+        stageLabel: `短剧成片合成失败：${err.message}`,
+      }).catch(() => {});
       throw err;
     }
 
@@ -381,6 +744,7 @@ export function createDramaEngine({
     // 为每条对白按角色独立音色合成 TTS（若宿主支持）
     const castMap = new Map(config.cast.map((c) => [c.id, c]));
     const voiceTracks = [];
+    let ttsFailedCount = 0;
     let cursorSec = 0;
     for (let sIdx = 0; sIdx < config.segments.length; sIdx += 1) {
       const seg = config.segments[sIdx];
@@ -404,6 +768,7 @@ export function createDramaEngine({
             audioPath = '';
           }
         }
+        if (!audioPath) ttsFailedCount += 1;
         voiceTracks.push({
           speakerId: line.speakerId,
           startSec: Number(lineCursor.toFixed(2)),
@@ -433,44 +798,62 @@ export function createDramaEngine({
       const assPath = join(tmp, `drama-${projectId}.ass`);
       await writeFile(assPath, assText, 'utf8');
 
+      // 所有台词（含第一句的 0.15s 延迟）与音效统一走 sfx 事件混音，无整轨人声
       const validVoices = voiceTracks.filter((v) => v.audioPath);
-      const primaryVoicePath = validVoices[0]?.audioPath || null;
       const sfxEvents = [
-        ...validVoices.slice(1).map((v) => ({ path: v.audioPath, atSec: v.startSec, gain: 1.0 })),
+        ...validVoices.map((v) => ({ path: v.audioPath, atSec: v.startSec, gain: 1.0 })),
         ...sfxFiles.map((s) => ({ path: s.filePath, atSec: s.startSec, gain: 0.9 })),
       ];
 
       const outPath = join(tmp, `drama-${projectId}.mp4`);
-      let finalMedia = null;
+      await ffmpeg.assembleMultiShotVideo({
+        clipPaths,
+        voicePath: null,
+        outputPath: outPath,
+        assPath,
+        shotDurations,
+        sfx: sfxEvents,
+        transition: 'none',
+        ratio: project.ratio || '9:16',
+      });
+      const saved = await mediaStore.saveBuffer(await readFile(outPath), {
+        filename: `${config.seriesTitle || 'short-drama'}-ep${config.episodeNumber}.mp4`,
+        kind: 'video',
+        mimeType: 'video/mp4',
+        projectId,
+      });
+      const finalMedia = { id: saved.id, url: saved.url, filename: saved.filename };
 
-      if (ffmpeg?.assembleMultiShotVideo) {
-        await ffmpeg.assembleMultiShotVideo({
-          clipPaths,
-          voicePath: primaryVoicePath,
-          outputPath: outPath,
-          assPath,
-          shotDurations,
-          sfx: sfxEvents,
-          ratio: project.ratio || '9:16',
-        });
-        const saved = await mediaStore.saveBuffer(await readFile(outPath), {
-          filename: `${config.seriesTitle || 'short-drama'}-ep${config.episodeNumber}.mp4`,
-          kind: 'video',
-          mimeType: 'video/mp4',
-          projectId,
-        });
-        finalMedia = { id: saved.id, url: saved.url, filename: saved.filename };
+      const warnings = [];
+      if (voiceTracks.length && !validVoices.length) {
+        warnings.push('全部配音合成失败，成片保留音效与字幕，无对白人声');
+      } else if (ttsFailedCount > 0) {
+        warnings.push(`${ttsFailedCount} 句配音合成失败，对应台词无声`);
       }
 
       const updated = await patchProject(projectId, {
-        status: finalMedia ? 'done' : project.status,
-        outputVideo: finalMedia || project.outputVideo || readySegments[0].videoMedia,
-        dramaConfig: config,
+        status: 'done',
+        outputVideo: finalMedia,
         dramaSubtitleAss: assText,
-        stageLabel: '短剧成片已合成，可直接预览或单段重拍',
+        stageLabel: warnings.length
+          ? `短剧成片已合成（${warnings.join('；')}）`
+          : '短剧成片已合成，可直接预览或单段重拍',
       });
       emit('project.updated', { project: updated });
-      return { project: updated, assText, voiceTrackCount: voiceTracks.length, sfxCount: sfxFiles.length };
+      return {
+        project: updated,
+        assText,
+        voiceTrackCount: voiceTracks.length,
+        ttsFailedCount,
+        sfxCount: sfxFiles.length,
+        warnings,
+      };
+    } catch (err) {
+      await patchProject(projectId, {
+        status: 'failed',
+        stageLabel: `短剧成片合成失败：${err?.message || err}`,
+      }).catch(() => {});
+      throw err;
     } finally {
       await rm(tmp, { recursive: true, force: true }).catch(() => {});
     }
@@ -479,20 +862,20 @@ export function createDramaEngine({
   /**
    * 小白一键全自动成片（① 定妆搭景 → ② 分段拍摄 → ③ 配音字幕合成）。
    */
-  async function runFullDramaProduction(projectId) {
-    await generateDramaAnchors(projectId, { target: 'all' });
+  async function runFullDramaProductionInternal(projectId) {
+    await generateDramaAnchorsInternal(projectId, { target: 'all' });
     const projAfterAnchors = await requireDramaProject(projectId);
     const segCount = projAfterAnchors.dramaConfig?.segments?.length || 0;
     for (let i = 0; i < segCount; i += 1) {
-      await generateDramaSegment(projectId, i, { force: false });
+      await generateDramaSegmentInternal(projectId, i, { force: false });
     }
-    return assembleDramaFinal(projectId);
+    return assembleDramaFinalInternal(projectId);
   }
 
   /**
    * 一键“换 3 个开头测爆款”：锁定中后段已生成素材，只替换第 1 段冲突钩子，单条成本降低 60%+。
    */
-  async function remixDramaHooks(projectId, { hooks = [] } = {}) {
+  async function remixDramaHooksInternal(projectId, { hooks = [] } = {}) {
     const source = await requireDramaProject(projectId);
     const baseConfig = normalizeDramaConfig(source.dramaConfig || {});
     const defaultHooks = [
@@ -504,17 +887,23 @@ export function createDramaEngine({
     const created = [];
 
     for (let i = 0; i < variantsSpec.length; i += 1) {
-      const spec = variantsSpec[i];
+      const spec = variantsSpec[i] && typeof variantsSpec[i] === 'object' ? variantsSpec[i] : {};
       const clonedConfig = normalizeDramaConfig(JSON.parse(JSON.stringify(baseConfig)));
       clonedConfig.seriesTitle = `${baseConfig.seriesTitle} · ${spec.label || `开头测试${i + 1}`}`;
-      if (clonedConfig.segments[0]?.dialogue?.[0]) {
-        clonedConfig.segments[0].dialogue[0].text = String(spec.line || spec.text || clonedConfig.segments[0].dialogue[0].text);
-        clonedConfig.segments[0].pacing = evaluateDialoguePacing(
-          clonedConfig.segments[0].dialogue,
-          clonedConfig.segments[0].durationSec,
-        );
-        clonedConfig.segments[0].status = 'pending';
-        clonedConfig.segments[0].videoMedia = null;
+      if (clonedConfig.segments[0]) {
+        const first = clonedConfig.segments[0];
+        if (first.dialogue?.[0] && (spec.line || spec.text)) {
+          first.dialogue[0].text = String(spec.line || spec.text);
+          first.pacing = evaluateDialoguePacing(first.dialogue, first.durationSec);
+        }
+        // 无论有无台词，新开头都必须重拍：清视频/尾帧/QC/任务标识
+        first.status = 'pending';
+        first.videoMedia = null;
+        first.lastFrameMedia = null;
+        first.qcReport = null;
+        first.taskId = '';
+        first.model = '';
+        first.error = '';
       }
       // 第 2、3 段直接复用原项目已生成的视频素材，实现 60%+ 算力节省
       const reusedSegments = clonedConfig.segments.slice(1).filter((s) => Boolean(s.videoMedia?.id)).length;
@@ -559,11 +948,15 @@ export function createDramaEngine({
     }),
     createDramaProject,
     updateDramaProject,
-    generateDramaAnchors,
-    generateDramaSegment,
-    assembleDramaFinal,
-    runFullDramaProduction,
-    remixDramaHooks,
+    generateDramaAnchors: (projectId, options) => withGuard(projectId, 'anchors', () => generateDramaAnchorsInternal(projectId, options)),
+    generateDramaSegment: (projectId, segmentIndex, options) => withGuard(
+      projectId,
+      `segment:${Number(segmentIndex)}`,
+      () => generateDramaSegmentInternal(projectId, segmentIndex, options),
+    ),
+    assembleDramaFinal: (projectId) => withGuard(projectId, 'assemble', () => assembleDramaFinalInternal(projectId)),
+    runFullDramaProduction: (projectId) => withGuard(projectId, 'produce', () => runFullDramaProductionInternal(projectId)),
+    remixDramaHooks: (projectId, options) => withGuard(projectId, 'remix', () => remixDramaHooksInternal(projectId, options)),
     trimDialogue: ({ dialogue, durationSec }) => {
       const compacted = compactDialogueForDuration(dialogue, durationSec);
       return {

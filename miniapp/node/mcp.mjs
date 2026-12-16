@@ -724,7 +724,7 @@ export const MCP_TOOLS = [
   },
   {
     name: 'commerce_create_drama_project',
-    description: 'v3.4 一键创建小白友好 30s 短剧带货项目（自动配置 2 人默认卡司、8s+12s+10s 三幕 H3 分段节奏、冲突不露货→道具反转→挂车转化对白脚本），可选立即生成角色定妆与主场景锚点。',
+    description: 'v3.4 一键创建小白友好 30s 短剧带货项目（自动配置 2 人默认卡司、8s+12s+10s 三幕 H3 分段节奏、冲突不露货→道具反转→挂车转化对白脚本），创建后可用 commerce_manage_cast 生成角色定妆与主场景锚点。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1281,7 +1281,10 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
       if (toolName === 'commerce_regenerate_drama_segment') {
         const action = String(args?.action || '').trim();
         if (action === 'generate_segment') {
-          const result = await pipeline.dramaEngine.generateDramaSegment(args.projectId, Number(args.segmentIndex ?? 0), { force: true });
+          if (!Number.isInteger(args.segmentIndex)) {
+            throw Object.assign(new Error('generate_segment 必须提供整数 segmentIndex（0/1/2）'), { code: 'INVALID_ARGUMENTS' });
+          }
+          const result = await pipeline.dramaEngine.generateDramaSegment(args.projectId, args.segmentIndex, { force: true });
           return jsonRpcResult(res, id, toolSuccess({ ok: true, segment: result.segment, routing: result.routing }));
         }
         if (action === 'remix_hooks') {

@@ -44,7 +44,7 @@ export async function handleV34DramaRoutes({
 
   const anchorsMatch = /^\/api\/drama\/projects\/([A-Za-z0-9_-]+)\/anchors$/.exec(path);
   if (anchorsMatch && req.method === 'POST') {
-    const body = await readJsonBody(req).catch(() => ({}));
+    const body = await readJsonBody(req);
     const result = await drama.generateDramaAnchors(anchorsMatch[1], {
       target: body?.target || 'all',
       castId: body?.castId || '',
@@ -55,7 +55,7 @@ export async function handleV34DramaRoutes({
 
   const segMatch = /^\/api\/drama\/projects\/([A-Za-z0-9_-]+)\/segments\/(\d+)\/generate$/.exec(path);
   if (segMatch && req.method === 'POST') {
-    const body = await readJsonBody(req).catch(() => ({}));
+    const body = await readJsonBody(req);
     const result = await drama.generateDramaSegment(segMatch[1], Number(segMatch[2]), {
       force: body?.force !== false,
     });
@@ -72,7 +72,7 @@ export async function handleV34DramaRoutes({
 
   const remixMatch = /^\/api\/drama\/projects\/([A-Za-z0-9_-]+)\/remix-hooks$/.exec(path);
   if (remixMatch && req.method === 'POST') {
-    const body = await readJsonBody(req).catch(() => ({}));
+    const body = await readJsonBody(req);
     const result = await drama.remixDramaHooks(remixMatch[1], {
       hooks: body?.hooks || [],
     });

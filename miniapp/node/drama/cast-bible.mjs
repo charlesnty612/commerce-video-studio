@@ -69,6 +69,12 @@ export function normalizeDramaConfig(raw = {}) {
       videoMedia: seg?.videoMedia || null,
       lastFrameMedia: seg?.lastFrameMedia || null,
       qcReport: seg?.qcReport || null,
+      // 已付费的云端任务标识必须跨 normalize/update 保留，否则轮询/恢复无从下手
+      taskId: String(seg?.taskId || '').trim(),
+      model: String(seg?.model || '').trim(),
+      h3Routing: seg?.h3Routing && typeof seg.h3Routing === 'object' ? seg.h3Routing : null,
+      compiledPrompt: String(seg?.compiledPrompt || ''),
+      error: String(seg?.error || ''),
     };
   });
 
@@ -91,7 +97,10 @@ export function normalizeDramaConfig(raw = {}) {
     scene,
     cast,
     segments,
-    jCutLeadSec: Math.max(0, Math.min(0.8, Number(raw?.jCutLeadSec ?? 0.3))),
+    jCutLeadSec: (() => {
+      const v = Number(raw?.jCutLeadSec ?? 0.3);
+      return Number.isFinite(v) ? Math.max(0, Math.min(0.8, v)) : 0.3;
+    })(),
     showEpisodeBadge: raw?.showEpisodeBadge !== false,
     implantRhythm: evaluateImplantRhythm(segments),
   };
@@ -151,6 +160,10 @@ export function buildSegmentVideoPrompt({ segment, dramaConfig, productName = ''
  * MiniMax H3 分段一致性路由器：
  * 根据当前段序与衔接策略，自动选择 FL2VA 首尾帧接力或 Collection 多参考锚定模式。
  */
+function isPublicHttpUrl(url) {
+  return /^https?:\/\//i.test(String(url || '').trim());
+}
+
 export function selectSegmentH3Strategy({
   segmentIndex = 0,
   segment = {},
@@ -161,19 +174,24 @@ export function selectSegmentH3Strategy({
   referenceAudioUrls = [],
 } = {}) {
   const strategy = normalizeTransitionStrategy(segment?.transitionStrategy, segmentIndex);
+  // 只把公网 http(s) URL 喂给云端 provider，本地 /api/media/ 路径一律过滤
   const castUrls = (dramaConfig?.cast || [])
     .filter((c) => !segment?.castIds?.length || segment.castIds.includes(c.id))
     .map((c) => c.avatarUrl)
-    .filter(Boolean);
-  const sceneUrl = dramaConfig?.scene?.anchorUrl || '';
-  const propUrls = segment?.productVisible ? (Array.isArray(productImageUrls) ? productImageUrls.filter(Boolean) : []) : [];
+    .filter(isPublicHttpUrl);
+  const sceneUrl = isPublicHttpUrl(dramaConfig?.scene?.anchorUrl) ? dramaConfig.scene.anchorUrl : '';
+  const propUrls = segment?.productVisible
+    ? (Array.isArray(productImageUrls) ? productImageUrls.filter(isPublicHttpUrl) : [])
+    : [];
+  const publicPrevLastFrameUrl = isPublicHttpUrl(prevLastFrameUrl) ? prevLastFrameUrl : '';
+  const publicPrevVideoUrl = isPublicHttpUrl(prevVideoUrl) ? prevVideoUrl : '';
 
   // 1) 同场景连续动作且具备上段清晰尾帧 -> FL2VA 首帧接力（连续性最强）
-  if (segmentIndex > 0 && strategy === 'chain_last_frame' && prevLastFrameUrl) {
+  if (segmentIndex > 0 && strategy === 'chain_last_frame' && publicPrevLastFrameUrl) {
     return {
       strategy: 'chain_last_frame',
       h3Mode: 'firstFrame',
-      firstFrameUrl: prevLastFrameUrl,
+      firstFrameUrl: publicPrevLastFrameUrl,
       lastFrameUrl: '',
       referenceImageUrls: [],
       referenceVideos: [],
@@ -184,12 +202,12 @@ export function selectSegmentH3Strategy({
 
   // 2) 首段或正反打切景别 -> H3 多参考 Collection 模式（最多 9 张参考图 + 上段视频光影锚点）
   const dedupedImages = [];
-  for (const url of [...castUrls, sceneUrl, ...propUrls, prevLastFrameUrl]) {
+  for (const url of [...castUrls, sceneUrl, ...propUrls, publicPrevLastFrameUrl]) {
     if (url && !dedupedImages.includes(url)) dedupedImages.push(url);
   }
   const referenceImageUrls = dedupedImages.slice(0, 9);
-  const referenceVideos = segmentIndex > 0 && prevVideoUrl ? [prevVideoUrl] : [];
-  const audioRefs = Array.isArray(referenceAudioUrls) ? referenceAudioUrls.filter(Boolean).slice(0, 3) : [];
+  const referenceVideos = segmentIndex > 0 && publicPrevVideoUrl ? [publicPrevVideoUrl] : [];
+  const audioRefs = Array.isArray(referenceAudioUrls) ? referenceAudioUrls.filter(isPublicHttpUrl).slice(0, 3) : [];
 
   return {
     strategy: segmentIndex === 0 ? 'opening_collection' : 'cut_collection',

@@ -18,8 +18,10 @@ import {
   buildCharacterPortraitPrompt,
   buildSceneAnchorPrompt,
   buildSegmentVideoPrompt,
+  normalizeDramaConfig,
   selectSegmentH3Strategy,
 } from '../miniapp/node/drama/cast-bible.mjs';
+import { handleV34DramaRoutes } from '../miniapp/node/routes/v34-drama.mjs';
 import { createDramaEngine } from '../miniapp/node/drama/engine.mjs';
 import { SFX_PRESETS, generateSfxWavBuffer } from '../miniapp/node/audio-fx.mjs';
 import { generateDramaAssDocument } from '../miniapp/node/post-production.mjs';
@@ -198,16 +200,19 @@ test('v3.4 drama engine E2E: create, anchors, H3 segment chaining, hook remix & 
       '-c:v', 'libx264', '-pix_fmt', 'yuv420p', fakeClipPath,
     ], { stdio: 'ignore' });
 
+    // 真实契约 mock：generateImage 直出本地 media（url=/api/media/<id>），
+    // submitVideo 只返回 { taskId, model }，queryVideo 先 pending 后 done
     const submittedCalls = [];
+    const queryCalls = [];
+    const pendingTasks = new Map();
     const fakeMatrix = {
       async generateImage({ projectId }) {
-        const saved = await mediaStore.saveBuffer(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), {
+        return mediaStore.saveBuffer(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), {
           filename: 'anchor.png',
           kind: 'image',
           mimeType: 'image/png',
           projectId,
         });
-        return { media: { ...saved, remoteUrl: `https://cdn.test/${saved.id}.png` } };
       },
       async submitVideo(args) {
         submittedCalls.push(args);
@@ -217,17 +222,34 @@ test('v3.4 drama engine E2E: create, anchors, H3 segment chaining, hook remix & 
           mimeType: 'video/mp4',
           projectId: args.projectId,
         });
-        return { media: saved };
+        const taskId = `task_${submittedCalls.length}`;
+        pendingTasks.set(taskId, { media: saved, polls: 0 });
+        return { taskId, model: args.model };
+      },
+      async queryVideo({ taskId, model }) {
+        queryCalls.push({ taskId, model });
+        const task = pendingTasks.get(taskId);
+        task.polls += 1;
+        if (task.polls < 2) return { state: 'pending', providerStatus: 'processing' };
+        return { state: 'done', media: task.media, providerUrl: `https://cdn.test/${taskId}.mp4` };
       },
     };
 
+    const uploadCalls = [];
     const ffmpeg = createFfmpeg({});
     const dramaEngine = createDramaEngine({
       store,
       mediaStore,
       matrixClient: fakeMatrix,
       ffmpeg,
-      providerUploader: { ensurePublicUrl: async (rec) => `https://cdn.test/${rec.id}` },
+      providerUploader: {
+        async upload(filePath) {
+          uploadCalls.push(filePath);
+          return { url: `https://cdn.test/up/${uploadCalls.length}` };
+        },
+      },
+      pollIntervalMs: 1,
+      pollTimeoutMs: 5000,
     });
 
     const proj = await dramaEngine.createDramaProject({
@@ -240,6 +262,11 @@ test('v3.4 drama engine E2E: create, anchors, H3 segment chaining, hook remix & 
 
     const anchorRes = await dramaEngine.generateDramaAnchors(proj.id, { target: 'all' });
     assert.equal(anchorRes.generated.length, 3); // 1 scene + 2 cast
+    // 锚点存的是经 uploader 转的公网 URL，不是本地 /api/media/ 路径
+    assert.match(anchorRes.project.dramaConfig.scene.anchorUrl, /^https:\/\/cdn\.test\//);
+    for (const member of anchorRes.project.dramaConfig.cast) {
+      assert.match(member.avatarUrl, /^https:\/\/cdn\.test\//);
+    }
 
     // 生成第 1 段（collection）、第 2 段（cut_collection 含上段尾帧+视频）、第 3 段（chain_last_frame FL2VA）
     const s0 = await dramaEngine.generateDramaSegment(proj.id, 0);
@@ -250,6 +277,26 @@ test('v3.4 drama engine E2E: create, anchors, H3 segment chaining, hook remix & 
     const s2 = await dramaEngine.generateDramaSegment(proj.id, 2);
     assert.equal(s2.routing.strategy, 'chain_last_frame');
     assert.ok(s2.routing.firstFrameUrl.includes('https://cdn.test/'));
+
+    // 真正提交给 submitVideo 的参数：全部公网 URL、无本地路径，且轮询到 done
+    assert.equal(submittedCalls.length, 3);
+    assert.equal(submittedCalls[0].model, 'MiniMax-H3');
+    assert.equal(submittedCalls[0].mode, 'collection');
+    assert.equal(submittedCalls[0].referenceImageUrls.length, 3); // 2 定妆 + 1 场景
+    assert.ok(submittedCalls[0].referenceImageUrls.every((u) => u.startsWith('https://cdn.test/')));
+    assert.ok(submittedCalls[1].referenceImageUrls.every((u) => u.startsWith('https://')));
+    assert.equal(submittedCalls[1].referenceVideos.length, 1);
+    assert.match(submittedCalls[1].referenceVideos[0], /^https:\/\//);
+    assert.equal(submittedCalls[2].mode, 'firstFrame');
+    assert.match(submittedCalls[2].firstFrameUrl, /^https:\/\/cdn\.test\//);
+    for (const call of submittedCalls) {
+      const allUrls = [call.firstFrameUrl, call.lastFrameUrl, ...(call.referenceImageUrls || []), ...(call.referenceVideos || [])];
+      assert.ok(allUrls.every((u) => !u || !u.includes('/api/media/')), '不得把本地路径喂给云端');
+    }
+    assert.ok(queryCalls.length >= 6, '每段应至少轮询 pending + done 两次');
+    const afterSegs = await store.getProject(proj.id);
+    assert.equal(afterSegs.dramaConfig.segments[0].taskId, 'task_1');
+    assert.equal(afterSegs.dramaConfig.segments[0].status, 'done');
 
     // 一键换 3 个开头测爆款：后 2 段直接复用已生成素材
     const remix = await dramaEngine.remixDramaHooks(proj.id);
@@ -302,16 +349,16 @@ test('v3.4 self-audit regressions: MiniMax-H3 model, direct media unwrap, upload
     ], { stdio: 'ignore' });
 
     const submitted = [];
+    const pendingTasks = new Map();
     const realLikeMatrix = {
-      // 模拟真实 matrix-client.mjs：直接返回保存后的 media 对象而非 { media }
+      // 真实契约：generateImage 直出本地 media；submitVideo 只回 taskId，queryVideo 轮询
       async generateImage({ projectId }) {
-        const saved = await mediaStore.saveBuffer(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), {
+        return mediaStore.saveBuffer(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), {
           filename: 'direct-anchor.png',
           kind: 'image',
           mimeType: 'image/png',
           projectId,
         });
-        return { ...saved, providerUrl: `https://cdn.real/${saved.id}.png` };
       },
       async submitVideo(args) {
         submitted.push(args);
@@ -321,7 +368,12 @@ test('v3.4 self-audit regressions: MiniMax-H3 model, direct media unwrap, upload
           mimeType: 'video/mp4',
           projectId: args.projectId,
         });
-        return { taskId: `task_${submitted.length}`, model: args.model, media: saved };
+        const taskId = `task_${submitted.length}`;
+        pendingTasks.set(taskId, saved);
+        return { taskId, model: args.model };
+      },
+      async queryVideo({ taskId }) {
+        return { state: 'done', media: pendingTasks.get(taskId) };
       },
     };
 
@@ -338,6 +390,8 @@ test('v3.4 self-audit regressions: MiniMax-H3 model, direct media unwrap, upload
           return { url: `https://cdn.real/up/${uploadCalls.length}` };
         },
       },
+      pollIntervalMs: 1,
+      pollTimeoutMs: 5000,
     });
 
     // 1. 404 / 400 错误应携带 server.mjs 识别的 err.status 与 err.code
@@ -365,7 +419,14 @@ test('v3.4 self-audit regressions: MiniMax-H3 model, direct media unwrap, upload
     assert.equal(submitted[1].model, 'MiniMax-H3');
     assert.ok(uploadCalls.length >= 1, '应调用真实 providerUploader.upload(filePath)');
 
-    // 3. 真实 FFmpeg assembleDramaFinal 端到端合成（clipPaths / assPath / sfx 契约一致）
+    // 3. 缺段 assemble 必须拒绝并列出缺哪段，不报 done
+    await assert.rejects(
+      () => dramaEngine.assembleDramaFinal(proj.id),
+      (err) => err.status === 400 && err.message.includes('第 3 段'),
+    );
+    await dramaEngine.generateDramaSegment(proj.id, 2);
+
+    // 4. 真实 FFmpeg assembleDramaFinal 端到端合成（clipPaths / assPath / sfx 契约一致）
     const assembled = await dramaEngine.assembleDramaFinal(proj.id);
     assert.equal(assembled.project.status, 'done');
     assert.ok(assembled.project.outputVideo?.id, '应输出真实合成后的短剧 MP4');
@@ -373,7 +434,7 @@ test('v3.4 self-audit regressions: MiniMax-H3 model, direct media unwrap, upload
     const outStat = await stat(outMeta.filePath);
     assert.ok(outStat.size > 1000);
 
-    // 4. 媒体回收保护必须覆盖短剧场景锚点、演员定妆照、分段视频与尾帧
+    // 5. 媒体回收保护必须覆盖短剧场景锚点、演员定妆照、分段视频与尾帧
     const assetHandlers = createAssetHandlers({
       store,
       mediaStore,
@@ -387,6 +448,285 @@ test('v3.4 self-audit regressions: MiniMax-H3 model, direct media unwrap, upload
     assert.ok(protectedIds.has(latest.dramaConfig.cast[0].avatarMediaId));
     assert.ok(protectedIds.has(latest.dramaConfig.segments[0].videoMedia.id));
     assert.ok(protectedIds.has(latest.dramaConfig.segments[0].lastFrameMedia.id));
+
+    ffmpeg.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('v3.4 review regressions: polling failure states, guards, non-drama rejection, taskId retention', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'cvs-v34-guard-'));
+  try {
+    const store = await createStore(dir);
+    const mediaStore = await createMediaStore(dir);
+    const fakeClipPath = join(dir, 'clip.mp4');
+    execFileSync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'color=c=0x1e293b:s=360x640:r=24:d=1.0',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', fakeClipPath,
+    ], { stdio: 'ignore' });
+
+    // normalize 保留任务标识，jCutLeadSec NaN 钳制
+    const normalized = normalizeDramaConfig({
+      jCutLeadSec: 'abc',
+      segments: [{ taskId: 't1', model: 'MiniMax-H3', compiledPrompt: 'p', h3Routing: { strategy: 'x' } }],
+    });
+    assert.equal(normalized.jCutLeadSec, 0.3);
+    assert.equal(normalizeDramaConfig({ jCutLeadSec: 5 }).jCutLeadSec, 0.8);
+    assert.equal(normalized.segments[0].taskId, 't1');
+    assert.equal(normalized.segments[0].model, 'MiniMax-H3');
+    assert.equal(normalized.segments[0].compiledPrompt, 'p');
+    assert.equal(normalized.segments[0].h3Routing.strategy, 'x');
+
+    let submitImpl = null;
+    let queryImpl = null;
+    const matrix = {
+      async generateImage({ projectId }) {
+        return mediaStore.saveBuffer(Buffer.from([0x89, 0x50, 0x4e, 0x47]), {
+          filename: 'a.png', kind: 'image', mimeType: 'image/png', projectId,
+        });
+      },
+      async submitVideo(args) {
+        if (submitImpl) return submitImpl(args);
+        const saved = await mediaStore.saveBuffer(await readFile(fakeClipPath), {
+          filename: 'seg.mp4', kind: 'video', mimeType: 'video/mp4', projectId: args.projectId,
+        });
+        matrix._lastMedia = saved;
+        return { taskId: 'task_ok', model: args.model };
+      },
+      async queryVideo(args) {
+        if (queryImpl) return queryImpl(args);
+        return { state: 'done', media: matrix._lastMedia };
+      },
+    };
+    let uploadSeq = 0;
+    const engine = createDramaEngine({
+      store,
+      mediaStore,
+      matrixClient: matrix,
+      ffmpeg: createFfmpeg({}),
+      providerUploader: { upload: async () => ({ url: `https://cdn.test/up/${++uploadSeq}` }) },
+      pollIntervalMs: 1,
+      pollTimeoutMs: 5000,
+    });
+
+    const proj = await engine.createDramaProject({ productName: '测试商品' });
+
+    // anchors 参数校验与 matrix 缺失不吞成成功
+    await assert.rejects(() => engine.generateDramaAnchors(proj.id, { target: 'bogus' }), (e) => e.status === 400);
+    await assert.rejects(() => engine.generateDramaAnchors(proj.id, { target: 'cast', castId: 'nope' }), (e) => e.status === 400);
+    const noMatrixEngine = createDramaEngine({ store, mediaStore, matrixClient: {}, ffmpeg: null, providerUploader: null });
+    await assert.rejects(() => noMatrixEngine.generateDramaAnchors(proj.id, { target: 'all' }), (e) => e.status === 503);
+
+    await engine.generateDramaAnchors(proj.id, { target: 'all' });
+
+    // 同段重复 generate / produce 并发被在途守卫拒绝（force 也不绕过）
+    let releaseSubmit;
+    submitImpl = () => new Promise((resolve) => { releaseSubmit = resolve; });
+    const firstGen = engine.generateDramaSegment(proj.id, 0, { force: true });
+    await new Promise((r) => setTimeout(r, 30));
+    await assert.rejects(() => engine.generateDramaSegment(proj.id, 0, { force: true }), (e) => e.status === 409);
+    await assert.rejects(() => engine.runFullDramaProduction(proj.id), (e) => e.status === 409);
+    const savedSeg = await mediaStore.saveBuffer(await readFile(fakeClipPath), {
+      filename: 'seg0.mp4', kind: 'video', mimeType: 'video/mp4', projectId: proj.id,
+    });
+    matrix._lastMedia = savedSeg;
+    submitImpl = null;
+    releaseSubmit({ taskId: 'task_seg0', model: 'MiniMax-H3' });
+    const seg0 = await firstGen;
+    assert.equal(seg0.segment.status, 'done');
+    assert.equal(seg0.segment.taskId, 'task_seg0');
+
+    // taskId 经 update 保留（改第 2 段台词不动第 1 段）
+    const cur = await store.getProject(proj.id);
+    const cfgCopy = JSON.parse(JSON.stringify(cur.dramaConfig));
+    cfgCopy.segments[1].dialogue[0].text = '改过的台词';
+    const updated = await engine.updateDramaProject(proj.id, { dramaConfig: cfgCopy });
+    assert.equal(updated.dramaConfig.segments[0].taskId, 'task_seg0');
+    assert.ok(updated.dramaConfig.segments[0].videoMedia?.id);
+
+    // 改第 1 段台词使该段素材失效
+    const cfgCopy2 = JSON.parse(JSON.stringify(updated.dramaConfig));
+    cfgCopy2.segments[0].dialogue[0].text = '全新开头台词';
+    const updated2 = await engine.updateDramaProject(proj.id, { dramaConfig: cfgCopy2 });
+    assert.equal(updated2.dramaConfig.segments[0].videoMedia, null);
+    assert.equal(updated2.dramaConfig.segments[0].status, 'pending');
+    assert.equal(updated2.dramaConfig.segments[0].taskId, '');
+
+    // avatarMediaId 被 update 改动时旧 avatarUrl 失效并重新解析公网 URL
+    const newAvatar = await mediaStore.saveBuffer(Buffer.from([0x89, 0x50]), {
+      filename: 'new-avatar.png', kind: 'image', mimeType: 'image/png', projectId: proj.id,
+    });
+    const cfgCopy3 = JSON.parse(JSON.stringify(updated2.dramaConfig));
+    const oldAvatarUrl = cfgCopy3.cast[0].avatarUrl;
+    cfgCopy3.cast[0].avatarMediaId = newAvatar.id;
+    const updated3 = await engine.updateDramaProject(proj.id, { dramaConfig: cfgCopy3 });
+    assert.match(updated3.dramaConfig.cast[0].avatarUrl, /^https:\/\/cdn\.test\/up\//);
+    assert.notEqual(updated3.dramaConfig.cast[0].avatarUrl, oldAvatarUrl);
+
+    // submit 抛错 -> 段状态 failed 不卡 running
+    submitImpl = async () => { throw new Error('submit boom'); };
+    await assert.rejects(() => engine.generateDramaSegment(proj.id, 0), /submit boom/);
+    let latest = await store.getProject(proj.id);
+    assert.equal(latest.dramaConfig.segments[0].status, 'failed');
+    submitImpl = null;
+
+    // query 抛错 -> failed 且 taskId 已落盘保留
+    queryImpl = async () => { throw new Error('query boom'); };
+    await assert.rejects(() => engine.generateDramaSegment(proj.id, 0), /query boom/);
+    latest = await store.getProject(proj.id);
+    assert.equal(latest.dramaConfig.segments[0].status, 'failed');
+    assert.equal(latest.dramaConfig.segments[0].taskId, 'task_ok');
+    queryImpl = null;
+
+    // 非 drama 项目拒绝一切短剧操作
+    const normal = await store.saveProject({
+      id: 'prj_normal1', sceneId: 'template', productName: '普通项目', shots: [{ id: 's1' }],
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    });
+    await assert.rejects(() => engine.updateDramaProject(normal.id, {}), (e) => e.status === 400);
+    await assert.rejects(() => engine.generateDramaAnchors(normal.id, { target: 'all' }), (e) => e.status === 400);
+    await assert.rejects(() => engine.generateDramaSegment(normal.id, 0), (e) => e.status === 400);
+    await assert.rejects(() => engine.runFullDramaProduction(normal.id), (e) => e.status === 400);
+    const normalAfter = await store.getProject(normal.id);
+    assert.equal(normalAfter.dramaConfig, undefined);
+    assert.deepEqual(normalAfter.shots, [{ id: 's1' }]);
+
+    // 路由层 readJsonBody 400 不再被吞成默认生成
+    let anchorsCalled = 0;
+    await assert.rejects(
+      () => handleV34DramaRoutes({
+        req: { method: 'POST' },
+        res: {},
+        path: `/api/drama/projects/${proj.id}/anchors`,
+        readJsonBody: async () => { throw Object.assign(new Error('请求体不是合法 JSON'), { status: 400 }); },
+        sendJson: () => {},
+        pipeline: { dramaEngine: { generateDramaAnchors: async () => { anchorsCalled += 1; } } },
+      }),
+      (e) => e.status === 400,
+    );
+    assert.equal(anchorsCalled, 0);
+
+    // MCP generate_segment 缺 segmentIndex 报错，不默认第 0 段
+    const fakeRes = {
+      statusCode: 0, headers: {}, body: '',
+      writeHead(code, h) { this.statusCode = code; this.headers = h; },
+      end(data) { this.body = data; },
+    };
+    await handleMcpRequest(
+      { method: 'POST', headers: {} },
+      fakeRes,
+      {
+        jsonrpc: '2.0', id: 7, method: 'tools/call',
+        params: { name: 'commerce_regenerate_drama_segment', arguments: { action: 'generate_segment', projectId: proj.id } },
+      },
+      { context: {}, store, pipeline: { dramaEngine: engine }, batchManager: null, scheduler: null },
+    );
+    const mcpResult = JSON.parse(fakeRes.body).result;
+    assert.equal(mcpResult.isError, true);
+    assert.ok(mcpResult.content[0].text.includes('segmentIndex'));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('v3.4 review regressions: TTS assemble keeps full duration, all-TTS-fail keeps sfx', async (t) => {
+  try {
+    execFileSync('ffmpeg', ['-version'], { stdio: 'ignore' });
+  } catch {
+    t.skip('ffmpeg 不可用，跳过真实组装时长测试');
+    return;
+  }
+  const dir = await mkdtemp(join(tmpdir(), 'cvs-v34-tts-'));
+  try {
+    const store = await createStore(dir);
+    const mediaStore = await createMediaStore(dir);
+    const clipPath = join(dir, 'clip3s.mp4');
+    execFileSync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'color=c=0x334155:s=360x640:r=24:d=3',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clipPath,
+    ], { stdio: 'ignore' });
+    const ttsPath = join(dir, 'tts.wav');
+    execFileSync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100:duration=0.4',
+      '-ac', '1', ttsPath,
+    ], { stdio: 'ignore' });
+
+    let ttsShouldFail = false;
+    const pendingTasks = new Map();
+    let submitSeq = 0;
+    const matrix = {
+      async generateImage({ projectId }) {
+        return mediaStore.saveBuffer(Buffer.from([0x89, 0x50, 0x4e, 0x47]), {
+          filename: 'a.png', kind: 'image', mimeType: 'image/png', projectId,
+        });
+      },
+      async submitVideo(args) {
+        submitSeq += 1;
+        const saved = await mediaStore.saveBuffer(await readFile(clipPath), {
+          filename: `seg${submitSeq}.mp4`, kind: 'video', mimeType: 'video/mp4', projectId: args.projectId,
+        });
+        pendingTasks.set(`task_${submitSeq}`, saved);
+        return { taskId: `task_${submitSeq}`, model: args.model };
+      },
+      async queryVideo({ taskId }) {
+        return { state: 'done', media: pendingTasks.get(taskId) };
+      },
+      async synthesizeSpeech({ projectId }) {
+        if (ttsShouldFail) throw new Error('tts down');
+        return mediaStore.saveBuffer(await readFile(ttsPath), {
+          filename: 'tts.wav', kind: 'audio', mimeType: 'audio/wav', projectId,
+        });
+      },
+    };
+    let uploadSeq = 0;
+    const ffmpeg = createFfmpeg({});
+    const engine = createDramaEngine({
+      store,
+      mediaStore,
+      matrixClient: matrix,
+      ffmpeg,
+      providerUploader: { upload: async () => ({ url: `https://cdn.test/up/${++uploadSeq}` }) },
+      pollIntervalMs: 1,
+      pollTimeoutMs: 5000,
+    });
+
+    const proj = await engine.createDramaProject({ productName: '时长测试商品' });
+    await engine.generateDramaAnchors(proj.id, { target: 'all' });
+    for (let i = 0; i < 3; i += 1) await engine.generateDramaSegment(proj.id, i);
+
+    // 3 段各 3s 素材（计划 8/12/10 被实际时长截到 3s）-> 成片应 ≈9s，不被第一句 TTS 截断
+    const assembled = await engine.assembleDramaFinal(proj.id);
+    assert.equal(assembled.project.status, 'done');
+    assert.equal(assembled.ttsFailedCount, 0);
+    const outMeta = await mediaStore.getMeta(assembled.project.outputVideo.id);
+    const info = await ffmpeg.probe(outMeta.filePath);
+    assert.equal(info.hasAudio, true);
+    assert.ok(info.duration > 8.4 && info.duration < 9.6, `成片时长应≈9s，实际 ${info.duration}`);
+
+    // 全部 TTS 失败：仍合成、sfx 保留、文案如实、时长不塌
+    ttsShouldFail = true;
+    const assembled2 = await engine.assembleDramaFinal(proj.id);
+    assert.equal(assembled2.project.status, 'done');
+    assert.ok(assembled2.ttsFailedCount > 0);
+    assert.ok(assembled2.warnings.some((w) => w.includes('配音合成失败')));
+    assert.ok(assembled2.project.stageLabel.includes('配音合成失败'));
+    const outMeta2 = await mediaStore.getMeta(assembled2.project.outputVideo.id);
+    const info2 = await ffmpeg.probe(outMeta2.filePath);
+    assert.equal(info2.hasAudio, true, '无 TTS 时 sfx 音轨应保留');
+    assert.ok(info2.duration > 8.4 && info2.duration < 9.6, `无 TTS 成片时长应≈9s，实际 ${info2.duration}`);
+
+    // ffmpeg 缺失：状态 failed、抛错、不拿分段冒充成片
+    const noFfmpegEngine = createDramaEngine({
+      store, mediaStore, matrixClient: matrix, ffmpeg: null,
+      providerUploader: { upload: async () => ({ url: 'https://cdn.test/x' }) },
+    });
+    await assert.rejects(() => noFfmpegEngine.assembleDramaFinal(proj.id), (e) => e.status === 503);
+    const afterFail = await store.getProject(proj.id);
+    assert.equal(afterFail.status, 'failed');
+    assert.ok(afterFail.stageLabel.includes('合成失败'));
+    assert.equal(afterFail.outputVideo.id, assembled2.project.outputVideo.id);
+    assert.notEqual(afterFail.outputVideo.id, afterFail.dramaConfig.segments[0].videoMedia.id);
 
     ffmpeg.dispose();
   } finally {
