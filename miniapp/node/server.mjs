@@ -22,7 +22,6 @@ import { handleV3ExtensionRoutes } from './routes/v3-extensions.mjs';
 
 const SURFACE_PATH = '/studio';
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
-const MAX_UPLOAD_BYTES = 256 * 1024 * 1024;
 const RAW_BODY_PATHS = new Set(['/api/media/upload']);
 const BODY_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const SECURITY_CSP = [
@@ -41,6 +40,7 @@ function applySecurityHeaders(res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   res.setHeader('Content-Security-Policy', SECURITY_CSP);
 }
 
@@ -314,19 +314,6 @@ async function readJsonBody(req) {
   }
 }
 
-async function readRawBody(req, limit = MAX_UPLOAD_BYTES) {
-  const chunks = [];
-  let size = 0;
-  for await (const chunk of req) {
-    size += chunk.length;
-    if (size > limit) {
-      throw Object.assign(new Error('上传文件超过 256MB 限制'), { code: 'INVALID_ARGUMENTS', status: 413 });
-    }
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks);
-}
-
 /**
  * MiniApp Node entry point. Listens on `context.listen` before resolving and returns `{ dispose }`.
  */
@@ -559,9 +546,8 @@ export async function start(context) {
       const filename = url.searchParams.get('filename') || 'upload.bin';
       const kind = url.searchParams.get('kind') || 'image';
       const projectId = url.searchParams.get('projectId') || '';
-      const bytes = await readRawBody(req);
-      if (!bytes.length) return sendJson(res, 400, { error: '上传文件为空' });
-      const saved = await mediaStore.saveBuffer(bytes, { filename, kind, projectId });
+      // 直接流式落盘：避免把最大 256MB 的请求体整包 Buffer.concat 到内存。
+      const saved = await mediaStore.saveFromStream(req, { filename, kind, projectId });
       return sendJson(res, 200, {
         media: {
           id: saved.id,

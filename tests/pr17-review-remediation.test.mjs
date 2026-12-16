@@ -173,32 +173,32 @@ test('P2-1 media-store: saveFromUrl 流式落盘、校验 Content-Type、限制�
     const base = `http://127.0.0.1:${port}`;
     const mediaStore = createMediaStore(dir);
 
-    // 1. Valid stream download
-    const saved = await mediaStore.saveFromUrl(`${base}/ok.mp4`, { kind: 'video', projectId: 'p1', maxBytes: 2048 });
+    // 1. Valid stream download (local test server uses loopback, opt-in via allowPrivateHosts)
+    const saved = await mediaStore.saveFromUrl(`${base}/ok.mp4`, { kind: 'video', projectId: 'p1', maxBytes: 2048, allowPrivateHosts: true });
     assert.equal(saved.bytes, 1024);
     assert.equal(saved.mimeType, 'video/mp4');
 
     // 2. Reject non-media Content-Type
     await assert.rejects(
-      () => mediaStore.saveFromUrl(`${base}/bad-type.html`, { kind: 'video', maxBytes: 2048 }),
+      () => mediaStore.saveFromUrl(`${base}/bad-type.html`, { kind: 'video', maxBytes: 2048, allowPrivateHosts: true }),
       { code: 'INVALID_MEDIA_TYPE' },
     );
 
     // 3. Reject oversized Content-Length
     await assert.rejects(
-      () => mediaStore.saveFromUrl(`${base}/too-big-header.mp4`, { kind: 'video', maxBytes: 1000 }),
+      () => mediaStore.saveFromUrl(`${base}/too-big-header.mp4`, { kind: 'video', maxBytes: 1000, allowPrivateHosts: true }),
       { code: 'PAYLOAD_TOO_LARGE' },
     );
 
     // 4. Reject oversized chunked stream & clean up partial file
     await assert.rejects(
-      () => mediaStore.saveFromUrl(`${base}/too-big-stream.mp4`, { kind: 'video', maxBytes: 1000 }),
+      () => mediaStore.saveFromUrl(`${base}/too-big-stream.mp4`, { kind: 'video', maxBytes: 1000, allowPrivateHosts: true }),
       { code: 'PAYLOAD_TOO_LARGE' },
     );
 
     // 5. Reject empty response
     await assert.rejects(
-      () => mediaStore.saveFromUrl(`${base}/empty.mp4`, { kind: 'video', maxBytes: 1000 }),
+      () => mediaStore.saveFromUrl(`${base}/empty.mp4`, { kind: 'video', maxBytes: 1000, allowPrivateHosts: true }),
       /0 字节/,
     );
 
@@ -227,6 +227,7 @@ test('P2-4 & P3 server/mcp: 安全响应头与 MCP serverInfo.version === 3.3.0'
     assert.equal(htmlRes.headers.get('x-content-type-options'), 'nosniff');
     assert.equal(htmlRes.headers.get('x-frame-options'), 'SAMEORIGIN');
     assert.equal(htmlRes.headers.get('referrer-policy'), 'no-referrer');
+    assert.equal(htmlRes.headers.get('permissions-policy'), 'camera=(), microphone=(), geolocation=()');
     assert.ok(htmlRes.headers.get('content-security-policy')?.includes("default-src 'self'"));
 
     // Security headers on JSON & MCP initialize version

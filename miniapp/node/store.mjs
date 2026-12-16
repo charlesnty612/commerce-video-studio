@@ -1,90 +1,12 @@
-import { mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 
-const RETRYABLE_FS_CODES = ['EPERM', 'EBUSY', 'EACCES'];
+import { atomicWriteJson, readDirNames, readJsonFile, readJsonWithRecovery, unlinkWithRetry } from './fs-safe.mjs';
 
-/** Windows 上文件被短暂占用时（杀毒扫描、并发句柄）对可重试错误码稍作退避；其它错误或超过 5 次重试返回 false。 */
-async function waitForFsRetry(err, attempt) {
-  if (attempt >= 5 || !RETRYABLE_FS_CODES.includes(err?.code)) return false;
-  await new Promise((resolve) => { setTimeout(resolve, 20 * (attempt + 1)); });
-  return true;
-}
-
-async function atomicWriteJson(filePath, data) {
-  const tmp = `${filePath}.${randomUUID().slice(0, 8)}.tmp`;
-  await writeFile(tmp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-  // Windows 上 rename 覆盖已有文件偶尔会因杀毒扫描或并发句柄报 EPERM / EBUSY / EACCES，短暂重试即可恢复。
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      await rename(tmp, filePath);
-      return;
-    } catch (err) {
-      if (!(await waitForFsRetry(err, attempt))) {
-        await unlink(tmp).catch(() => {});
-        throw err;
-      }
-    }
-  }
-}
-
-/** 读取文本文件：仅 ENOENT 视为不存在并返回 null；EPERM/EBUSY/EACCES 重试后仍失败则抛错，不能误判为不存在。 */
-async function readTextFile(filePath) {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      return await readFile(filePath, 'utf8');
-    } catch (err) {
-      if (err?.code === 'ENOENT') return null;
-      if (!(await waitForFsRetry(err, attempt))) throw err;
-    }
-  }
-}
-
-/** 读取目录项：仅 ENOENT 视为空目录，其它错误按可重试规则处理后抛出。 */
-async function readDirNames(dirPath) {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      return await readdir(dirPath);
-    } catch (err) {
-      if (err?.code === 'ENOENT') return [];
-      if (!(await waitForFsRetry(err, attempt))) throw err;
-    }
-  }
-}
-
-/** 删除文件：仅忽略 ENOENT，EPERM/EBUSY/EACCES 重试后仍失败则抛出。 */
-async function unlinkWithRetry(filePath) {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      await unlink(filePath);
-      return;
-    } catch (err) {
-      if (err?.code === 'ENOENT') return;
-      if (!(await waitForFsRetry(err, attempt))) throw err;
-    }
-  }
-}
-
-/** 读取 JSON：只有文件不存在或解析失败才返回 fallback，瞬时锁错误必须抛出，避免把索引当成空数据。 */
+/** 读取列表/索引类 JSON：ENOENT 返回 fallback；可重试锁错误重试后仍抛错；损坏 JSON 先归档为 .orphan.<ts>.json 再返回 fallback。 */
 async function safeReadJson(filePath, fallback) {
-  const raw = await readTextFile(filePath);
-  if (raw === null) return fallback;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return fallback;
-  }
-}
-
-/** 区分「文件不存在」「文件损坏」与读取错误，避免误判；非 ENOENT 的读取错误直接抛出。 */
-async function readJsonFile(filePath) {
-  const raw = await readTextFile(filePath);
-  if (raw === null) return { exists: false, value: null };
-  try {
-    return { exists: true, value: JSON.parse(raw) };
-  } catch {
-    return { exists: true, value: null };
-  }
+  return readJsonWithRecovery(filePath, fallback, { label: 'store' });
 }
 
 function sanitizeProjectId(id) {

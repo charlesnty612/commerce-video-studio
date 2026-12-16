@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 
+import { atomicWriteJson, readJsonWithRecovery } from './fs-safe.mjs';
 import { normalizeWebhookChannel, sendWebhookNotification, validateWebhookUrl } from './webhook.mjs';
 
 /**
@@ -15,12 +16,6 @@ const BATCH_POLL_MS = 200;
 // 单项等待上限：与 batch.mjs 的单项超时一致，并给 8 镜等多镜作业（轮询上限 120 分钟）留足余量。
 const BATCH_SINGLE_TIMEOUT_MS = 35 * 60 * 1000;
 const BATCH_MULTI_TIMEOUT_MS = 130 * 60 * 1000;
-
-async function atomicWriteJson(filePath, data) {
-  const tmp = `${filePath}.${randomUUID().slice(0, 8)}.tmp`;
-  await writeFile(tmp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-  await rename(tmp, filePath);
-}
 
 function hasFailedBatchItems(batch) {
   if (!batch) return false;
@@ -44,14 +39,10 @@ export function createScheduler({ dataDir, pipeline, batchManager, emit, tickInt
     return next;
   }
 
+  /** ENOENT 视为空列表；瞬时锁错误重试后仍失败会抛错，损坏 JSON 先归档为 schedules.orphan.<ts>.json 再返回空列表。 */
   async function readSchedulesFromDisk() {
-    try {
-      const raw = await readFile(schedulesPath, 'utf8');
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
+    const parsed = await readJsonWithRecovery(schedulesPath, [], { label: 'scheduler' });
+    return Array.isArray(parsed) ? parsed : [];
   }
 
   async function listSchedules() {

@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+
+import { archiveCorruptJson, atomicWriteJson, readTextFile } from './fs-safe.mjs';
 
 /**
  * v3.2 额度账本与素材 ROI 成本核算模块。
@@ -50,38 +52,6 @@ function parseCreditPrice(value) {
   return num;
 }
 
-const RETRYABLE_FS_CODES = ['EPERM', 'EBUSY', 'EACCES'];
-
-async function waitForFsRetry(err, attempt) {
-  if (attempt >= 5 || !RETRYABLE_FS_CODES.includes(err?.code)) return false;
-  await new Promise((resolve) => { setTimeout(resolve, 20 * (attempt + 1)); });
-  return true;
-}
-
-async function readTextFile(filePath, readFileFn = readFile) {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      return await readFileFn(filePath, 'utf8');
-    } catch (err) {
-      if (err?.code === 'ENOENT') return null;
-      if (!(await waitForFsRetry(err, attempt))) throw err;
-    }
-  }
-}
-
-async function atomicWriteJson(filePath, data) {
-  const tmp = `${filePath}.${randomUUID().slice(0, 8)}.tmp`;
-  await writeFile(tmp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      await rename(tmp, filePath);
-      return;
-    } catch (err) {
-      if (!(await waitForFsRetry(err, attempt))) throw err;
-    }
-  }
-}
-
 export function createLedger(dataDir, { creditPriceCny = DEFAULT_CREDIT_PRICE_CNY, readFileImpl = readFile } = {}) {
   const configuredPrice = parseCreditPrice(creditPriceCny);
   const ledgerPath = join(dataDir, 'ledger.json');
@@ -95,15 +65,14 @@ export function createLedger(dataDir, { creditPriceCny = DEFAULT_CREDIT_PRICE_CN
 
   /** 兼容读取旧版数组格式与新版本对象格式（含截断计数）。 */
   async function readLedgerState() {
-    const raw = await readTextFile(ledgerPath, readFileImpl);
+    const raw = await readTextFile(ledgerPath, { readFileImpl });
     if (raw === null) return { entries: [], truncatedCount: 0 };
 
     let parsed;
     try {
       parsed = JSON.parse(raw);
     } catch (err) {
-      const orphanPath = join(dataDir, `ledger.orphan.${Date.now()}.json`);
-      await rename(ledgerPath, orphanPath).catch(() => {});
+      const orphanPath = await archiveCorruptJson(ledgerPath);
       console.warn(`[ledger] 账本文件损坏，已归档至 ${orphanPath}: ${err?.message || err}`);
       return { entries: [], truncatedCount: 0 };
     }

@@ -123,6 +123,15 @@ export function createMatrixClient(context, mediaStore) {
   let inventoryAt = 0;
   let callChain = Promise.resolve();
 
+  // 测试环境里的 mock 连接器把产物 CDN 起在 127.0.0.1；仅在显式配置或 Node 测试运行器下
+  // 放行私网下载，生产环境的厂商返回 URL 仍完整走 SSRF / 重定向校验。
+  function mediaDownloadOptions(options = {}) {
+    const allowPrivateHosts = options.allowPrivateHosts === true
+      || context?.allowPrivateMediaHosts === true
+      || Boolean(process.env.NODE_TEST_CONTEXT);
+    return allowPrivateHosts ? { ...options, allowPrivateHosts: true } : options;
+  }
+
   function connector() {
     return context.connector ?? context.hostConnector ?? null;
   }
@@ -223,7 +232,7 @@ export function createMatrixClient(context, mediaStore) {
       }
       if (!url) continue;
       if (mediaStore) {
-        const saved = await mediaStore.saveFromUrl(url, { kind, projectId });
+        const saved = await mediaStore.saveFromUrl(url, mediaDownloadOptions({ kind, projectId }));
         media.push(saved);
       } else {
         media.push({ url, kind, providerUrl: url });
@@ -428,7 +437,7 @@ export function createMatrixClient(context, mediaStore) {
       if (!url) {
         throw Object.assign(new Error('视频已生成完成但未返回下载地址'), { code: 'MEDIA_MISSING' });
       }
-      const saved = await mediaStore.saveFromUrl(url, { kind: 'video', projectId });
+      const saved = await mediaStore.saveFromUrl(url, mediaDownloadOptions({ kind: 'video', projectId }));
       return { state: 'done', media: saved, providerUrl: url };
     }
     if (status === 'failed' || status === 'cancelled' || status === 'canceled') {

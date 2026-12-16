@@ -1,8 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { once } from 'node:events';
-import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
+
+import { atomicWriteJson, readJsonWithRecovery } from './fs-safe.mjs';
+import { resolveSafeOutboundTarget } from './webhook.mjs';
 
 const MIME_BY_EXT = {
   '.aac': 'audio/aac',
@@ -67,12 +70,6 @@ function mimeFromExt(ext, contentType = '') {
   return 'application/octet-stream';
 }
 
-async function atomicWriteJson(filePath, data) {
-  const tmp = `${filePath}.${randomUUID().slice(0, 8)}.tmp`;
-  await writeFile(tmp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-  await rename(tmp, filePath);
-}
-
 /**
  * Isolated local media asset store strictly inside `context.dataDir/media`.
  */
@@ -94,14 +91,14 @@ export function createMediaStore(dataDir) {
     await mkdir(mediaDir, { recursive: true });
   }
 
+  /** ENOENT 返回空索引；瞬时锁错误重试后仍失败会抛错，损坏索引先归档为 media-index.orphan.<ts>.json 再返回空索引。 */
   async function loadIndex() {
     if (indexCache) return indexCache;
-    try {
-      const raw = await readFile(indexPath, 'utf8');
-      indexCache = JSON.parse(raw);
-      if (!indexCache || typeof indexCache !== 'object') indexCache = {};
-    } catch {
+    const parsed = await readJsonWithRecovery(indexPath, null, { label: 'media-store' });
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       indexCache = {};
+    } else {
+      indexCache = parsed;
     }
     return indexCache;
   }
@@ -153,6 +150,7 @@ export function createMediaStore(dataDir) {
   }
 
   const DEFAULT_MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024;
+  const MB = 1024 * 1024;
 
   function isAllowedMediaContentType(rawContentType) {
     const mime = String(rawContentType || '').split(';')[0].trim().toLowerCase();
@@ -161,37 +159,26 @@ export function createMediaStore(dataDir) {
     return mime === 'application/octet-stream' || mime === 'binary/octet-stream';
   }
 
-  async function saveFromUrl(remoteUrl, { kind = 'video', projectId = '', maxBytes = DEFAULT_MAX_DOWNLOAD_BYTES } = {}) {
-    const limit = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0 ? Number(maxBytes) : DEFAULT_MAX_DOWNLOAD_BYTES;
-    const res = await fetch(remoteUrl, { signal: AbortSignal.timeout(120_000) });
-    if (!res.ok) {
-      throw new Error(`下载媒体文件失败：HTTP ${res.status}`);
-    }
-    const contentType = res.headers.get('content-type') || '';
-    const normalizedMime = contentType ? contentType.split(';')[0].trim().toLowerCase() : '';
-    if (!isAllowedMediaContentType(normalizedMime)) {
-      throw Object.assign(new Error(`不支持的远端媒体类型：${normalizedMime}`), {
-        code: 'INVALID_MEDIA_TYPE',
-        status: 415,
-      });
-    }
-    const rawLen = res.headers.get('content-length');
-    if (rawLen !== null && rawLen !== '') {
-      const declaredBytes = Number(rawLen);
-      if (Number.isFinite(declaredBytes) && declaredBytes > limit) {
-        throw Object.assign(new Error(`远端媒体文件过大（${declaredBytes} 字节，上限 ${limit} 字节）`), {
-          code: 'PAYLOAD_TOO_LARGE',
-          status: 413,
-        });
-      }
-    }
-    if (!res.body) {
-      throw new Error('下载媒体文件失败：响应体为空');
-    }
+  function normalizeByteLimit(raw) {
+    const num = Number(raw);
+    return Number.isFinite(num) && num > 0 ? num : DEFAULT_MAX_DOWNLOAD_BYTES;
+  }
 
+  /** 把可读流写入新的媒体文件并登记索引；超限/空内容/读取中断都会销毁写流并清理半成品。 */
+  async function writeStreamAsMedia(readable, {
+    filename = '',
+    kind = 'video',
+    projectId = '',
+    mimeType = '',
+    maxBytes = DEFAULT_MAX_DOWNLOAD_BYTES,
+    overflowMessage = '',
+    emptyMessage = '下载媒体文件失败：内容为空（0 字节）',
+    emptyCode = '',
+    emptyStatus = 0,
+  } = {}) {
+    const limit = normalizeByteLimit(maxBytes);
     await ensureDir();
-    const urlPath = new URL(remoteUrl, 'http://localhost').pathname;
-    const ext = safeExt(urlPath, kind);
+    const ext = safeExt(filename, kind);
     const id = `m_${Date.now().toString(36)}_${randomUUID().slice(0, 8)}`;
     const storedName = `${id}${ext}`;
     const filePath = join(mediaDir, storedName);
@@ -203,11 +190,12 @@ export function createMediaStore(dataDir) {
       const streamError = new Promise((_, reject) => {
         writeStream.once('error', reject);
       });
-      for await (const chunk of res.body) {
+      streamError.catch(() => {});
+      for await (const chunk of readable) {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         writtenBytes += buf.length;
         if (writtenBytes > limit) {
-          throw Object.assign(new Error(`远端媒体文件超过大小限制（上限 ${limit} 字节）`), {
+          throw Object.assign(new Error(overflowMessage || `媒体文件超过大小限制（上限 ${limit} 字节）`), {
             code: 'PAYLOAD_TOO_LARGE',
             status: 413,
           });
@@ -219,17 +207,19 @@ export function createMediaStore(dataDir) {
       writeStream.end();
       await Promise.race([once(writeStream, 'finish'), streamError]);
       if (writtenBytes <= 0) {
-        throw new Error('下载媒体文件失败：内容为空（0 字节）');
+        const emptyErr = new Error(emptyMessage);
+        if (emptyCode) emptyErr.code = emptyCode;
+        if (emptyStatus) emptyErr.status = emptyStatus;
+        throw emptyErr;
       }
       const info = await stat(filePath);
-      const resolvedMime = normalizedMime || mimeFromExt(ext);
       const meta = {
         id,
         kind,
         projectId,
-        filename: urlPath || storedName,
+        filename: filename || storedName,
         storedName,
-        mimeType: resolvedMime,
+        mimeType: mimeType || mimeFromExt(ext),
         bytes: info.size,
         url: `/api/media/${id}`,
         createdAt: new Date().toISOString(),
@@ -248,6 +238,103 @@ export function createMediaStore(dataDir) {
     } finally {
       inFlightStoredNames.delete(storedName);
     }
+  }
+
+  /** 流式保存本地上传请求体（如 /api/media/upload），避免整包读入内存。 */
+  async function saveFromStream(readable, {
+    filename = '',
+    kind = 'video',
+    projectId = '',
+    mimeType = '',
+    maxBytes = DEFAULT_MAX_DOWNLOAD_BYTES,
+  } = {}) {
+    const limit = normalizeByteLimit(maxBytes);
+    const limitLabel = limit % MB === 0 ? `${limit / MB}MB` : `${limit} 字节`;
+    return writeStreamAsMedia(readable, {
+      filename: filename || 'upload.bin',
+      kind,
+      projectId,
+      mimeType,
+      maxBytes: limit,
+      overflowMessage: `上传文件超过 ${limitLabel} 限制`,
+      emptyMessage: '上传文件为空',
+      emptyCode: 'INVALID_ARGUMENTS',
+      emptyStatus: 400,
+    });
+  }
+
+  async function saveFromUrl(remoteUrl, {
+    kind = 'video',
+    projectId = '',
+    maxBytes = DEFAULT_MAX_DOWNLOAD_BYTES,
+    allowPrivateHosts = false,
+    lookupImpl,
+    resolveRealAddressesImpl,
+    fetchImpl,
+  } = {}) {
+    const limit = normalizeByteLimit(maxBytes);
+    // 与 webhook 共用 SSRF 防护：拒绝回环/私网/云元数据/保留网段及解析后命中受限地址的域名。
+    let target;
+    try {
+      target = await resolveSafeOutboundTarget(remoteUrl, {
+        allowPrivateHosts,
+        lookupImpl,
+        resolveRealAddressesImpl,
+      });
+    } catch (err) {
+      throw Object.assign(new Error(`媒体下载地址被拒绝：${err?.message || '目标地址不安全'}`), {
+        code: 'MEDIA_URL_BLOCKED',
+        status: 400,
+        cause: err,
+      });
+    }
+    const fetcher = typeof fetchImpl === 'function' ? fetchImpl : fetch;
+    const res = await fetcher(target.url, {
+      signal: AbortSignal.timeout(120_000),
+      redirect: 'manual',
+    });
+    if (res.status >= 300 && res.status < 400) {
+      res.body?.cancel?.().catch?.(() => {});
+      throw Object.assign(new Error('媒体下载地址返回重定向，已拒绝'), {
+        code: 'MEDIA_REDIRECT_BLOCKED',
+        status: 400,
+      });
+    }
+    if (!res.ok) {
+      throw new Error(`下载媒体文件失败：HTTP ${res.status}`);
+    }
+    const contentType = res.headers.get('content-type') || '';
+    const normalizedMime = contentType ? contentType.split(';')[0].trim().toLowerCase() : '';
+    if (!isAllowedMediaContentType(normalizedMime)) {
+      throw Object.assign(new Error(`不支持的远端媒体类型：${normalizedMime}`), {
+        code: 'INVALID_MEDIA_TYPE',
+        status: 415,
+      });
+    }
+    const rawLen = res.headers.get('content-length');
+    if (rawLen !== null && rawLen !== '') {
+      const declaredBytes = Number(rawLen);
+      if (Number.isFinite(declaredBytes) && declaredBytes > limit) {
+        res.body?.cancel?.().catch?.(() => {});
+        throw Object.assign(new Error(`远端媒体文件过大（${declaredBytes} 字节，上限 ${limit} 字节）`), {
+          code: 'PAYLOAD_TOO_LARGE',
+          status: 413,
+        });
+      }
+    }
+    if (!res.body) {
+      throw new Error('下载媒体文件失败：响应体为空');
+    }
+    const urlPath = new URL(target.url, 'http://localhost').pathname;
+    return writeStreamAsMedia(res.body, {
+      filename: urlPath,
+      kind,
+      projectId,
+      mimeType: normalizedMime,
+      maxBytes: limit,
+      overflowMessage: `远端媒体文件超过大小限制（上限 ${limit} 字节）`,
+      emptyMessage: '下载媒体文件失败：内容为空（0 字节）',
+    });
   }
 
   async function getMeta(id) {
@@ -493,6 +580,7 @@ export function createMediaStore(dataDir) {
   return {
     mediaDirPath,
     saveBuffer,
+    saveFromStream,
     saveFromLocalPath,
     saveFromUrl,
     cloneMedia,

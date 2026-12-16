@@ -417,6 +417,15 @@ export async function assertWebhookUrlSafe(url, options = {}) {
   return target.url;
 }
 
+/**
+ * 通用安全出站目标解析：供媒体下载等其它出站请求复用同一套 SSRF 防护
+ * （协议校验、私网/回环/元数据/保留网段拦截、DNS 解析校验、fake-IP 的 DoH 真实地址校验）。
+ * 返回 { url, host, addresses }；调用方应拒绝自动跟随重定向。
+ */
+export async function resolveSafeOutboundTarget(url, options = {}) {
+  return resolveWebhookTarget(url, options);
+}
+
 export function formatWebhookPayload(channel = 'generic', event = {}) {
   const ch = normalizeWebhookChannel(channel);
   const title = String(event.title || '带货快拍任务通知').trim();

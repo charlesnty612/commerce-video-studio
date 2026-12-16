@@ -7,6 +7,7 @@ import {
   buildSceneWorkflowScript,
 } from '../creative-engine.mjs';
 import { isUnderstandTimeout } from '../ffmpeg.mjs';
+import { normalizeIpAvatar } from '../ip-avatar.mjs';
 import { normalizePostProduction } from '../post-production.mjs';
 import {
   MAX_PROJECT_SHOTS,
@@ -34,6 +35,63 @@ function parseSellingPointsInput(value) {
 function sellingPointsText(value, sep = '、') {
   if (Array.isArray(value)) return value.map((item) => String(item ?? '').trim()).filter(Boolean).join(sep);
   return typeof value === 'string' ? value.trim() : '';
+}
+
+const PROJECT_TIER_IDS = new Set(['token_plan', 'fast_h3_max', 'fast_hd', 'flagship_h3', 'real_cut', 'real_only']);
+const PROJECT_RATIO_PATTERN = /^\d{1,2}:\d{1,2}$/;
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** 媒体引用只接受带非空 id 的对象，避免畸形 payload 污染持久化快照。 */
+function normalizeMediaRef(value) {
+  if (!isPlainObject(value)) return null;
+  const id = String(value.id ?? '').trim();
+  if (!id) return null;
+  return { ...value, id };
+}
+
+function normalizeMediaRefList(value) {
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => normalizeMediaRef(item)).filter(Boolean);
+}
+
+function normalizeStringList(value) {
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => String(item ?? '').trim()).filter(Boolean);
+}
+
+function normalizePublishCopyPatch(value, current) {
+  const base = isPlainObject(current) ? current : {};
+  const src = isPlainObject(value) ? value : base;
+  return {
+    title: String(src.title ?? base.title ?? '').trim(),
+    hashtags: normalizeStringList(src.hashtags ?? base.hashtags).slice(0, 30),
+    cta: String(src.cta ?? base.cta ?? '').trim(),
+  };
+}
+
+/** IP 形象补丁入口归一化：先清洗媒体引用，再交给 normalizeIpAvatar 收敛字段与默认值。 */
+function normalizeIpAvatarPatch(value) {
+  const safe = { ...value };
+  for (const key of ['avatarMedia', 'lockFrame', 'secondaryPoseMedia', 'voiceSampleMedia']) {
+    if (safe[key] !== undefined) safe[key] = normalizeMediaRef(safe[key]);
+  }
+  if (Array.isArray(safe.sourcePhotos)) {
+    safe.sourcePhotos = normalizeMediaRefList(safe.sourcePhotos).slice(0, 4);
+  }
+  if (isPlainObject(safe.posePack)) {
+    const pack = {};
+    for (const [poseKey, media] of Object.entries(safe.posePack)) {
+      const ref = normalizeMediaRef(media);
+      if (ref) pack[poseKey] = ref;
+    }
+    safe.posePack = pack;
+  } else if (safe.posePack !== undefined) {
+    safe.posePack = {};
+  }
+  return normalizeIpAvatar(safe);
 }
 
 /** 基于最终写入的最新项目状态同步重算合规，保证 compliance 与落库文案始终一致。 */
@@ -789,6 +847,10 @@ export function createScriptHandlers({
       'ipAvatar',
     ]);
     const INTERNAL_CLONE_FIELDS = new Set(['clonedFromProjectId', 'clonedWinningVariant']);
+    const STRING_FIELDS = new Set([
+      'title', 'productName', 'targetAudience', 'priceTag', 'offerTag', 'style',
+      'sceneId', 'workflowOptionId', 'modelAppearanceNotes', 'voiceId', 'voiceEmotion',
+    ]);
     const patchRest = {};
     if (patch && typeof patch === 'object') {
       for (const [key, value] of Object.entries(patch)) {
@@ -798,19 +860,76 @@ export function createScriptHandlers({
         }
       }
     }
+    // 白名单内的字段在写入口统一做类型与范围清洗：非法/畸形值直接忽略（保留 cur），嵌套结构逐项归一化。
+    const sanitized = {};
+    for (const [key, value] of Object.entries(patchRest)) {
+      if (INTERNAL_CLONE_FIELDS.has(key)) {
+        sanitized[key] = value;
+      } else if (STRING_FIELDS.has(key)) {
+        sanitized[key] = String(value ?? '').trim();
+      } else if (key === 'mode') {
+        if (value === 'product' || value === 'remix') sanitized.mode = value;
+      } else if (key === 'productionMode') {
+        const mode = normalizeProductionMode(value);
+        if (mode) sanitized.productionMode = mode;
+      } else if (key === 'tier') {
+        const tier = String(value ?? '').trim();
+        if (PROJECT_TIER_IDS.has(tier)) sanitized.tier = tier;
+      } else if (key === 'duration') {
+        const n = Number(value);
+        if (Number.isFinite(n)) sanitized.duration = Math.max(1, Math.min(180, Math.round(n)));
+      } else if (key === 'ratio') {
+        const ratio = String(value ?? '').trim();
+        if (PROJECT_RATIO_PATTERN.test(ratio)) sanitized.ratio = ratio;
+      } else if (key === 'targetPlatform') {
+        sanitized.targetPlatform = normalizePlatform(value || cur.targetPlatform || 'douyin');
+      } else if (key === 'productMedia') {
+        if (Array.isArray(value)) sanitized.productMedia = normalizeMediaRefList(value).slice(0, 9);
+      } else if (key === 'referenceVideo') {
+        if (value === null) sanitized.referenceVideo = null;
+        else {
+          const ref = normalizeMediaRef(value);
+          if (ref) sanitized.referenceVideo = ref;
+        }
+      } else if (key === 'realClips') {
+        if (Array.isArray(value)) sanitized.realClips = normalizeMediaRefList(value).slice(0, 5);
+      } else if (key === 'lockFrame' || key === 'endLockFrame') {
+        if (value === null) sanitized[key] = null;
+        else {
+          const ref = normalizeMediaRef(value);
+          if (ref) sanitized[key] = ref;
+        }
+      } else if (key === 'hooks') {
+        if (Array.isArray(value)) sanitized.hooks = normalizeStringList(value).slice(0, 20);
+      } else if (key === 'selectedHookIndex') {
+        const n = Number(value);
+        if (Number.isFinite(n)) sanitized.selectedHookIndex = Math.max(0, Math.min(20, Math.round(n)));
+      } else if (key === 'publishCopy') {
+        if (isPlainObject(value)) sanitized.publishCopy = normalizePublishCopyPatch(value, cur.publishCopy);
+      } else if (key === 'voiceSpeed') {
+        const n = Number(value);
+        if (Number.isFinite(n)) sanitized.voiceSpeed = Math.max(0.8, Math.min(1.4, n));
+      } else if (key === 'includeBgm') {
+        sanitized.includeBgm = Boolean(value);
+      } else if (key === 'ipAvatar') {
+        if (value === null) sanitized.ipAvatar = null;
+        else if (isPlainObject(value)) sanitized.ipAvatar = normalizeIpAvatarPatch(value);
+      }
+      // postProduction / complianceConfig / sellingPoints 在下方按既有规则单独归一化。
+    }
     // 写入侧统一规范卖点：字符串按换行 / 顿号 / 逗号拆分，非字符串非数组的补丁值直接忽略。
     const patchSellingPoints = parseSellingPointsInput(patchRest.sellingPoints);
     const next = {
       ...cur,
-      ...patchRest,
+      ...sanitized,
       id: cur.id,
-      targetPlatform: normalizePlatform(patchRest.targetPlatform || cur.targetPlatform || 'douyin'),
+      targetPlatform: normalizePlatform(sanitized.targetPlatform || cur.targetPlatform || 'douyin'),
       complianceConfig: patchRest.complianceConfig !== undefined
         ? normalizeComplianceConfig(patchRest.complianceConfig)
         : normalizeComplianceConfig(cur.complianceConfig),
       postProduction: normalizePostProduction({
         ...(cur.postProduction || {}),
-        ...(patchRest.postProduction && typeof patchRest.postProduction === 'object' ? patchRest.postProduction : {}),
+        ...(isPlainObject(patchRest.postProduction) ? patchRest.postProduction : {}),
       }),
       sellingPoints: patchSellingPoints
         ?? parseSellingPointsInput(cur.sellingPoints)
