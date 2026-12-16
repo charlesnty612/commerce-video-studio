@@ -755,8 +755,49 @@ export function createScriptHandlers({
       throw Object.assign(new Error('单个项目最多支持 8 个分镜'), { code: 'INVALID_ARGUMENTS', status: 400 });
     }
 
-    // deletedShotIds 是分镜删除指令，不写进项目对象。
-    const { deletedShotIds: _deletedShotIds, ...patchRest } = patch || {};
+    const CLIENT_EDITABLE_PROJECT_FIELDS = new Set([
+      'title',
+      'productName',
+      'sellingPoints',
+      'targetAudience',
+      'priceTag',
+      'offerTag',
+      'style',
+      'sceneId',
+      'workflowOptionId',
+      'mode',
+      'productionMode',
+      'tier',
+      'duration',
+      'ratio',
+      'targetPlatform',
+      'productMedia',
+      'referenceVideo',
+      'realClips',
+      'lockFrame',
+      'endLockFrame',
+      'modelAppearanceNotes',
+      'hooks',
+      'selectedHookIndex',
+      'publishCopy',
+      'voiceId',
+      'voiceEmotion',
+      'voiceSpeed',
+      'includeBgm',
+      'postProduction',
+      'complianceConfig',
+      'ipAvatar',
+    ]);
+    const INTERNAL_CLONE_FIELDS = new Set(['clonedFromProjectId', 'clonedWinningVariant']);
+    const patchRest = {};
+    if (patch && typeof patch === 'object') {
+      for (const [key, value] of Object.entries(patch)) {
+        if (key === 'shots' || key === 'deletedShotIds') continue;
+        if (CLIENT_EDITABLE_PROJECT_FIELDS.has(key) || (replaceShots && INTERNAL_CLONE_FIELDS.has(key))) {
+          patchRest[key] = value;
+        }
+      }
+    }
     // 写入侧统一规范卖点：字符串按换行 / 顿号 / 逗号拆分，非字符串非数组的补丁值直接忽略。
     const patchSellingPoints = parseSellingPointsInput(patchRest.sellingPoints);
     const next = {

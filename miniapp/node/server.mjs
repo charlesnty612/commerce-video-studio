@@ -25,6 +25,24 @@ const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_UPLOAD_BYTES = 256 * 1024 * 1024;
 const RAW_BODY_PATHS = new Set(['/api/media/upload']);
 const BODY_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const SECURITY_CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "media-src 'self' data: blob:",
+  "connect-src 'self'",
+  "frame-ancestors 'self'",
+  "base-uri 'self'",
+  "form-action 'self'",
+].join('; ');
+
+function applySecurityHeaders(res) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Content-Security-Policy', SECURITY_CSP);
+}
 
 function normalizeIpHost(rawHost) {
   const host = String(rawHost ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '');
@@ -907,6 +925,7 @@ export async function start(context) {
   let boundHost = '';
 
   const server = createServer(async (req, res) => {
+    applySecurityHeaders(res);
     try {
       const guardError = checkRequestGuard(req, boundHost);
       if (guardError) {

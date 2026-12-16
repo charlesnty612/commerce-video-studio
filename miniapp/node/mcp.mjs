@@ -1,4 +1,14 @@
+import { readFileSync } from 'node:fs';
 import { checkComplianceText, loadComplianceRules, normalizeComplianceConfig, normalizePlatform } from './compliance.mjs';
+
+const PACKAGE_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
+    return String(pkg?.version || '3.3.0');
+  } catch {
+    return '3.3.0';
+  }
+})();
 import { sendWebhookNotification } from './webhook.mjs';
 
 export const MCP_PATH = '/mcp/commerce';
@@ -754,7 +764,7 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
     return jsonRpcResult(res, id, {
       protocolVersion: PROTOCOL_VERSION,
       capabilities: { tools: {} },
-      serverInfo: { name: 'commerce-video-studio', version: '2.0.0' },
+      serverInfo: { name: 'commerce-video-studio', version: PACKAGE_VERSION },
     });
   }
 
