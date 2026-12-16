@@ -1186,7 +1186,7 @@ test('7. v2.0 end-to-end: dual lock-frame FL2VA, multi-shot assembly with real f
 
     const initRpc = await mcp('initialize');
     assert.equal(initRpc.result.serverInfo.name, 'commerce-video-studio');
-    assert.equal(initRpc.result.serverInfo.version, '2.0.0');
+    assert.equal(initRpc.result.serverInfo.version, '3.3.0');
 
     const toolsRpc = await mcp('tools/list');
     assert.ok(toolsRpc.result.tools.length >= 27);
