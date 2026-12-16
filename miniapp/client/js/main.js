@@ -14,6 +14,7 @@ import {
   upsertProject,
 } from './helpers.js';
 import { renderHome, renderTemplates } from './views-home.js';
+import { renderDramaStudio } from './views-drama.js';
 import { renderWorks } from './views-works.js';
 import { renderStep1 } from './views-step1.js';
 import { renderStep2, shouldBlockStepSwitch } from './views-step2.js';
@@ -81,6 +82,7 @@ function render() {
   const root = document.getElementById('mainContent');
   if (!root) return;
   if (state.tab === 'home') renderHome(root);
+  else if (state.tab === 'drama') renderDramaStudio(root);
   else if (state.tab === 'templates') renderTemplates(root);
   else if (state.tab === 'works') renderWorks(root);
   else if (state.tab === 'workspace') renderWorkspace(root);
@@ -194,7 +196,13 @@ async function init() {
   });
 
   try {
-    const boot = await apiFetch('/api/bootstrap');
+    const [boot, dramaMeta] = await Promise.all([
+      apiFetch('/api/bootstrap'),
+      apiFetch('/api/drama/templates').catch(() => ({ templates: [], voices: [], sfxPresets: [] })),
+    ]);
+    state.dramaTemplates = dramaMeta.templates || [];
+    state.dramaVoices = dramaMeta.voices || [];
+    state.dramaSfxPresets = dramaMeta.sfxPresets || [];
     state.scenes = boot.scenes || [];
     state.presets = boot.presets || [];
     state.customTemplates = boot.customTemplates || [];
