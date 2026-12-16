@@ -26,6 +26,7 @@ import { createVideoJobHandlers } from './pipeline/video-jobs.mjs';
 import { runAutopilotCampaign as executeAutopilotCampaign } from './autopilot.mjs';
 import { extractViralDna } from './viral-dna.mjs';
 import { createLedger } from './ledger.mjs';
+import { createDramaEngine } from './drama/engine.mjs';
 
 export { isJobPollExpired };
 
@@ -718,8 +719,18 @@ export function createPipeline({ context, store, mediaStore, matrix, uploader, f
     });
   }
 
+  const dramaEngine = createDramaEngine({
+    store,
+    mediaStore,
+    matrixClient: matrix,
+    ffmpeg,
+    providerUploader: uploader,
+    emit,
+  });
+
   return {
     loadScenes,
+    dramaEngine,
     loadPresets,
     subscribeSse,
     emit,
