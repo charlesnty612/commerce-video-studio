@@ -19,6 +19,7 @@ import { createProviderUploader } from './provider-upload.mjs';
 import { createStore } from './store.mjs';
 import { createScheduler } from './scheduler.mjs';
 import { handleV3ExtensionRoutes } from './routes/v3-extensions.mjs';
+import { handleV34DramaRoutes } from './routes/v34-drama.mjs';
 
 const SURFACE_PATH = '/studio';
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
@@ -233,11 +234,13 @@ function deriveProjectStatusForFilter(project, jobById, jobs) {
 
 export const CLIENT_FILES = new Map([
   ['/styles.css', { file: 'styles.css', type: 'text/css; charset=utf-8' }],
+  ['/drama.css', { file: 'drama.css', type: 'text/css; charset=utf-8' }],
   ['/js/main.js', { file: 'js/main.js', type: 'text/javascript; charset=utf-8' }],
   ['/js/state.js', { file: 'js/state.js', type: 'text/javascript; charset=utf-8' }],
   ['/js/api.js', { file: 'js/api.js', type: 'text/javascript; charset=utf-8' }],
   ['/js/helpers.js', { file: 'js/helpers.js', type: 'text/javascript; charset=utf-8' }],
   ['/js/views-home.js', { file: 'js/views-home.js', type: 'text/javascript; charset=utf-8' }],
+  ['/js/views-drama.js', { file: 'js/views-drama.js', type: 'text/javascript; charset=utf-8' }],
   ['/js/views-works.js', { file: 'js/views-works.js', type: 'text/javascript; charset=utf-8' }],
   ['/js/views-step1.js', { file: 'js/views-step1.js', type: 'text/javascript; charset=utf-8' }],
   ['/js/views-step2.js', { file: 'js/views-step2.js', type: 'text/javascript; charset=utf-8' }],
@@ -359,6 +362,7 @@ export async function start(context) {
     const html = (await readAsset('index.html')).toString('utf8');
     return html
       .replace('./styles.css', `./styles.css?v=${build}`)
+    .replace('./drama.css', `./drama.css?v=${build}`)
       .replace('./js/main.js', `./js/main.js?v=${build}`)
       ;
   }
@@ -815,6 +819,9 @@ export async function start(context) {
       return sendJson(res, 200, result);
     }
     if (await handleV3ExtensionRoutes({ req, res, path, readJsonBody, sendJson, pipeline, mediaStore, scheduler })) {
+      return;
+    }
+    if (await handleV34DramaRoutes({ req, res, path, readJsonBody, sendJson, pipeline })) {
       return;
     }
 

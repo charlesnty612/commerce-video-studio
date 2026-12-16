@@ -722,8 +722,64 @@ export const MCP_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'commerce_create_drama_project',
+    description: 'v3.4 一键创建小白友好 30s 短剧带货项目（自动配置 2 人默认卡司、8s+12s+10s 三幕 H3 分段节奏、冲突不露货→道具反转→挂车转化对白脚本），创建后可用 commerce_manage_cast 生成角色定妆与主场景锚点。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        templateId: {
+          type: 'string',
+          enum: ['bestie_twist', 'workplace_slap', 'inlaw_comeback', 'blind_date_flip', 'mom_rescue'],
+          description: '短剧带货爆款套路 ID（默认 bestie_twist 闺蜜反差打脸）',
+        },
+        productName: { type: 'string', description: '主推商品名称' },
+        sellingPoint: { type: 'string', description: '核心卖点一句话' },
+        priceHook: { type: 'string', description: '尾段挂车价格/福利钩子' },
+        seriesTitle: { type: 'string', description: '短剧剧名（用于安全区角标）' },
+        episodeNumber: { type: 'number', description: '当前集数（默认 1）' },
+        totalEpisodes: { type: 'number', description: '总集数（默认 1）' },
+      },
+      required: ['productName'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false },
+  },
+  {
+    name: 'commerce_manage_cast',
+    description: 'v3.4 管理短剧多角色卡司与视觉锚点：查看模板与音色列表(list_templates)、更新角色音色/台词/穿搭(update)、一键生成或单角重绘定妆照与主场景空镜(generate_anchors，支持“换张脸”)。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list_templates', 'update', 'generate_anchors'], description: '操作类型' },
+        projectId: { type: 'string', description: 'update / generate_anchors 时必填的项目 ID' },
+        target: { type: 'string', enum: ['all', 'cast', 'scene'], description: 'generate_anchors 时的锚点生成范围' },
+        castId: { type: 'string', description: '可选：单角重绘时的角色 ID（如 cast_lead / cast_rival）' },
+        cast: { type: 'array', items: { type: 'object' }, description: 'update 时更新的角色列表' },
+        segments: { type: 'array', items: { type: 'object' }, description: 'update 时更新的分段对白或策略' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false },
+  },
+  {
+    name: 'commerce_regenerate_drama_segment',
+    description: 'v3.4 短剧分段拍摄、单段重拍与开头裂变：拍摄/重拍指定分段(generate_segment，自动执行上段清晰尾帧抽取与 H3 FL2VA/多参考一致路由)、或锁定中后段一键裂变 3 个开头测爆款(remix_hooks)。警告：generate_segment 会调用 MiniMax H3 视频生成并消耗视频额度，请在用户确认后执行。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['generate_segment', 'remix_hooks'], description: '操作类型' },
+        projectId: { type: 'string', description: '短剧项目 ID' },
+        segmentIndex: { type: 'number', description: 'generate_segment 时必填的分段序号（0/1/2）' },
+        hooks: { type: 'array', items: { type: 'object' }, description: 'remix_hooks 时可选的自定义 3 个开头钩子' },
+      },
+      required: ['action', 'projectId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false },
+  },
 ];
-
 function jsonRpcResult(res, id, result) {
   res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
   res.end(JSON.stringify({ jsonrpc: '2.0', id: id ?? null, result }));
@@ -1199,6 +1255,43 @@ export async function handleMcpRequest(req, res, body, { context, store, pipelin
           ledgerSummary,
           ...(projectCost ? { projectCost: projectCost.cost } : {}),
         }));
+      }
+      if (toolName === 'commerce_create_drama_project') {
+        const project = await pipeline.dramaEngine.createDramaProject(args ?? {});
+        return jsonRpcResult(res, id, toolSuccess({ ok: true, project }));
+      }
+      if (toolName === 'commerce_manage_cast') {
+        const action = String(args?.action || '').trim();
+        if (action === 'list_templates') {
+          return jsonRpcResult(res, id, toolSuccess({ ok: true, ...pipeline.dramaEngine.listTemplates() }));
+        }
+        if (action === 'update') {
+          const project = await pipeline.dramaEngine.updateDramaProject(args.projectId, args);
+          return jsonRpcResult(res, id, toolSuccess({ ok: true, project }));
+        }
+        if (action === 'generate_anchors') {
+          const result = await pipeline.dramaEngine.generateDramaAnchors(args.projectId, {
+            target: args.target || 'all',
+            castId: args.castId || '',
+          });
+          return jsonRpcResult(res, id, toolSuccess({ ok: true, project: result.project, generatedCount: result.generated.length }));
+        }
+        return jsonRpcResult(res, id, toolFailure('未知的 action，请使用 list_templates / update / generate_anchors'));
+      }
+      if (toolName === 'commerce_regenerate_drama_segment') {
+        const action = String(args?.action || '').trim();
+        if (action === 'generate_segment') {
+          if (!Number.isInteger(args.segmentIndex)) {
+            throw Object.assign(new Error('generate_segment 必须提供整数 segmentIndex（0/1/2）'), { code: 'INVALID_ARGUMENTS' });
+          }
+          const result = await pipeline.dramaEngine.generateDramaSegment(args.projectId, args.segmentIndex, { force: true });
+          return jsonRpcResult(res, id, toolSuccess({ ok: true, segment: result.segment, routing: result.routing }));
+        }
+        if (action === 'remix_hooks') {
+          const result = await pipeline.dramaEngine.remixDramaHooks(args.projectId, { hooks: args.hooks || [] });
+          return jsonRpcResult(res, id, toolSuccess(result));
+        }
+        return jsonRpcResult(res, id, toolFailure('未知的 action，请使用 generate_segment / remix_hooks'));
       }
       if (toolName === 'commerce_schedule_and_notify') {
         const action = String(args.action ?? '').trim();

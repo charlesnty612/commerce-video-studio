@@ -5,6 +5,10 @@ export const state = {
   step: 1, // 1 | 2 | 3
   templateFilter: '全部',
   scenes: [],
+  dramaTemplates: [],
+  dramaVoices: [],
+  dramaSfxPresets: [],
+  dramaStudio: null,
   presets: [],
   customTemplates: [],
   projects: [],

@@ -83,7 +83,7 @@ export function renderHome(root) {
     </div>
   `;
 
-  document.getElementById('heroTryBtn')?.addEventListener('click', () => startNewProject({ sceneId: 'drama', mode: 'product' }));
+  document.getElementById('heroTryBtn')?.addEventListener('click', () => setActiveTab('drama'));
   document.getElementById('entryProduct')?.addEventListener('click', () => startNewProject({ sceneId: 'template', mode: 'product' }));
   document.getElementById('entryRemix')?.addEventListener('click', () => startNewProject({ sceneId: 'template', mode: 'remix' }));
   document.getElementById('seeAllTemplatesBtn')?.addEventListener('click', () => setActiveTab('templates'));
@@ -176,4 +176,3 @@ export function renderTemplates(root) {
 /* ------------------------------------------------------------------ */
 /* 我的作品                                                            */
 /* ------------------------------------------------------------------ */
-

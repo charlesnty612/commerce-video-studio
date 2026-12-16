@@ -158,6 +158,16 @@ export function createAssetHandlers({ store, mediaStore, loadScenes, updateScrip
         addId(p.postProduction.customBgmMedia?.id);
         addId(p.postProduction.watermarkMedia?.id);
       }
+      // v3.4 短剧带货项目媒体保护（商品图、场景锚点、演员定妆照、分段视频与尾帧）
+      for (const img of asArray(p.productImages)) addId(img?.id ?? img?.mediaId);
+      if (p.dramaConfig && typeof p.dramaConfig === 'object' && !Array.isArray(p.dramaConfig)) {
+        addId(p.dramaConfig.scene?.anchorMediaId);
+        for (const member of asArray(p.dramaConfig.cast)) addId(member?.avatarMediaId);
+        for (const seg of asArray(p.dramaConfig.segments)) {
+          addId(seg?.videoMedia?.id);
+          addId(seg?.lastFrameMedia?.id);
+        }
+      }
       // v2.6 多语种出海本地化成片与封面保护
       for (const loc of asArray(p.localizedExports)) {
         addId(loc?.video?.id);

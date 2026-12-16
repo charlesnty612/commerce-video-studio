@@ -3,12 +3,15 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 /**
- * v3.2 零依赖本地音效库与 BGM 淡入淡出滤镜模块。
+ * v3.2–v3.4 零依赖本地音效库与 BGM 淡入淡出滤镜模块。
  *
- * 使用纯 Node PCM WAV 合成器生成带货常用音效（无需外部音频素材包或网络下载）：
+ * 使用纯 Node PCM WAV 合成器生成带货与短剧常用音效（无需外部音频素材包或网络下载）：
  * - whoosh: 开场转场气流扫频音（0.45s）
  * - ding: 价格/卖点弹出清脆叮咚音（0.55s）
  * - countdown: 限时抢购三拍倒计时提示音（0.90s）
+ * - impact: 短剧反转重低音冲击（0.75s）
+ * - record_scratch: 尴尬冷场/打断切音（0.45s）
+ * - heartbeat: 悬念紧张心跳双拍（0.85s）
  */
 
 export const SFX_PRESETS = Object.freeze([
@@ -16,6 +19,9 @@ export const SFX_PRESETS = Object.freeze([
   { id: 'whoosh', label: '开场转场 Whoosh（气流扫频）' },
   { id: 'ding', label: '价格弹出 Ding（清脆叮咚）' },
   { id: 'countdown', label: '限时倒计时提示音（三拍节拍）' },
+  { id: 'impact', label: '短剧反转重低音 Impact（打脸爽点）' },
+  { id: 'record_scratch', label: '尴尬冷场切音（搞笑反差）' },
+  { id: 'heartbeat', label: '悬念心跳双拍（冲突铺垫）' },
 ]);
 
 const VALID_SFX_IDS = new Set(SFX_PRESETS.map((s) => s.id));
@@ -33,9 +39,9 @@ function encodeMonoWav(samples, sampleRate = 24000) {
   buf.writeUInt32LE(36 + dataBytes, 4);
   buf.write('WAVE', 8);
   buf.write('fmt ', 12);
-  buf.writeUInt32LE(16, 16); // PCM chunk size
-  buf.writeUInt16LE(1, 20);  // PCM format
-  buf.writeUInt16LE(1, 22);  // mono
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
   buf.writeUInt32LE(sampleRate, 24);
   buf.writeUInt32LE(sampleRate * 2, 28);
   buf.writeUInt16LE(2, 32);
@@ -66,7 +72,6 @@ export function generateSfxWavBuffer(preset = 'ding', sampleRate = 24000) {
     for (let i = 0; i < total; i += 1) {
       const t = i / total;
       const env = Math.sin(Math.PI * t) ** 1.4;
-      // Deterministic LCG noise + sweeping low-pass filter
       seed = (seed * 1664525 + 1013904223) >>> 0;
       const noise = ((seed / 0xffffffff) * 2 - 1);
       const alpha = 0.04 + 0.35 * Math.sin(Math.PI * t);
@@ -85,15 +90,75 @@ export function generateSfxWavBuffer(preset = 'ding', sampleRate = 24000) {
       const sec = i / sampleRate;
       const attack = Math.min(1, sec / 0.008);
       const decay = Math.exp(-sec * 6.5);
-      const f1 = Math.sin(2 * Math.PI * 1046.5 * sec); // C6
-      const f2 = Math.sin(2 * Math.PI * 2093.0 * sec) * 0.45; // C7 harmonic
-      const f3 = Math.sin(2 * Math.PI * 3135.96 * sec) * 0.2; // G7 shimmer
+      const f1 = Math.sin(2 * Math.PI * 1046.5 * sec);
+      const f2 = Math.sin(2 * Math.PI * 2093.0 * sec) * 0.45;
+      const f3 = Math.sin(2 * Math.PI * 3135.96 * sec) * 0.2;
       out[i] = (f1 + f2 + f3) * attack * decay * 0.55;
     }
     return encodeMonoWav(out, sampleRate);
   }
 
-  // countdown: 3 crisp beats at 0.0s, 0.3s, 0.6s (final beat higher pitch)
+  if (type === 'impact') {
+    // 反转重低音（95Hz -> 36Hz 俯冲 + 瞬态打击）
+    const dur = 0.75;
+    const total = Math.floor(sampleRate * dur);
+    const out = new Float32Array(total);
+    let phase = 0;
+    let seed = 4242;
+    for (let i = 0; i < total; i += 1) {
+      const sec = i / sampleRate;
+      const freq = 36 + 64 * Math.exp(-sec * 7.5);
+      phase += (2 * Math.PI * freq) / sampleRate;
+      const sub = Math.sin(phase) * Math.exp(-sec * 3.8);
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      const transient = ((seed / 0xffffffff) * 2 - 1) * Math.exp(-sec * 42) * 0.45;
+      out[i] = Math.tanh((sub * 0.9 + transient) * 1.4) * 0.75;
+    }
+    return encodeMonoWav(out, sampleRate);
+  }
+
+  if (type === 'record_scratch') {
+    // 尴尬冷场黑胶急刹切音
+    const dur = 0.45;
+    const total = Math.floor(sampleRate * dur);
+    const out = new Float32Array(total);
+    let phase = 0;
+    for (let i = 0; i < total; i += 1) {
+      const t = i / total;
+      const freq = 720 * (1 - 0.82 * t) + 180 * Math.sin(2 * Math.PI * 9 * t);
+      phase += (2 * Math.PI * Math.max(80, freq)) / sampleRate;
+      const env = Math.sin(Math.PI * t) ** 0.8;
+      const grit = Math.sign(Math.sin(phase)) * 0.25 + Math.sin(phase) * 0.75;
+      out[i] = grit * env * 0.55;
+    }
+    return encodeMonoWav(out, sampleRate);
+  }
+
+  if (type === 'heartbeat') {
+    // 悬念紧张心跳双拍（lub-dub）
+    const dur = 0.85;
+    const total = Math.floor(sampleRate * dur);
+    const out = new Float32Array(total);
+    const pulses = [
+      { start: 0.04, freq: 58, gain: 0.85 },
+      { start: 0.28, freq: 48, gain: 0.62 },
+    ];
+    for (let i = 0; i < total; i += 1) {
+      const sec = i / sampleRate;
+      let sum = 0;
+      for (const p of pulses) {
+        const dt = sec - p.start;
+        if (dt >= 0 && dt < 0.22) {
+          const env = Math.min(1, dt / 0.015) * Math.exp(-dt * 15);
+          sum += Math.sin(2 * Math.PI * p.freq * dt) * env * p.gain;
+        }
+      }
+      out[i] = sum;
+    }
+    return encodeMonoWav(out, sampleRate);
+  }
+
+  // countdown: 3 crisp beats at 0.0s, 0.3s, 0.6s
   const dur = 0.9;
   const total = Math.floor(sampleRate * dur);
   const out = new Float32Array(total);
@@ -122,7 +187,6 @@ export function generateSfxWavBuffer(preset = 'ding', sampleRate = 24000) {
  */
 export function buildBgmFadeFilter({ durationSec = 10, fadeInSec = 0.8, fadeOutSec = 1.2 } = {}) {
   const rawDur = Number(durationSec);
-  // 显式传入的正时长按真实成片时长计算（下限 0.05 秒），避免 <1 秒成片淡出锚点被钳制到 1 秒而失效
   const dur = Number.isFinite(rawDur) && rawDur > 0 ? Math.max(0.05, rawDur) : 10;
   const fin = Math.max(0, Math.min(dur * 0.35, Number(fadeInSec) || 0));
   const fout = Math.max(0, Math.min(dur * 0.4, Number(fadeOutSec) || 0));

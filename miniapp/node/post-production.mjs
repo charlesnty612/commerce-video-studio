@@ -628,3 +628,78 @@ export function generateSrtDocument(input = []) {
     ].join('\r\n'))
     .join('\r\n\r\n') + '\r\n';
 }
+
+function hexToAssColor(hex = '#FFFFFF') {
+  const m = /^#([0-9A-Fa-f]{2})([0-9A-Fa-f]{2})([0-9A-Fa-f]{2})$/.exec(String(hex || '').trim());
+  if (!m) return '&H00FFFFFF';
+  return `&H00${m[3].toUpperCase()}${m[2].toUpperCase()}${m[1].toUpperCase()}`;
+}
+
+/**
+ * v3.4 生成短剧分角色配色 ASS 字幕（含安全区剧名/集数角标与内心 OS 样式）。
+ */
+export function generateDramaAssDocument({
+  segments = [],
+  cast = [],
+  seriesTitle = '',
+  episodeNumber = 1,
+  totalEpisodes = 1,
+  ratio = '9:16',
+  showEpisodeBadge = true,
+  fontName = '',
+} = {}) {
+  const isVertical = ratio !== '16:9' && ratio !== '4:3';
+  const playResX = isVertical ? 1080 : 1920;
+  const playResY = isVertical ? 1920 : 1080;
+  const font = fontName || detectCjkFont()?.name || 'Noto Sans CJK SC';
+  const castMap = new Map((Array.isArray(cast) ? cast : []).map((c) => [c.id, c]));
+  const totalDur = (Array.isArray(segments) ? segments : []).reduce((s, seg) => s + (Number(seg?.durationSec) || 10), 0) || 30;
+
+  const lines = [
+    '[Script Info]',
+    'ScriptType: v4.00+',
+    `PlayResX: ${playResX}`,
+    `PlayResY: ${playResY}`,
+    'ScaledBorderAndShadow: yes',
+    '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    `Style: Lead,${font},54,&H00FFFFFF,&H0000FFFF,&H00181818,&H64000000,-1,0,0,0,100,100,1,0,1,3,1,2,60,60,360,1`,
+    `Style: Rival,${font},54,&H0066E0FF,&H0000FFFF,&H00181818,&H64000000,-1,0,0,0,100,100,1,0,1,3,1,2,60,60,360,1`,
+    `Style: InnerOS,${font},46,&H00E2E8F0,&H0000FFFF,&H00222222,&H80000000,0,-1,0,0,100,100,1,0,1,2,1,2,60,60,440,1`,
+    `Style: Badge,${font},36,&H00FFFFFF,&H0000FFFF,&H00111111,&H88000000,-1,0,0,0,100,100,1,0,3,6,0,7,48,48,140,1`,
+    '',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+  ];
+
+  if (showEpisodeBadge && seriesTitle) {
+    const epTag = totalEpisodes > 1 ? `第${episodeNumber}集/共${totalEpisodes}集` : `第${episodeNumber}集`;
+    const badgeText = escapeAssText(`《${seriesTitle}》 · ${epTag}`);
+    lines.push(`Dialogue: 2,${formatAssTime(0)},${formatAssTime(totalDur)},Badge,,0,0,0,,${badgeText}`);
+  }
+
+  let segStart = 0;
+  for (const seg of (Array.isArray(segments) ? segments : [])) {
+    const segDur = Math.max(3, Number(seg?.durationSec) || 10);
+    const dlgList = Array.isArray(seg?.dialogue) ? seg.dialogue.filter((d) => String(d?.text || '').trim()) : [];
+    const perLineDur = dlgList.length ? segDur / dlgList.length : segDur;
+    dlgList.forEach((d, idx) => {
+      const start = segStart + idx * perLineDur;
+      const end = Math.min(segStart + segDur, start + perLineDur);
+      const speaker = castMap.get(d.speakerId);
+      const style = d.type === 'os'
+        ? 'InnerOS'
+        : (speaker?.role === 'protagonist' ? 'Lead' : 'Rival');
+      const colorOverride = d.type !== 'os' && speaker?.subtitleColor
+        ? `{\\c${hexToAssColor(speaker.subtitleColor)}}`
+        : '';
+      const speakerName = speaker?.name ? `${speaker.name.split('（')[0]}：` : '';
+      const rawText = d.type === 'os' ? d.text : `${speakerName}${d.text}`;
+      lines.push(`Dialogue: 1,${formatAssTime(start)},${formatAssTime(end)},${style},,0,0,0,,${colorOverride}${escapeAssText(rawText)}`);
+    });
+    segStart += segDur;
+  }
+
+  return `${lines.join('\n')}\n`;
+}

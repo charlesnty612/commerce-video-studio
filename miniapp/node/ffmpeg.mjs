@@ -114,7 +114,7 @@ function parseFrameRate(raw) {
   return Number.isFinite(n) ? n : 0;
 }
 
-/** 追加音效输入并返回带输入索引的事件列表；无基础音轨（人声 / BGM）时忽略。 */
+/** 追加音效输入并返回带输入索引的事件列表；enabled 为 false 时忽略（调用方以是否有 sfx 事件决定，与人声 / BGM 无关）。 */
 function appendSfxInputs(args, sfx, startIdx, enabled) {
   const events = [];
   if (!enabled || !Array.isArray(sfx)) return events;
@@ -175,7 +175,7 @@ function buildBgmFadeChain({ durationSec, fadeInSec, fadeOutSec }) {
   return buildBgmFadeFilter({ durationSec: 10, fadeInSec, fadeOutSec: 0 });
 }
 
-/** 构造人声 + BGM 混音滤镜（支持 sidechaincompress 人声闪避、BGM 淡入淡出与音效混音）。 */
+/** 构造人声 + BGM 混音滤镜（支持 sidechaincompress 人声闪避、BGM 淡入淡出与音效混音）；无人声 / BGM 但有音效时以静音轨为基础混入音效。 */
 export function appendAudioMixFilters(
   filterParts,
   {
@@ -207,13 +207,16 @@ export function appendAudioMixFilters(
   }
   const voiceBase = voiceFx.join(',');
 
-  if (voiceIdx === -1 && bgmIdx === -1) return null;
-
   const sfxEvents = normalizeSfxEvents(sfx);
   const useSfx = sfxEvents.length > 0;
+  const silenceBase = voiceIdx === -1 && bgmIdx === -1;
+  if (silenceBase && !useSfx) return null;
+
   const baseOut = useSfx ? '[abase]' : '[aout]';
   const rawDur = Number(targetDuration);
   const dur = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 0;
+  // 静音基础轨且成片时长未知时，外层混音以 sfx 实际末尾为准，避免输出短于音效事件
+  const sfxOuterDuration = silenceBase && dur === 0 ? 'longest' : 'first';
   const hasFadeOpts = hasBgmFadeOptions(bgmFadeInSec, bgmFadeOutSec);
   const fadeChain = hasFadeOpts
     ? buildBgmFadeChain({
@@ -240,7 +243,7 @@ export function appendAudioMixFilters(
     }
   } else if (voiceIdx !== -1) {
     filterParts.push(`[${voiceIdx}:a]${voiceBase},volume=1.0${baseOut}`);
-  } else {
+  } else if (bgmIdx !== -1) {
     // 仅 BGM：调用方未传淡入淡出参数时保持旧的 0.4 秒淡出行为
     if (hasFadeOpts) {
       if (dur > 0) {
@@ -259,6 +262,17 @@ export function appendAudioMixFilters(
     } else {
       filterParts.push(`[${bgmIdx}:a]aresample=44100,volume=0.35${baseOut}`);
     }
+  } else {
+    // 仅音效（无人声 / BGM）：anullsrc 静音基础轨承载 sfx 混音，避免音效事件被丢弃。
+    // 已知成片时长时静音轨裁到该时长，外层 duration=first 与成片对齐；
+    // 时长未知时静音轨留到最后一个事件起点后 2s（覆盖常见音效长度），normalize 分支外层
+    // 改 duration=longest 以 sfx 实际末尾为准，legacy 分支靠 apad + duration=first 以静音轨
+    // 长度为输出并避免 dropout 重归一化。
+    const lastSfxAtSec = Math.max(...sfxEvents.map((ev) => ev.atSec));
+    const silenceDur = dur > 0 ? dur : lastSfxAtSec + 2;
+    filterParts.push(
+      `anullsrc=channel_layout=stereo:sample_rate=44100,atrim=0:${silenceDur.toFixed(2)},asetpts=PTS-STARTPTS${baseOut}`,
+    );
   }
 
   if (!useSfx) return '[aout]';
@@ -287,7 +301,7 @@ export function appendAudioMixFilters(
       filterParts.push(`${sfxTags.join('')}amix=inputs=${sfxTags.length}:duration=longest:dropout_transition=0:normalize=0[sfx]`);
     }
     // 显式 normalize=0：外层混音不再按输入数衰减基础音轨，开启音效后人声 / BGM 电平与不开音效时一致（normalize 选项需 FFmpeg 4.4 及以上），由末尾 alimiter 防削波（level=0 关闭自动电平补偿）。
-    filterParts.push('[abase_st][sfx]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,alimiter=limit=0.95:level=0[aout]');
+    filterParts.push(`[abase_st][sfx]amix=inputs=2:duration=${sfxOuterDuration}:dropout_transition=2:normalize=0,alimiter=limit=0.95:level=0[aout]`);
   } else {
     // 兼容 FFmpeg < 4.4（不支持 amix normalize=0）：音效轨用无界 apad 持续补静音保持全程活跃，外层 amix duration=first 以基础轨 EOF 结束，
     // 因此无论 targetDuration 是否小于基础轨实际时长，音效轨都不会提前 EOF 触发 dropout 重归一化；两侧预乘 volume=2 抵消 amix 默认 1/2 归一化，末尾 alimiter=limit=0.95:level=0 防削波。
@@ -553,13 +567,14 @@ export function createFfmpeg(context = {}) {
       inputs.push('watermark');
     }
 
-    if (!voicePath && !bgmPath && !useAss && !useWatermark) {
+    const hasSfx = Array.isArray(sfx) && sfx.length > 0;
+    if (!voicePath && !bgmPath && !useAss && !useWatermark && !hasSfx) {
       args.push('-c:v', 'copy', '-c:a', 'copy', '-movflags', '+faststart', String(outputPath));
       await runBinary('ffmpeg', args, 120_000);
       return outputPath;
     }
 
-    const sfxEvents = appendSfxInputs(args, sfx, inputs.length, Boolean(voicePath || bgmPath));
+    const sfxEvents = appendSfxInputs(args, sfx, inputs.length, hasSfx);
 
     const voiceIdx = inputs.indexOf('voice');
     const bgmIdx = inputs.indexOf('bgm');
@@ -704,7 +719,7 @@ export function createFfmpeg(context = {}) {
     const watermarkIdx = watermarkPath ? clipPaths.length + (voicePath ? 1 : 0) + (bgmPath ? 1 : 0) : -1;
     if (watermarkPath) args.push('-i', String(watermarkPath));
     const nextInputIdx = clipPaths.length + (voicePath ? 1 : 0) + (bgmPath ? 1 : 0) + (watermarkPath ? 1 : 0);
-    const sfxEvents = appendSfxInputs(args, sfx, nextInputIdx, Boolean(voicePath || bgmPath));
+    const sfxEvents = appendSfxInputs(args, sfx, nextInputIdx, Array.isArray(sfx) && sfx.length > 0);
 
     const filterParts = [];
     const perClipSec = Math.max(2, Math.min(5, maxDuration / clipPaths.length));
@@ -836,7 +851,7 @@ export function createFfmpeg(context = {}) {
     const watermarkIdx = watermarkPath ? clipPaths.length + (voicePath ? 1 : 0) + (bgmPath ? 1 : 0) : -1;
     if (watermarkPath) args.push('-i', String(watermarkPath));
     const nextInputIdx = clipPaths.length + (voicePath ? 1 : 0) + (bgmPath ? 1 : 0) + (watermarkPath ? 1 : 0);
-    const sfxEvents = appendSfxInputs(args, sfx, nextInputIdx, Boolean(voicePath || bgmPath));
+    const sfxEvents = appendSfxInputs(args, sfx, nextInputIdx, Array.isArray(sfx) && sfx.length > 0);
 
     const filterParts = [];
     const vTags = [];
@@ -1130,6 +1145,41 @@ export function createFfmpeg(context = {}) {
     });
   }
 
+
+  /**
+   * v3.4 从上一段视频末尾 0.3s 抽取清晰尾帧，供 MiniMax H3 链式尾帧接力使用。
+   */
+  async function extractCleanLastFrame(videoPath, outputImagePath) {
+    if (!videoPath || !outputImagePath) return false;
+    const info = await probe(videoPath).catch(() => null);
+    const dur = Number(info?.duration || 0);
+    const seekSec = dur > 0.25 ? Math.max(0, dur - 0.18) : 0;
+    const args = seekSec > 0
+      ? ['-y', '-ss', seekSec.toFixed(2), '-i', videoPath, '-frames:v', '1', '-q:v', '2', outputImagePath]
+      : ['-y', '-sseof', '-0.18', '-i', videoPath, '-frames:v', '1', '-q:v', '2', outputImagePath];
+    try {
+      await runBinary('ffmpeg', args, 20000);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * v3.4 构建多角色对白 + J-Cut 跨段桥接音频滤镜（含响度归一化 loudnorm）。
+   */
+  function buildJCutAudioFilter({ voiceTracks = [], jCutLeadSec = 0.3 } = {}) {
+    const valid = (Array.isArray(voiceTracks) ? voiceTracks : []).filter((t) => Number.isFinite(Number(t?.startSec)));
+    if (!valid.length) return '';
+    const lead = Math.max(0, Math.min(0.8, Number(jCutLeadSec) || 0));
+    const chains = valid.map((t, idx) => {
+      const startMs = Math.max(0, Math.round((Number(t.startSec) - (idx > 0 ? lead * 0.25 : 0)) * 1000));
+      return `[${idx}:a]adelay=${startMs}|${startMs}[v${idx}]`;
+    });
+    const labels = valid.map((_, idx) => `[v${idx}]`).join('');
+    return `${chains.join(';')};${labels}amix=inputs=${valid.length}:duration=longest:dropout_transition=2,loudnorm=I=-16:TP=-1.5:LRA=11[aout]`;
+  }
+
   function dispose() {
     for (const child of activeChildren) {
       try {
@@ -1155,6 +1205,8 @@ export function createFfmpeg(context = {}) {
     transcodeAspectRatio,
     applyAudioSpeed,
     detectQualityMetrics,
+    extractCleanLastFrame,
+    buildJCutAudioFilter,
     dispose,
   };
 }

@@ -36,7 +36,7 @@ function errorText(res) {
 }
 
 test('PR#16 M9/L4 schema: 33 个 MCP 工具 schema 一致，新工具与合规名单说明完整', async () => {
-  assert.equal(MCP_TOOLS.length, 33, '应包含 33 个 MCP 工具');
+  assert.equal(MCP_TOOLS.length, 36, '应包含 36 个 MCP 工具');
   const seen = new Set();
   for (const tool of MCP_TOOLS) {
     assert.ok(tool && typeof tool.name === 'string' && tool.name.length > 0);
@@ -95,13 +95,13 @@ test('PR#16 M9/L4 E2E: MCP 录入投放指标闭环 ROI，update_compliance_list
   const base = `http://127.0.0.1:${app.port}`;
 
   try {
-    // 0. tools/list 精确返回 33 个工具，且包含新增/改动工具
+    // 0. tools/list 精确返回 36 个工具，且包含新增/改动工具
     const listRes = await httpJson(base, MCP_PATH, {
       method: 'POST',
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
     });
     assert.equal(listRes.status, 200);
-    assert.equal(listRes.data.result.tools.length, 33);
+    assert.equal(listRes.data.result.tools.length, 36);
     assert.ok(listRes.data.result.tools.some((t) => t.name === 'commerce_update_project_metrics'));
     assert.ok(listRes.data.result.tools.some((t) => t.name === 'commerce_manage_workbench'));
 

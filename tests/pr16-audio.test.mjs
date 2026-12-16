@@ -170,15 +170,20 @@ test('pr16 unit: BGM 淡入淡出与音效混音滤镜串', () => {
   });
   assert.ok(sidechainMonoVoice.graph.includes('[abase]aformat=channel_layouts=stereo[abase_st]'));
 
-  // 无基础音轨（既无人声也无 BGM）时忽略 sfx
+  // 无基础音轨（既无人声也无 BGM）但有 sfx 时用静音基础轨混音，sfx 不丢弃（v3.4 短剧逐句 TTS 依赖此行为）
   const noBaseParts = [];
   const noBaseLabel = appendAudioMixFilters(noBaseParts, {
     voiceIdx: -1,
     bgmIdx: -1,
+    targetDuration: 6,
     sfx: [{ idx: 0, atSec: 1, gain: 1 }],
   });
-  assert.equal(noBaseLabel, null);
-  assert.equal(noBaseParts.length, 0);
+  assert.equal(noBaseLabel, '[aout]');
+  assert.ok(noBaseParts.join(';').includes('anullsrc'));
+  // 无基础音轨且无 sfx 时仍返回 null
+  const emptyParts = [];
+  assert.equal(appendAudioMixFilters(emptyParts, { voiceIdx: -1, bgmIdx: -1, sfx: [] }), null);
+  assert.equal(emptyParts.length, 0);
 });
 
 test('pr16 unit: writeSfxWavFile 写出临时 WAV 文件', async () => {
@@ -282,15 +287,16 @@ test('pr16 E2E: 真实 ffmpeg 合成 BGM 淡入淡出 + 音效混音', async (t)
     assert.ok(sfxDb > -40, `音效时间点应可听见: ${sfxDb}dB`);
     assert.ok(sfxDb > afterDb + 15, `音效应集中在 atSec 附近: sfx=${sfxDb}dB after=${afterDb}dB`);
 
-    // 无基础音轨时忽略 sfx：传入不存在的音效路径也不报错、不添加输入
-    const noAudioOut = join(dir, 'no_audio.mp4');
+    // 无基础音轨但有 sfx 时仍混入音效并生成音轨（v3.4 短剧逐句 TTS 依赖此行为）
+    const noAudioOut = join(dir, 'sfx_only.mp4');
     await ff.muxVideoWithAudio({
       videoPath,
       outputPath: noAudioOut,
-      sfx: [{ path: join(dir, 'missing-sfx.wav'), atSec: 1, gain: 1 }],
+      sfx: [{ path: sfxPath, atSec: 1, gain: 1 }],
     });
     const noAudioInfo = await ff.probe(noAudioOut);
-    assert.equal(noAudioInfo.hasAudio, false);
+    assert.equal(noAudioInfo.hasAudio, true);
+    assert.ok(noAudioInfo.duration >= 3.5 && noAudioInfo.duration <= 4.3, `sfx-only 输出时长异常: ${noAudioInfo.duration}`);
 
     // concatRealClips 与 assembleMultiShotVideo 的音效输入索引与淡入淡出参数接线
     const concatOut = join(dir, 'concat.mp4');
