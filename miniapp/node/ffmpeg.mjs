@@ -1130,6 +1130,41 @@ export function createFfmpeg(context = {}) {
     });
   }
 
+
+  /**
+   * v3.4 从上一段视频末尾 0.3s 抽取清晰尾帧，供 MiniMax H3 链式尾帧接力使用。
+   */
+  async function extractCleanLastFrame(videoPath, outputImagePath) {
+    if (!videoPath || !outputImagePath) return false;
+    const info = await probe(videoPath).catch(() => null);
+    const dur = Number(info?.duration || 0);
+    const seekSec = dur > 0.25 ? Math.max(0, dur - 0.18) : 0;
+    const args = seekSec > 0
+      ? ['-y', '-ss', seekSec.toFixed(2), '-i', videoPath, '-frames:v', '1', '-q:v', '2', outputImagePath]
+      : ['-y', '-sseof', '-0.18', '-i', videoPath, '-frames:v', '1', '-q:v', '2', outputImagePath];
+    try {
+      await runBinary('ffmpeg', args, 20000);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * v3.4 构建多角色对白 + J-Cut 跨段桥接音频滤镜（含响度归一化 loudnorm）。
+   */
+  function buildJCutAudioFilter({ voiceTracks = [], jCutLeadSec = 0.3 } = {}) {
+    const valid = (Array.isArray(voiceTracks) ? voiceTracks : []).filter((t) => Number.isFinite(Number(t?.startSec)));
+    if (!valid.length) return '';
+    const lead = Math.max(0, Math.min(0.8, Number(jCutLeadSec) || 0));
+    const chains = valid.map((t, idx) => {
+      const startMs = Math.max(0, Math.round((Number(t.startSec) - (idx > 0 ? lead * 0.25 : 0)) * 1000));
+      return `[${idx}:a]adelay=${startMs}|${startMs}[v${idx}]`;
+    });
+    const labels = valid.map((_, idx) => `[v${idx}]`).join('');
+    return `${chains.join(';')};${labels}amix=inputs=${valid.length}:duration=longest:dropout_transition=2,loudnorm=I=-16:TP=-1.5:LRA=11[aout]`;
+  }
+
   function dispose() {
     for (const child of activeChildren) {
       try {
@@ -1155,6 +1190,8 @@ export function createFfmpeg(context = {}) {
     transcodeAspectRatio,
     applyAudioSpeed,
     detectQualityMetrics,
+    extractCleanLastFrame,
+    buildJCutAudioFilter,
     dispose,
   };
 }
